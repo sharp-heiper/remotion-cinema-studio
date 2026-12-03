@@ -1,9 +1,9 @@
 ---
 name: cinema-foley-audio-mastering
-description: 通用纯代码 Remotion 视频的电影级原声配乐与拟音母带混音规范（不限题材，不含 AI 配音/TTS）：写实物理声优先选用实录拟音（兼容自有授权与合成音效），内置 Python 48kHz 离线母带混音、人声 Ducking、可编辑分轨与 Gate 3 真峰值自动质检模板。
+description: 通用纯代码 Remotion 视频的原声配乐与拟音母带混音规范（不限题材，不含 AI 配音/TTS）：写实物理声优先选用实录拟音（兼容自有授权与合成音效），内置 Python 48kHz 离线母带混音、人声 Ducking、可编辑分轨与 Gate 3 真峰值自动质检模板。
 ---
 
-# 通用电影级原声配乐与实录拟音混音规范
+# 通用原声配乐与实录拟音母带混音规范
 
 声音决定影片一半的电影质感。本技能为通用声音设计与离线母带参考，AI 可按剧本题材自由组合原声配乐、实录拟音（写实物理声推荐优先选用 CC0 1.0 实录素材，不强制）、用户自有素材、现代界面/科技音效或纯净留白；需要 Python 离线多轨混缩时，可按需拷贝或扩展内置模板并执行 Gate 3 声学自检：
 - **开箱即用 Python 离线母带、SRT 同步、节拍包络提取与 Gate 3 自动质检引擎**：[scripts/audio-mastering-template.py](./scripts/audio-mastering-template.py)（支持 `--self-test` 全链路自测，以及 `--extract-beats score.wav --out src/beats.json --fps 30` 离线提取逐帧 `energy/bass/mid/high` 包络与重拍时间戳供 Remotion 100% 确定性精准踩点；内置 `load_voice_windows_from_srt` 一源多用读取字幕生成人声避让区间、`loop_with_crossfade`、`place_clip`、`synth_dry_micro_impact`、`apply_voice_ducking`、`apply_impact_ducking`、`apply_silent_windows`、`master_soft_limit` 与 `run_gate3_audit`）。
@@ -25,4 +25,4 @@ description: 通用纯代码 Remotion 视频的电影级原声配乐与拟音母
 ## 3. 两种音频接入路径（由 AI 按项目复杂度自主选择）
 
 - **路径 A · Remotion 原生多轨编排（适合轻量短片 / 已有成品音轨 / 仅需旁白+垫乐）**：直接在 Remotion 组合内用 `<Audio>` / `<Sequence>` 编排用户提供的配乐、旁白与音效，动态控制 `volume` 淡入淡出与避让；
-- **路径 B · Python 48kHz 离线母带混缩（适合复杂多轨拟音 / 精细 EQ 避让 / 严格声学门禁的大片）**：拷贝或改造 [scripts/audio-mastering-template.py](./scripts/audio-mastering-template.py) 输出 `public/audio/<project>_score.wav`（`48kHz / 16-bit / 立体声`），经软限幅（True-Peak `≤ -1.0 dBFS`）与 `run_gate3_audit()` 自动核检后，在 Remotion 顶层以单一 `<Audio>` 接入。
+- **路径 B · Python 48kHz 离线母带混缩（适合复杂多轨拟音 / 精细 EQ 避让 / 严格声学门禁的长片）**：拷贝或改造 [scripts/audio-mastering-template.py](./scripts/audio-mastering-template.py) 输出 `public/audio/<project>_score.wav`（`48kHz / 16-bit / 立体声`），经软限幅（True-Peak `≤ -1.0 dBFS`）与 `run_gate3_audit()` 自动核检后，在 Remotion 顶层以单一 `<Audio>` 接入。

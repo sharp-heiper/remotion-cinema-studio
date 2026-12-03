@@ -14,7 +14,7 @@ description: 通用 2D 动态图形（Motion Graphics）、SVG 矢量动效、�
 ## 1. 四类高表现力非 WebGL2 视觉语言（AI 自由组合与创新）
 
 1. **动态字体排印（Kinetic Typography）与字体工程底线**
-   - 文字本身即视觉主角：利用字号级差、字重对比、字距呼吸（`letterSpacing`）、行间遮罩擦出（`clip-path`）与节拍卡点塑造电影级冲击力；
+   - 文字本身即视觉主角：利用字号级差、字重对比、字距呼吸（`letterSpacing`）、行间遮罩擦出（`clip-path`）与节拍卡点塑造鲜明的节奏与视觉冲击力；
    - 善用极简大留白（40%–60% 负空间）与单一高饱和强调色，避免多余装饰边框和廉价霓虹发光；
    - **字体落地与防回退**：中英文字体统一放 `public/fonts/` 并通过 `staticFile()` + `delayRender` + `document.fonts.ready` 锁帧（严禁外网 CDN，优先思源/霞鹜文楷等开源可商用字体）；可变字体声明完整 `font-weight` 区间防伪粗体粘连；居中大字距标题配等量 `paddingLeft` 防视觉偏左，动态计数统一启用 `tabular-nums`，并做好中文优雅断行防“孤字”。
 2. **SVG 精密矢量与路径演进**

@@ -5,7 +5,7 @@
   "author": "sharp-heiper",
   "repository": "https://github.com/sharp-heiper/remotion-cinema-studio",
   "license": "MIT",
-  "description": "全题材、全画幅通用的纯代码 Remotion 视频创作与自动化质检套件：坚持纯代码/真 3D 优先（不默认推荐静态底图），内置按需 Three.js 统一真 3D 舞台（.glb 实体模型 PBR/软阴影 + 同深度缓冲火星星尘 + 自定义 GLSL 鎏金浮雕/水墨后期）、WebGL2 三维透视景深柔环光点与斜向星河引擎（VolumetricBokehCanvas）、真 3D 网格点云烘焙器（360° 6-DOF 环绕零扭曲）、视频直转微米星尘着色器、超清 Z-Buffer 实体核心星尘引擎（默认纯净细星点零大圆斑）、3D 地形高程沙盘与星河丝带转场；支持分段缓存局部重做（--only-scenes）、既有成片单段热修补（--patch-from）、FCPXML/EDL 剪辑接力及 True-Peak 硬门禁闭环。",
+  "description": "全题材、全画幅通用的纯代码 Remotion 视频创作与自动化质检套件：坚持纯代码/真 3D 优先（不默认推荐静态底图），内置按需 Three.js 统一真 3D 舞台（.glb 实体模型 PBR/软阴影 + 同深度缓冲火星星尘 + 自定义 GLSL 鎏金浮雕/水墨后期）、WebGL2 三维透视景深柔环光点与斜向星河引擎（VolumetricBokehCanvas）、真 3D 网格点云烘焙器（360° 6-DOF 环绕零扭曲）、视频直转微米星尘着色器、Z-Buffer 实体核心星尘引擎（默认纯净细星点零大圆斑）、3D 地形高程沙盘与星河丝带转场；支持分段缓存局部重做（--only-scenes）、既有成片单段热修补（--patch-from）、FCPXML/EDL 剪辑接力及 True-Peak 硬门禁闭环。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "根据剧本用 Remotion 策划一部视频（含红色微课/人物纪实/商业科技等）：先给立项卡与一句话观感分镜，再出 4–6+ 套差异样片（推荐「真 3D 微米星尘雕塑 + 纯净细星点」）供选并询问独立尾屏",

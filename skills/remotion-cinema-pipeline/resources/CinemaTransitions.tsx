@@ -2,7 +2,7 @@ import React from 'react';
 import { AbsoluteFill, interpolate } from 'remotion';
 
 /**
- * 通用电影级多文法动机化切境引擎（纯码影业标准模板，适用于任意题材）
+ * 通用多文法动机化切境引擎（纯码影业标准模板，适用于任意题材）
  * 彻底告别千篇一律的线性 opacity 叠化（脏重影），按相邻镜头的空间与情绪关系选用：
  * 1. ink-dip                : 零重影黑场呼吸（前镜过中点前压暗收束 → 后镜自暗中绽开）
  * 2. rack-push / rack-pull  : 光学镜头拉焦推拉（scale 推拉 + 光学散焦 blur 0↔13px）

@@ -32,7 +32,7 @@ export interface KineticTextProps {
   splitBy?: 'char' | 'word' | 'line';
   /** 每个切片之间的错峰帧数（默认 2 帧） */
   staggerFrames?: number;
-  /** 入场力学模式：'mask-up' 电影级基线遮罩上浮 | 'spring-pop' 物理弹性弹出 | 'fade-track' 柔焦字距舒展 */
+  /** 入场力学模式：'mask-up' 基线遮罩上浮 | 'spring-pop' 物理弹性弹出 | 'fade-track' 柔焦字距舒展 */
   mode?: 'mask-up' | 'spring-pop' | 'fade-track';
   damping?: number;
   stiffness?: number;

@@ -21,7 +21,7 @@ export interface StardustPointLight {
   radius?: number;
 }
 
-/** 博物馆级微米星尘 HDR 色板（跨题材完全参数化，严禁写死单一配色） */
+/** 微米星尘 HDR 色板（跨题材完全参数化，严禁写死单一配色） */
 export interface StardustPalette {
   /** 暗部影调（雕塑暗缝与背光面） */
   shadow: StardustVec3;
@@ -1828,7 +1828,7 @@ function createStardustFbo(
 }
 
 /**
- * 博物馆级 WebGL2 超清微米星尘 HDR 光学泛光雕塑渲染器（v3.18）：
+ * WebGL2 实体核心微米星尘 HDR 光学泛光雕塑渲染器（v3.18）：
  * - Pass 1A：硬件 Z-Buffer 深缝遮挡核，杜绝背面双壳与后方星尘透穿面部、守住五官与衣褶高对比；
  * - Pass 1B：针尖光学 PSF（exp(-29*r²)）微米星尘高光与 3D 景深光点；
  * - Pass 2 & 3：高光软膝阈值提取 + 1/4 & 1/8 双尺度分离高斯光学泛光（仅晕染高光脊线，绝不糊脸）；

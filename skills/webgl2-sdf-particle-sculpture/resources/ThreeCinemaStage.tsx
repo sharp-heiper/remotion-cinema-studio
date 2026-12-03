@@ -1372,7 +1372,7 @@ export const ThreeCinemaStage: React.FC<ThreeCinemaStageProps> = ({
     }
   }, [proceduralSet, proceduralSetScale, proceduralSetSeed]);
 
-  // 3. 重建灯光组（未显式传 lights 时提供电影级三点冷暖环境布光）
+  // 3. 重建灯光组（未显式传 lights 时提供默认三点冷暖环境布光）
   const lightsKey = useMemo(() => JSON.stringify(lights ?? 'default-cinema-rig'), [lights]);
   useEffect(() => {
     const eng = engineRef.current;

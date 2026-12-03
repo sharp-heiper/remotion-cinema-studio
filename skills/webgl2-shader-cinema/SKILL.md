@@ -3,7 +3,7 @@ name: webgl2-shader-cinema
 description: 通用 WebGL2 真 HDR 4-Pass 离屏光学泛光、变形镜头眩光、ACES 电影影调与 3D 光线步进规范：内置 ShaderCanvas（含 WebGL2 上下文恢复防白闪闭环）、CinemaShaderPresets 多套纯代码空间材质预设与 TerrainSandboxCanvas 3D 地形沙盘，以及 Windows ANGLE D3D11 防编译超时与防漂白配方。
 ---
 
-# 通用 WebGL2 电影级着色器与 3D 空间光线步进指南（v3.25.1）
+# 通用 WebGL2 HDR 着色器与 3D 空间光线步进指南（v3.25.1）
 
 本技能在**剧本创意选用 WebGL2 着色器、光学后处理或 3D 空间光线步进**时按需启用，总结不依赖 Three.js、仅用原生 WebGL2（GLSL ES 3.00）构建任意风格空间、大气光学与后期管线的工程规范（内置组件可直接复用，亦可按创意需求自由扩展多 Pass 管线）。
 

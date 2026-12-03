@@ -51,7 +51,7 @@ export interface CameraRigOptions {
   minTargetDistance?: number;
   /** 手持呼吸微晃参考起始秒数（默认取首个关键帧 sec，确保按镜头本地时间独立抽帧一致） */
   localOriginSec?: number;
-  /** 电影级极轻微手持呼吸微晃强度（0 = 绝对三脚架锁定，建议 0.004 ~ 0.014，默认 0） */
+  /** 极轻微手持呼吸微晃强度（0 = 绝对三脚架锁定，建议 0.004 ~ 0.014，默认 0） */
   handheld?: number;
   /** 物理冲击镜头震动事件表 */
   shakes?: readonly CameraShakeEvent[];

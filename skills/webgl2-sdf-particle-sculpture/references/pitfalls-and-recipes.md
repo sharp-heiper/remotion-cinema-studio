@@ -126,7 +126,7 @@
   2. 双壳点云若在剪影边缘保留固定厚度（如 `z = ±0.06`）且背面复制正面同亮度高亮轮廓，摄影机绕到 `±18°–26°` 侧角时，背面壳层从边缘伸出形成刺眼的“双轮廓残影”；
   3. 仅靠单张静态摆拍人物加独立平飞物体表现抛掷/发力动作，缺乏蓄力、出手的生物力学连贯感，观感僵硬。
 - **根治配方**：
-  1. **超清实体核心 + 高光阈值辉光**：启用 [StardustSculptureCanvas.tsx](../resources/StardustSculptureCanvas.tsx)（Pass 1A 开启 `DEPTH_COMPONENT16` 写实体暗芯深度并遮挡后层杂散光点，Pass 1B 用 `-0.0055` 微偏置叠加针尖 PSF `exp(-29*r²)` 光核，Pass 2A 仅对超过 `bloomThreshold`（默认 `0.58`）的真正高光做软膝盖辉光）；
+  1. **实体核心 + 高光阈值辉光**：启用 [StardustSculptureCanvas.tsx](../resources/StardustSculptureCanvas.tsx)（Pass 1A 开启 `DEPTH_COMPONENT16` 写实体暗芯深度并遮挡后层杂散光点，Pass 1B 用 `-0.0055` 微偏置叠加针尖 PSF `exp(-29*r²)` 光核，Pass 2A 仅对超过 `bloomThreshold`（默认 `0.58`）的真正高光做软膝盖辉光）；
   2. **真立体封闭双壳（零残影几何约束）**：使用 [bake-stardust-cloud.py](../scripts/bake-stardust-cloud.py) `--double-shell`，通过距离变换强制剪影边缘处厚度 `R_true = 0`（前后壳自然闭合无悬空缝隙），同时将背面半球压暗为均匀暗影面（`edge = 0, lum ≤ 0.26`），消除侧角双轮廓残影（注：单图 2.5D 浮雕仍受限于缺真实侧面厚度，实拍偏航严限 `≤ ±8°` 防透视拉扁；`>10°` 大环绕请走下方陷阱 15 真 3D 烘焙）；
   3. **动作张力表达 + 抛体无缝衔接**：小幅度慢节奏意象过渡可由 [PoseSequenceKinematics.ts](../resources/PoseSequenceKinematics.ts) 配合等点数分位层流配对及独立 3D 抛体物理驱动；**凡大幅度动作（抛石/冲锋/行走）严禁靠 4 帧静态点云硬 morph 或僵硬骨骼木偶强演，见下方陷阱 15 改走真 3D 动态定格雕塑 + 6-DOF 运镜 + 独立 3D 飞体**。
 
