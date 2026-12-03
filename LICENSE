@@ -19,11 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
-------------------------------------------------------------------------
-Third-Party Fonts Notice
-
-The six bundled open-source Chinese fonts located under
-`skills/remotion-cinema-pipeline/resources/fonts/` are governed by their
-respective original copyrights and the SIL Open Font License 1.1.
-See `skills/remotion-cinema-pipeline/resources/fonts/FONT_LICENSES.md`.
