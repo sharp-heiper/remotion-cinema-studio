@@ -1,0 +1,104 @@
+# 纯码影业（remotion-cinema-studio）v3.25.1
+
+100% 纯代码电影级 Remotion 视频创作、多智能体视听合成与自动化工程质检插件。
+
+## 核心能力与工程架构
+
+1. **剧本驱动与低摩擦五阶段创作工作流**
+   - 接到需求先回显简短**立项卡**，只追问会改变成片的缺项。
+   - **分镜表**用一句话讲清每幕「观众看到什么、感受到什么」，并写明运镜、转场、星尘焦外与视听看点。
+   - **定调选样**提供 `4–6+` 套流派差异明显的候选方案与一句话创作理由，支持用户直接说「按推荐做」或 `"B+C"` 按镜头混搭（`project_choices.json` 持久化）。
+   - **自然语言与时间码改稿**：通过 `qa-gate-runner.mjs feedback --at <timecode> --note <text>` 自动定位受影响幕段与缓存，配合 `qa-stills-template.mjs --stamp-hud` 的 `S# MM:SS.d R#` HUD 角标实现前后同框对照。
+   - **全局默认规范**：[rules/AGENTS.md](./rules/AGENTS.md)。
+
+2. **统一渲染清单与工程质检 CLI**
+   - **一体化门禁与导出脚本**（[qa-gate-runner.mjs](./skills/remotion-cinema-pipeline/scripts/qa-gate-runner.mjs)）：
+     - `manifest`：单一权威 `resolveRenderManifest()` 贯穿画幅、帧率、总帧数与独立尾屏（如 `8s @ 60fps` 关署名为 `480` 帧 / `lastFrame=479`）。
+     - `choice <show|apply|rollback>`：管理 `project_choices.json` 并自动同步 `src/data/projectChoices.ts`（支持 `"B+C"`、全局 `fontPreset` / `fidelity` / `creditText` 严格校验、`--scene` 逐镜跨历史精确回滚与异常字段拒收）。
+     - `feedback --at <timecode> --note <text>`：按有效时长校验时间码（独立尾屏标注为 `credit`），保存批注对应的合成、实际预览帧率/区间与资源哈希。用 `feedback --replay <编号>` 默认优先还原当次归档预览片或按原预览帧率重放当时的区间（加 `--live` 回看最新工程与当前选片）。
+     - `preview --scene <id|credit>`：按清单裁剪帧范围，默认输出至 `out/.previews/`（保持 `scratch/` 洁净直通 Gate 4），支持 `--dry-run` 与 `credit` 尾屏小样；Windows 下大型 `inputProps` 自动写临时 JSON 文件免命令行截断或引号破坏。显式指定 `--fps` 时，Remotion CLI 4.0.424 及以上会按该帧率与匹配帧数准确渲染。
+     - `render [<CompId>]`：正式出片唯一默认入口（`npm run render` / `render:win` 自动走它），强制带齐已保存选片、混搭与署名状态，严禁 `--crf`，并在出片后用 `ffprobe` 强制校验帧数、帧率与时长与清单严格一致。
+     - `render-segments`：默认将分段缓存持久化至 `out/.segments_<CompId>`（保持 `scratch/` 零污染通过 Gate 4），支持按镜头并行渲染、内存安全并发封顶（**空闲内存 `< 4.8 GB` 自动收敛至 `1×≤2` 页**）、空闲端口探测、**单分片入缓存前白闪/骤黑自动拦截（杜绝脏分片污染断点缓存）与 WebGL2/GPU/闪帧故障保留首错摘要的 `4→2→1`/`3→2→1` 阶梯自动降档重试**；`--only-scenes <id1,id2>` 修改局部代码或素材后仅重渲指定幕、精准复用未改动分片，**v3.19 新增跨切点 `<CinemaShot>`/`<CinemaTransitionDirector>` 重叠相邻幕自动连带重渲**（消零切点闪烁残影），支持 `--patch-from <既有成片.mp4>` 单遍切片热修补（默认音轨对齐与混编防花屏归一化）及严格受目录归属保护的 `--clean-cache`。
+     - `deliverables`：输出 `subtitles.srt` 及分轨 SRT（`bilingual` / `primary` / `secondary` / `sdh`，支持 `speaker` 与 `soundCue`）与 `shot_sheet.json/.csv`。
+     - `export-nle`：导出严格符合 Apple Official DTD 的 `FCPXML v1.9`（`.fcpxml`，含 `<media-rep kind="original-media">`、标准有理数 NTSC/整数帧率与 `audioRole`）与 `CMX3600 EDL`（`.edl`）供达芬奇 / Final Cut Pro / Premiere Pro 无损二次剪辑，并用 `validateNleTimelineRoundTrip()` 做时间线回读校验。
+     - `gate1`：静态编译、激活 `fontPreset` 字体 `cmap` 缺字审计（支持 Ext-G 与兼容区）、反向 `smoothstep` 检查与多模块 `timeline.ts` 校验。
+     - `gate4`：`ffprobe` + **`loudnorm`-first True-Peak (`dBTP ≤ -1.0`) 门禁、单分片入缓存前及全片单帧白闪/WebGL 瞬黑自动扫描（`Frame Glitch Audit`）、截断短音轨/缺失音轨阻断、`scratch/` 洁净检查（含删除空目录）**与相对路径 `--report` JSON 归档；低空闲内存（`< 4.8 GB`）分段渲染自动收敛至 `1×≤2` 页防 GPU 重启。
+   - **全景、交接、宫格与 2× 审片**（[qa-stills-template.mjs](./skills/remotion-cinema-pipeline/scripts/qa-stills-template.mjs)）：
+     - 支持 `--frames` / `--grid-out` 免改代码快捷抓帧拼图、暗底自适应局部过曝预警（`clipWhite > 1.8%`）、`--cut-pairs` / `--transition-mids` 镜头交接与转场中点抽检、`--only-range` 核对画幅/源码/媒体/输入与 PNG 内容的增量缓存（覆盖单图/拼接带/`--cut-pairs` 并输出 `qa_stills_cache.json` 与 `qa_stills_report.json`）、先查死黑过曝再贴 HUD 的精确检测、同持久页面 `--check-order` 帧序污染拦截，以及 `--stamp-hud`（`S# MM:SS.d R#`）。
+   - **一键起盘脚手架**（[init-project.mjs](./skills/remotion-cinema-pipeline/scripts/init-project.mjs)）：
+     - 离线内置 6 款 SIL OFL 1.1 免费可商用开源中文艺术字体；支持按需传入 `--engines three` / `--with-three` 一键装配原生轻量 `three` 与 `ThreeCinemaStage.tsx`；自动生成 `pnpm-workspace.yaml`（兼容 `pnpm v10/v11` 全局硬链接秒装）与 `remotion.config.ts`（自动复用本机 Chrome/Edge 的 `chrome-for-testing` 模式）；支持 `--duration >= 1` 动态 `N` 幕模板（0/3/5+ 幕通用）、`__global` 与 `secondaryColor` 混搭覆写、极短镜头 `interpolate()` 防倒置、`cameraPace` / `elementPace` / `durationScale` 与 `subtitleBottomPx`；`--force` 先做类型冲突预检并事务性提交回滚。
+
+3. **按需 Three.js 统一真 3D 混合舞台、真 3D 网格星尘引擎、视频转微米星尘与 3D 视听组件**
+   - **Three.js 统一真 3D 舞台与自定义 GLSL 后期引擎（v3.23 新增，按需 `--engines three` / `--with-three` 启用）**：[ThreeCinemaStage.tsx](./skills/webgl2-sdf-particle-sculpture/resources/ThreeCinemaStage.tsx) 零 `@react-three/fiber`/`@remotion/three` 锁版耦合（仅依赖官方 `three` + `@types/three`，保持纯 2D/纯着色器项目零额外体积），与 `CinemaCameraRig` 亚像素（`<0.01px`）透视矩阵严格对齐；支持 `.glb`/`.gltf` 序号锁定 `delayRender` 加载、6 套雕塑 PBR 材质覆写、无状态骨骼动画采样、程序化山洞/碑台、摇曳篝火 `PCFShadowMap` 软阴影、同深度缓冲 3D 火星/星尘遮挡，以及 `'aces-bloom'` / `'stardust-relief'`（青铜鎏金脊线星尘） / `'eastern-ink'`（国风三维水墨留白）三套 HDR+深度纹理后期。
+   - **真 3D 网格（`.glb`/`.obj`）雕塑烘焙器（v3.22）**：[bake-mesh-to-stardust.py](./skills/webgl2-sdf-particle-sculpture/scripts/bake-mesh-to-stardust.py) 零重依赖直接解析 `.glb`/`.obj` 真实三角面与法线曲率 + 6 角度转台自检（`--diag-turntable`），实现 **360° 零扭曲 6-DOF 环绕运镜雕塑**（内置 `--sheet4` 视图雕刻仅作用户主动提供多视图时的可选兼容能力，不作为默认推荐方案）。
+   - **视频直转 WebGL2 微米星尘着色器引擎**：[VideoStardustCanvas.tsx](./skills/webgl2-sdf-particle-sculpture/resources/VideoStardustCanvas.tsx) 支持 `'video' | 'sequence' | 'image'` 源输入，优先用于实拍/连续动作视频实时转暗底微米星尘浮雕（Sobel 法线立体塑形、3D 光源与脊线微米星尘闪光）。
+   - **三维透视景深柔环光点与斜向星河引擎（v3.24 新增）**：[VolumetricBokehCanvas.tsx](./skills/webgl2-sdf-particle-sculpture/resources/VolumetricBokehCanvas.tsx) 提供 WebGL2 三维透视三档粒径（针尖微星 + 柔光中星 + 自动避让中央主体的 50mm `disc + ring` 光学散焦柔环）、斜向星河光束聚集带（`diagonalBand`）与 `museum/archival/embers/cave-fire/wind-cold/sunrise` 6 种叙事氛围模式。
+   - **超清实体核心星尘雕塑引擎**：[StardustSculptureCanvas.tsx](./skills/webgl2-sdf-particle-sculpture/resources/StardustSculptureCanvas.tsx) 提供双 Pass 硬件 Z-Buffer 实体暗芯（`solidCore`）、`hybrid-c1..c4`/`monument-c1` 材质风格（含 `StardustStyleContext`）、5 种凝形入场文法（`coalesceMode`）、消散永续流动星海（`dissolvePersist` + `persistStarMix` 保护）、高光阈值软膝盖辉光、WebGL2 上下文恢复防白闪闭环、默认纯净细星海（`monument-stardust`）、3D 欧拉世界旋转及等点数层流形变配对。
+   - **小幅度姿态插值与 3D 抛体物理工具**：[PoseSequenceKinematics.ts](./skills/webgl2-sdf-particle-sculpture/resources/PoseSequenceKinematics.ts) 适用于小幅度意象过渡与独立 3D 抛体物理轨迹（强动作戏优先采用空镜留白 + 纯代码 3D 飞体/尘浪、真 3D 网格或连续视频流，严禁静态底图硬切动作、僵硬木偶或 4 帧硬 morph）。
+   - **可选兼容工具（非默认推荐）—— 离线单图封闭双壳点云烘焙脚本**：[bake-stardust-cloud.py](./skills/webgl2-sdf-particle-sculpture/scripts/bake-stardust-cloud.py) 仅当用户主动提供照片/静态图并要求转点云时按需兼容（严限偏航 `≤ ±8°` 防扭曲），默认创作不主动推荐静态底图路线。
+   - **纯代码程序化光影粒子与零重影层流风旋变形**：[PointCloudFigurePresets.ts](./skills/webgl2-sdf-particle-sculpture/resources/PointCloudFigurePresets.ts) 提供 5 种纯数学 Smooth-Union SDF 姿态预设、5 档星尘（含零大光斑 `'stardust-only'`）、`applyFigurePerformance()`、`resolvePerformedLanternLightPos()`、`sortPointsSpatiallyForMorph()`、`morphPointCloudBuffers()` 与默认等点数层流分位配对器 `buildPairedMorphBuffers({ pairingMode: 'laminar' })`（彻底消除快速形变水平条带；图片转浮雕工具仅作用户显式供图时的兼容接口）。
+   - **防漂白防发淡与跨层景深画布**：[ParticleSculptureCanvas.tsx](./skills/webgl2-sdf-particle-sculpture/resources/ParticleSculptureCanvas.tsx) 内置近景距离能量补偿（`closeupDamp`）+ 保色相高光软滚降（`highlightKnee`）、`auraOpacity`/`windStrength=0` 零掉屑控制、GPU `morphTargetData` + `morphSwirl` 风旋形变、`terrainDepth` 10 步山脊遮挡、`focusDistance`/`aperture` 景深及快门动态模糊；[ShaderCanvas.tsx](./skills/webgl2-shader-cinema/resources/ShaderCanvas.tsx) 内置 WebGL2 恢复后重绘 `gl.finish()` 防白闪闭环；[CinemaShaderPresets.ts](./skills/webgl2-shader-cinema/resources/CinemaShaderPresets.ts) 提供 15 套真 HDR 预设（含航拍万家灯火、水墨云海深谷、破晓日出河谷、敦煌石青泥金漆画、熔金变形光斑、溶洞炉火等）；[TerrainSandboxCanvas.tsx](./skills/webgl2-shader-cinema/resources/TerrainSandboxCanvas.tsx) 支持跨层 `pointLight` 与 `focusDistance` 焦外。
+   - **全栈电影运镜引擎体系（3D 6-DOF + 2.5D 视差 + 2D 聚焦 + 光学接缝与多角色字幕）**：[CinemaCameraRig.ts](./skills/webgl2-sdf-particle-sculpture/resources/CinemaCameraRig.ts) 提供 Fritsch–Carlson 单调防过冲 $C^1$ 样条、3 种运镜意图、4 套好莱坞声明式预设、连续 $C^1$ 注视点绕行、`createBasReliefJibRig()`、7 项安全预检、180° 轴线审计与跨引擎亚像素锁定投影；[KineticMotionKit.tsx](./skills/motion-graphics-and-data-viz/resources/KineticMotionKit.tsx) 提供 2D 边界防黑边推拉 `<FocusCamera2D>` 与多层景深 `<ParallaxStage25D>`；[CinemaTransitions.tsx](./skills/remotion-cinema-pipeline/resources/CinemaTransitions.tsx) 提供 16 种切境（含 `reverse-iris`/`horizon-split`/`shutter-cut`/`ribbon-sweep`）、18 种无 Hook 光学接缝导演 `<CinemaTransitionDirector>` 与 180° 快门动态模糊 `<ShutterMotionBlur>`；[CinemaTypography.tsx](./skills/remotion-cinema-pipeline/resources/CinemaTypography.tsx) 默认纯净电影无标签字幕（正片默认去角色徽标，按需可显式启用 `speaker`/`showSpeaker` 或外挂 `SDH` 轨）；[LightDotCreditCard.tsx](./skills/remotion-cinema-pipeline/resources/LightDotCreditCard.tsx) 支持无缝透明叠层承接前序实时 3D 星海（`backdrop="transparent"` + 衬眉/朱印/副标）。
+   - **真实数据与地理导入**：[TimelineSync.ts](./skills/remotion-cinema-pipeline/resources/TimelineSync.ts) 提供 `parseCsvDataset()`、`validateDataSeries()`、`parseGeoJsonToSandbox()`、`buildDataDrivenCues()`。
+
+4. **音频母带、分轨重混与经验沉淀**
+   - **音画分轨与重混一致**：[audio-mastering-template.py](./skills/cinema-foley-audio-mastering/scripts/audio-mastering-template.py) 使用共享总母线限幅包络的 `export_audio_stems()` 与 `reconstruct_master_from_stems()` 验证分轨重混一致性，并用 `run_gate3_audit()` 直接核查磁盘 WAV 真峰值。
+   - **回归自检与经验台账**：[verify-plugin.mjs](./skills/remotion-cinema-pipeline/scripts/verify-plugin.mjs) 覆盖全量编译、Chromium WebGL2 与 FFmpeg 陷阱复现；[experience-distillation.md](./skills/remotion-cinema-pipeline/references/experience-distillation.md) 按「根治范围 + 独立实证状态」拆条追踪。
+
+## 环境要求与依赖清单
+
+### 1. 插件已内置（离线自包含）
+- **全部自研视听引擎源码**：WebGL2 4-Pass HDR 着色器与预设、微米星尘雕塑/粒子/景深柔环/视频转星尘、按需 Three.js 舞台、6-DOF 运镜、16 种转场、多轨字幕与光点署名等全部 `.ts/.tsx` 组件。
+- **零第三方 npm 依赖的工程与质检脚本**：[init-project.mjs](./skills/remotion-cinema-pipeline/scripts/init-project.mjs)、[qa-gate-runner.mjs](./skills/remotion-cinema-pipeline/scripts/qa-gate-runner.mjs)、[qa-stills-template.mjs](./skills/remotion-cinema-pipeline/scripts/qa-stills-template.mjs) 与 [verify-plugin.mjs](./skills/remotion-cinema-pipeline/scripts/verify-plugin.mjs) 均仅使用 Node.js 原生内置模块。
+- **6 款开源中文艺术字体**：内置于 `skills/remotion-cinema-pipeline/resources/fonts/`（SIL OFL 1.1 免费可商用，新建工程时自动拷入 `public/fonts/`）。
+- **Python 离线脚本**：[audio-mastering-template.py](./skills/cinema-foley-audio-mastering/scripts/audio-mastering-template.py)、[bake-mesh-to-stardust.py](./skills/webgl2-sdf-particle-sculpture/scripts/bake-mesh-to-stardust.py) 与 [bake-stardust-cloud.py](./skills/webgl2-sdf-particle-sculpture/scripts/bake-stardust-cloud.py)。
+
+### 2. 宿主机基础环境
+- **Node.js（推荐 LTS，`>= 18`）与 `pnpm`**：推荐全局安装 `pnpm`（脚手架自动生成 `pnpm-workspace.yaml` 以全局硬链接秒装依赖，亦支持通过 `--pm npm` 回退 `npm`）。
+- **`ffmpeg` 与 `ffprobe`**：需预先安装并加入系统 `PATH`，用于分段拼接、单段热修补、音频处理与 Gate 4 真峰值/闪帧质检。
+- **Chrome 或 Edge 浏览器**：新建工程与审片脚本默认以 `chrome-for-testing` 模式自动检测并复用本机浏览器，无需重复下载无头浏览器。
+- **Python 3**：仅在运行离线音频母带混音或 3D 点云烘焙脚本时需要。
+- **一键环境体检**：在新电脑拉取插件后，可先运行下方命令检测宿主机基础软件、浏览器复用与 Python 依赖就绪状态：
+  `node skills/remotion-cinema-pipeline/scripts/init-project.mjs --check-env`
+
+### 3. 新建视频工程自动安装的 npm 依赖
+以下包**不打包在插件仓库中**，由 [init-project.mjs](./skills/remotion-cinema-pipeline/scripts/init-project.mjs) 写入目标工程 `package.json` 并在工程目录内安装：
+- **标配依赖**：`remotion`、`@remotion/cli`、`react`、`react-dom`、`@types/react`、`typescript`。
+- **按需依赖**：仅当传入 `--engines three` / `--with-three` 启用 [ThreeCinemaStage.tsx](./skills/webgl2-sdf-particle-sculpture/resources/ThreeCinemaStage.tsx) 时额外安装 `three`、`@types/three`。
+
+### 4. Python 第三方库（仅使用 `.py` 脚本时按需安装）
+依赖清单已汇总在 [requirements.txt](./requirements.txt)，按使用场景选择安装命令：
+- **基础安装（仅音频母带 + `.glb`/`.obj` 真 3D 网格点云烘焙）**：`pip install -r requirements.txt`（仅装 `numpy`）。
+- **完整安装（含兼容静态图烘焙 [bake-stardust-cloud.py](./skills/webgl2-sdf-particle-sculpture/scripts/bake-stardust-cloud.py)、`--sheet4` 多视图雕刻与 `--diag-turntable`）**：`pip install -r requirements.txt scipy Pillow`。
+  - 说明：[bake-stardust-cloud.py](./skills/webgl2-sdf-particle-sculpture/scripts/bake-stardust-cloud.py) 启动即强依赖 `scipy` 与 `Pillow`（缺任一项无法运行，包括 `--help`）；[audio-mastering-template.py](./skills/cinema-foley-audio-mastering/scripts/audio-mastering-template.py) 缺少 `scipy` 时自动回退纯 NumPy 窗函数 Sinc / `rfft`。
+
+### 5. 能力边界说明
+- 插件内置音频管线聚焦于 **48kHz 离线母带混音、拟音编排、人声避让（Ducking）与声学门禁**，**不包含** AI 配音（TTS）或 AI 作曲生成模型；角色配音需使用真人录音或外部语音合成工具生成干声后，再导入母带管线混音。
+
+## 快速开始
+
+1. **检查宿主机环境**
+
+   `node skills/remotion-cinema-pipeline/scripts/init-project.mjs --check-env`
+
+2. **创建新视频工程**（`--install` 自动安装依赖，按需加 `--engines three` 启用真 3D 舞台）
+
+   `node skills/remotion-cinema-pipeline/scripts/init-project.mjs <target-dir> --template general --aspect 16:9 --install`
+
+3. **运行插件基础自检**
+
+   `node skills/remotion-cinema-pipeline/scripts/verify-plugin.mjs`
+
+### 完整回归
+
+在插件目录运行以下命令。第一条创建独立的验证工程并安装依赖，`--engines three` 会安装完整回归所需的 `three` 和 `@types/three`。第二条使用该工程的依赖运行 TypeScript 严格编译与 Chromium WebGL2 回归。
+
+```sh
+node skills/remotion-cinema-pipeline/scripts/init-project.mjs ../remotion-qa-project --template general --engines three --install
+node skills/remotion-cinema-pipeline/scripts/verify-plugin.mjs --type-root ../remotion-qa-project --require-full
+```
+
+## 开源协议
+
+- 本项目源代码、技能文档与自动化脚本采用 [MIT License](./LICENSE) 开源发布。
+- 内置的 6 款开源中文艺术字体仍分别遵循各自原始版权与 [SIL Open Font License 1.1](./skills/remotion-cinema-pipeline/resources/fonts/FONT_LICENSES.md)。

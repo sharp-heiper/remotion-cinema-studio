@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0E1522"/>
+      <stop offset="60%" stop-color="#141C2B"/>
+      <stop offset="100%" stop-color="#1E1712"/>
+    </linearGradient>
+    <linearGradient id="beam" x1="20%" y1="0%" x2="65%" y2="100%">
+      <stop offset="0%" stop-color="#FFE6AE" stop-opacity="0.72"/>
+      <stop offset="55%" stop-color="#F2C879" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#F2C879" stop-opacity="0.0"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFF2CC"/>
+      <stop offset="50%" stop-color="#E8BC68"/>
+      <stop offset="100%" stop-color="#B97B30"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="42%" r="42%">
+      <stop offset="0%" stop-color="#FFD98A" stop-opacity="0.38"/>
+      <stop offset="100%" stop-color="#FFD98A" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <!-- ~10% built-in transparent padding (26px margin on 256x256 square) -->
+  <rect x="26" y="26" width="204" height="204" rx="44" fill="url(#bg)" stroke="#E4B865" stroke-opacity="0.55" stroke-width="3.5"/>
+  <!-- Slanted Tyndall sacred light shaft -->
+  <polygon points="68,30 124,30 176,226 112,226" fill="url(#beam)"/>
+  <circle cx="132" cy="112" r="72" fill="url(#glow)"/>
+  <!-- Cinema sprocket accents on left & right edge -->
+  <g fill="#E4B865" fill-opacity="0.42">
+    <rect x="38" y="64" width="8" height="14" rx="2.5"/>
+    <rect x="38" y="96" width="8" height="14" rx="2.5"/>
+    <rect x="38" y="128" width="8" height="14" rx="2.5"/>
+    <rect x="38" y="160" width="8" height="14" rx="2.5"/>
+    <rect x="210" y="64" width="8" height="14" rx="2.5"/>
+    <rect x="210" y="96" width="8" height="14" rx="2.5"/>
+    <rect x="210" y="128" width="8" height="14" rx="2.5"/>
+    <rect x="210" y="160" width="8" height="14" rx="2.5"/>
+  </g>
+  <!-- Diagonal chiseled mountain peak silhouette -->
+  <path d="M58 202 L116 132 L144 150 L170 112 L202 202 Z" fill="#0A0F18" stroke="url(#gold)" stroke-width="2.5" stroke-linejoin="round" stroke-opacity="0.85"/>
+  <path d="M84 202 L126 148 L152 166 L178 134 L198 202 Z" fill="#172030" fill-opacity="0.85"/>
+  <!-- Luminous starlight constellation & peak star -->
+  <circle cx="132" cy="84" r="6.5" fill="#FFF3D1"/>
+  <path d="M132 66 L134.8 81.2 L150 84 L134.8 86.8 L132 102 L129.2 86.8 L114 84 L129.2 81.2 Z" fill="url(#gold)"/>
+  <!-- Surrounding floating bokeh & wind-swept stardust dots -->
+  <g fill="#FFE4A8">
+    <circle cx="88" cy="76" r="3.4" fill-opacity="0.85"/>
+    <circle cx="104" cy="108" r="2.2" fill-opacity="0.72"/>
+    <circle cx="164" cy="72" r="4.0" fill-opacity="0.65"/>
+    <circle cx="182" cy="94" r="2.6" fill-opacity="0.82"/>
+    <circle cx="152" cy="104" r="2.0" fill-opacity="0.90"/>
+    <circle cx="76" cy="128" r="5.5" fill-opacity="0.24"/>
+    <circle cx="186" cy="136" r="6.2" fill-opacity="0.22"/>
+    <circle cx="96" cy="154" r="2.1" fill-opacity="0.78"/>
+    <circle cx="162" cy="148" r="2.4" fill-opacity="0.86"/>
+  </g>
+  <!-- Subtle crimson seal accent -->
+  <rect x="174" y="50" width="22" height="22" rx="4.5" fill="#B82921" stroke="#FF8D7A" stroke-width="1.4"/>
+  <circle cx="185" cy="61" r="4.2" fill="#FFE7BE"/>
+</svg>

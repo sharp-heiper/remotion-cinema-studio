@@ -1,0 +1,13 @@
+# 纯码影业（remotion-cinema-studio）Python 脚本依赖清单
+# 仅在需要运行离线 Python 脚本时按需安装（纯前端/WebGL2 视频工程无需安装）：
+# - 基础安装（音频母带 audio-mastering-template.py + .glb/.obj 真 3D 网格烘焙 bake-mesh-to-stardust.py）：
+#     pip install -r requirements.txt
+# - 完整安装（额外支持静态图烘焙 bake-stardust-cloud.py、--sheet4 多视图雕刻、--diag-turntable 诊断图与 SciPy 滤波增强）：
+#     pip install -r requirements.txt scipy Pillow
+
+# 核心必装
+numpy>=1.24
+
+# 按需可选依赖（也可直接用上方完整安装命令追加安装）：
+# scipy>=1.10   # 音频母带高精度重采样增强（缺失时自动回退纯 NumPy）；bake-stardust-cloud.py 与 --sheet4 多视图雕刻启动必需
+# Pillow>=10.0  # bake-stardust-cloud.py、--sheet4 多视图雕刻或 --diag-turntable 6 角度诊断图必需
