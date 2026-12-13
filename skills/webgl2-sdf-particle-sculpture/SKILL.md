@@ -3,7 +3,9 @@ name: webgl2-sdf-particle-sculpture
 description: 通用 WebGL2 与按需 Three.js 真 3D 光影造物及微米星尘雕塑规范（不限题材）：坚持纯代码与真 3D 网格优先（严禁默认推荐静态底图），涵盖 ThreeCinemaStage 混合舞台、bake-mesh-to-stardust 真 3D 点云烘焙、StardustSculptureCanvas 实体核心星尘、VolumetricBokehCanvas 景深柔环、VideoStardustCanvas 视频转星尘、纯净细星尘默认与真 6-DOF 运镜。
 ---
 
-# 通用 WebGL2 / Three.js 真 3D 粒子雕塑、混合舞台与真 3D 电影运镜规范（v3.25.1）
+# 通用 WebGL2 / Three.js 真 3D 粒子雕塑、混合舞台与真 3D 电影运镜规范（v3.29.0）
+
+> 全局跨题材创作与工程底线见 [rules/AGENTS.md](../../rules/AGENTS.md)。
 
 本技能在**剧本驱动美学路由选用真 3D 混合舞台、3D 光影粒子、立体雕塑、微米星尘或星河光流表现手法**时启用，适用于任意题材与任意色板（雕塑、山洞篝火群像、器物、建筑地标、数据光流、抽象隐喻；可自由适配暖金、赛博冷蓝、玉青、绯红、银白或水墨宣纸等配色），坚持**纯代码与真 3D 优先、严禁默认主动推荐静态底图**。
 
@@ -19,10 +21,11 @@ description: 通用 WebGL2 与按需 Three.js 真 3D 光影造物及微米星尘
 - **真 6-DOF 3D 摄影机、声明式运镜预设与连续性审计引擎**：[resources/CinemaCameraRig.ts](./resources/CinemaCameraRig.ts)（`evaluateCameraRig()` Fritsch–Carlson 单调 $C^1$ 样条 + 3 种运镜意图、`buildCameraShotKeyframes()` 4 套声明式运镜预设、`createBasReliefJibRig()` 浮雕零扭曲摇臂、`preflightCameraConstraints()` 7 项物理安全预检、`analyzeCutContinuity()` 180° 轴线/跳切连续性审计、`projectRigPointToScreen()` 与 `cameraToShaderUniforms()`）。
 - **确定性随机、SDF 表面采样与 3D 光流丝带数学库**：[resources/DeterministicSdfLib.ts](./resources/DeterministicSdfLib.ts)（`createRng(seed)`、`smin`、`sampleSdfSurface()`、`generateRibbonParticles()`）。
 - **零 Three.js WebGL2 跨层深度 3D 粒子渲染引擎**：[resources/ParticleSculptureCanvas.tsx](./resources/ParticleSculptureCanvas.tsx)（支持 `terrainDepth` 山脊遮挡、GPU 形变、`closeupDamp` + `highlightKnee` 与严格 GPU 释放）。
-- **实体核心星尘雕塑渲染引擎**：[resources/StardustSculptureCanvas.tsx](./resources/StardustSculptureCanvas.tsx)（Pass 1A `DEPTH_COMPONENT16` 硬件 Z-Buffer 实体暗芯 + Pass 1B 针尖 PSF `exp(-29*r²)` + Pass 2 高光阈值软膝盖辉光 `bloomThreshold`；支持 13 种 `StardustRenderStyle` 材质风格（含 `hybrid-c1..c4` / `monument-c1`）与 `StardustStyleContext`、5 种凝形入场文法（`coalesceMode`：`cinema21` / `beam-pour` / `spiral-vortex` / `wind-carve` / `mist-reveal`）、消散永续流动星海（`dissolvePersist` + `persistStarMix` 保护）及 `webglcontextrestored` 恢复重绘 `gl.finish()` 防白闪闭环；默认 `bokehField="monument-stardust"` 提供丰富多层次零大圆斑纯净闪烁星海、`worldRotation` 3D 欧拉旋转、等点数层流配对 `buildStardustMorphPair()` 与确定性星河丝带 `buildStardustRibbonBuffer()`）。
+- **实体核心星尘雕塑渲染引擎**：[resources/StardustSculptureCanvas.tsx](./resources/StardustSculptureCanvas.tsx)（Pass 1A `DEPTH_COMPONENT16` 硬件 Z-Buffer 实体暗芯 + Pass 1B 针尖 PSF `exp(-29*r²)` + Pass 2 高光阈值软膝盖辉光 `bloomThreshold`；支持 13 种 `StardustRenderStyle` 材质风格（含 `hybrid-c1..c4` / `monument-c1`）与 `StardustStyleContext`、**夜戏外景定向电影布光与高光软压（`StardustNightRelight` / `NightLookMode` / `NightPalettePreset` / `fineDetail`）**、5 种凝形入场文法（`coalesceMode`）、消散永续流动星海（`dissolvePersist` + `persistStarMix` 保护）及 `webglcontextrestored` 恢复重绘 `gl.finish()` 防白闪闭环；默认 `bokehField="monument-stardust"` 提供丰富多层次零大圆斑纯净闪烁星海、`worldRotation` 3D 欧拉旋转、等点数层流配对 `buildStardustMorphPair()`、单股星河丝带 `buildStardustRibbonBuffer()` 以及 **v3.26.0 新增的 20 万+ 颗四层暖鎏金双带星河生成器 `buildDualGalaxyRibbonBuffer()` 与防 ACES 漂白色板 `WARM_MOLTEN_GOLD_RIBBON_PALETTE`**）。
+- **纯代码 3D 多面体抛体点云与重力弹道引擎（v3.26.0 新增）**：[resources/SculptedProjectileCloud.ts](./resources/SculptedProjectileCloud.ts)（`buildSculptedProjectileCloud()` 确定性 360° 风化多面体岩石/碎片微米点云 + `evaluateBallisticProjectile()` 重力抛物线与三轴角速度翻滚求解器，直通 `StardustSculptureCanvas` 用于动作留白空镜与撞击帧毫秒对齐）。
 - **小幅度姿态插值与 3D 抛体物理工具**：[resources/PoseSequenceKinematics.ts](./resources/PoseSequenceKinematics.ts)（适合小幅度慢节奏意象过渡与独立 3D 抛体物理轨迹；**大幅度动势优先用空镜留白 + 纯代码独立 3D 飞体/尘浪 + 6-DOF 运镜、真 3D 网格或连续视频表现，严禁静态底图硬切动作、4 帧硬 morph 或僵硬骨骼木偶**）。
 - **可选遗留兼容脚本（非默认推荐）**：[scripts/bake-stardust-cloud.py](./scripts/bake-stardust-cloud.py)（仅当用户主动提供照片/静态图并要求转星尘点云时按需使用，严限静态/微动、偏航 `≤ ±8°` 且必须清空 `wisp=0` 防糊边；默认创作禁止主动推荐静态底图烘焙）。
-- **动工前必读实战避雷宝典**：[references/pitfalls-and-recipes.md](./references/pitfalls-and-recipes.md)（完整收录 15 大实战翻车陷阱与直接可用的 GLSL/SDF/真 3D 配方）。
+- **动工前必读实战避雷宝典**：[references/pitfalls-and-recipes.md](./references/pitfalls-and-recipes.md)（完整收录 20 大实战翻车陷阱与直接可用的 GLSL/SDF/星河/真 3D 配方）。
 
 ## 1. 写意粒子人物/器物常见避坑（仅在写意造型风格下适用）
 
@@ -61,7 +64,7 @@ description: 通用 WebGL2 与按需 Three.js 真 3D 光影造物及微米星尘
 ## 4. 真 6 自由度 3D 电影摄影机引擎体系（拒绝 2D `scale` 假拉近）
 
 - **全引擎统一透视锁定**：`CinemaCameraRig.ts` 输出完整 6-DOF 状态（`pos`、`target`、`up`、`right`、`fwd`、`fov`、`roll`、`defocus`），跨 `ThreeCinemaStage`（`syncThreeCameraToCinemaRig` `< 0.01px` 亚像素一致 + `u_defocus` 虚焦散景）、`StardustSculptureCanvas`、`ParticleSculptureCanvas`、`TerrainSandboxCanvas` 与 `ShaderCanvas`（`u_camYaw / u_camPitch` 背景空间视差）100% 同步；
-- **单调防过冲样条与 3 种运镜意图**：`evaluateCameraRig(sec, keyframes, { intent, allowOvershoot: false, minTargetDistance, handheld, shakes })` 支持 `'pass-through'`（连续平滑穿点）、`'stop-at-keyframes'`（关键帧稳停零漂移）与 `'constant-speed'`（弧长重参数化匀速巡航），内置天顶平行输运防翻转（`|fwd.y| > 0.85` 零跳变）与 $C^1$ 注视点球面平滑绕避；
+- **单调防过冲样条与 3 种运镜意图**：`evaluateCameraRig(sec, keyframes, { intent, allowOvershoot: false, minTargetDistance, handheld, shakes })` 支持 `'pass-through'`（连续平滑穿点）、`'stop-at-keyframes'`（关键帧稳停零漂移）与 `'constant-speed'`（弧长重参数化匀速巡航），内置最小旋转平行传输防翻转（跨过正天顶/正天底 `(0, ±1, 0)` 及大角度俯仰均严格连续，手动单帧运镜跨越正天顶须传入 `parallelTransportUp()` 连续参考 `up` 或显式 `up`）与 $C^1$ 注视点球面平滑绕避；
 - **4 套声明式镜头预设与双审计器**：可直接调用 `buildCameraShotKeyframes({ kind: 'push-lock' | 'orbit-frame' | 'crane-rise' | 'track-follow', ... })`（自带起止留白 `holdStartSec/holdEndSec` 与光学拉焦 `rackFocus`），并用 `preflightCameraConstraints()` 预检 7 类穿模/甩镜/出画风险、用 `analyzeCutContinuity()` 核验相邻镜头动势与 180° 轴线衔接。
 
 ## 5. 1080p 1:1 原尺寸与局部 2× 放大裁切审片红线（v3.22）

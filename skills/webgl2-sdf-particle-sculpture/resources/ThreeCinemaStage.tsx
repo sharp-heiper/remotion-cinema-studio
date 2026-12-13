@@ -1,7 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { AbsoluteFill, continueRender, delayRender, useCurrentFrame, useVideoConfig } from 'remotion';
+import { AbsoluteFill, cancelRender, continueRender, delayRender, useCurrentFrame, useVideoConfig } from 'remotion';
 import * as THREE from 'three';
+import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
 import { GLTFLoader, type GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
 
 /**
  * 纯码影业 · Three.js 统一真 3D 舞台 + 实时阴影 + 同深度缓冲星尘火星 + 自定义 GLSL 电影后期引擎（ThreeCinemaStage v3.23.1）
@@ -29,6 +31,8 @@ export interface ThreeCinemaCameraInput {
   fov?: number;
   /** 横滚角（弧度），当未显式传入已含 roll 的 up 向量时自动绕视线轴旋转 */
   roll?: number;
+  /** 可 JSON 序列化的预滚转标记（为 true 时表示 up 已含 roll，不重复叠加横滚） */
+  upPreRolled?: boolean;
   /** 光学虚焦散景程度 0..1（无缝承接 CinemaCameraRig.evaluateCameraRig 的 defocus 输出） */
   defocus?: number;
   near?: number;
@@ -162,6 +166,8 @@ export interface ThreeCinemaStageProps {
   /** 光学虚焦散景覆盖（0..1，未传时自动读取 camera.defocus） */
   defocus?: number;
   quality?: 'final' | 'preview';
+  /** 可选本地自托管 Draco 解码器目录（如 `staticFile('draco/')`；不依赖外网 CDN） */
+  dracoDecoderPath?: string;
   /** 用户自定义一次性构建回调（返回值若是清理函数将在卸载时调用） */
   onSetup?: (ctx: Omit<ThreeStageFrameContext, 'sec' | 'frame'>) => void | (() => void);
   /** 用户自定义逐帧同步确定性更新回调（在 `renderer.render` 之前同步调用） */
@@ -542,71 +548,134 @@ function toThreeColor(input: string | ThreeVec3 | undefined, fallbackHex: string
   return new THREE.Color(input[0], input[1], input[2]);
 }
 
+function computeDefaultUnrolledRigBasis(fwd: ThreeVec3): { right0: ThreeVec3; up0: ThreeVec3 } {
+  const normVec = (x: number, y: number, z: number, fallback: ThreeVec3 = [0, 1, 0]): ThreeVec3 => {
+    const l = Math.hypot(x, y, z);
+    return l > 1e-7 ? [x / l, y / l, z / l] : fallback;
+  };
+  const ay = Math.abs(fwd[1]);
+  const t = Math.max(0, Math.min(1, (ay - 0.85) / 0.145));
+  const tPole = t * t * (3 - 2 * t);
+  const hMax = Math.max(Math.abs(fwd[0]), Math.abs(fwd[2]));
+  const hLen = Math.hypot(fwd[0], fwd[2]);
+  const poleSign = fwd[1] <= 0 ? 1 : -1;
+  const poleX = hMax > 1e-12 ? poleSign * (fwd[0] / hLen) : 0;
+  const poleZ = hMax > 1e-12 ? poleSign * (fwd[2] / hLen) : (fwd[1] <= 0 ? -1 : 1);
+  const refUp = normVec(poleX * tPole, 1 - tPole, poleZ * tPole, [0, 1, 0]);
+  let rx0 = fwd[1] * refUp[2] - fwd[2] * refUp[1];
+  let ry0 = fwd[2] * refUp[0] - fwd[0] * refUp[2];
+  let rz0 = fwd[0] * refUp[1] - fwd[1] * refUp[0];
+  if (rx0 * rx0 + ry0 * ry0 + rz0 * rz0 < 1e-6) {
+    rx0 = 1;
+    ry0 = 0;
+    rz0 = 0;
+  }
+  const right0 = normVec(rx0, ry0, rz0, [1, 0, 0]);
+  const up0 = normVec(
+    right0[1] * fwd[2] - right0[2] * fwd[1],
+    right0[2] * fwd[0] - right0[0] * fwd[2],
+    right0[0] * fwd[1] - right0[1] * fwd[0],
+    [0, 1, 0]
+  );
+  return { right0, up0 };
+}
+
+function isThreeCameraUpPreRolled(
+  fwd: ThreeVec3,
+  uNorm: ThreeVec3,
+  roll: number,
+  explicitFlag: boolean | undefined,
+  rawUp: ThreeVec3 | undefined
+): boolean {
+  if (explicitFlag === true) return true;
+  if (explicitFlag === false) return false;
+  if ((rawUp as { __cinemaRigPreRolled?: boolean } | undefined)?.__cinemaRigPreRolled === true) return true;
+  if (!Number.isFinite(roll) || Math.abs(roll) <= 1e-7) return false;
+  const def = computeDefaultUnrolledRigBasis(fwd);
+  const cr = Math.cos(roll);
+  const sr = Math.sin(roll);
+  const preUpX = -def.right0[0] * sr + def.up0[0] * cr;
+  const preUpY = -def.right0[1] * sr + def.up0[1] * cr;
+  const preUpZ = -def.right0[2] * sr + def.up0[2] * cr;
+  const diff = Math.hypot(uNorm[0] - preUpX, uNorm[1] - preUpY, uNorm[2] - preUpZ);
+  const angMod = Math.abs((((roll + Math.PI) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2) - Math.PI);
+  const tol = Math.min(1e-4, Math.max(1e-7, angMod * 0.05));
+  return diff <= tol;
+}
+
 function computeResolvedRigBasis(cam: ThreeCinemaCameraInput): {
   right: ThreeVec3;
   up: ThreeVec3;
   fwd: ThreeVec3;
 } {
+  const normVec = (x: number, y: number, z: number, fallback: ThreeVec3 = [0, 1, 0]): ThreeVec3 => {
+    const l = Math.hypot(x, y, z);
+    return l > 1e-7 ? [x / l, y / l, z / l] : fallback;
+  };
   const dx = cam.target[0] - cam.pos[0];
   const dy = cam.target[1] - cam.pos[1];
   const dz = cam.target[2] - cam.pos[2];
   const fLen = Math.hypot(dx, dy, dz) || 1;
   const fwd: ThreeVec3 = [dx / fLen, dy / fLen, dz / fLen];
 
+  let right0: ThreeVec3 | null = null;
+  let up0: ThreeVec3 | null = null;
+  let usedHint = false;
+  let hintUpNorm: ThreeVec3 | null = null;
+
   if (cam.up) {
-    // 正交归一化已传入的 up（CinemaCameraRig.evaluateCameraRig 的 cam.up 已包含 roll）
     const dotFU = fwd[0] * cam.up[0] + fwd[1] * cam.up[1] + fwd[2] * cam.up[2];
-    let ux = cam.up[0] - fwd[0] * dotFU;
-    let uy = cam.up[1] - fwd[1] * dotFU;
-    let uz = cam.up[2] - fwd[2] * dotFU;
-    const uLen = Math.hypot(ux, uy, uz) || 1;
-    ux /= uLen;
-    uy /= uLen;
-    uz /= uLen;
-    // 右手系屏幕右轴 right = cross(fwd, up)
-    const rx = fwd[1] * uz - fwd[2] * uy;
-    const ry = fwd[2] * ux - fwd[0] * uz;
-    const rz = fwd[0] * uy - fwd[1] * ux;
-    const rLen = Math.hypot(rx, ry, rz) || 1;
-    return {
-      right: [rx / rLen, ry / rLen, rz / rLen],
-      up: [ux, uy, uz],
-      fwd,
-    };
+    const ux = cam.up[0] - fwd[0] * dotFU;
+    const uy = cam.up[1] - fwd[1] * dotFU;
+    const uz = cam.up[2] - fwd[2] * dotFU;
+    if (Math.hypot(ux, uy, uz) > 1e-5) {
+      const un = normVec(ux, uy, uz);
+      // 右手系屏幕右轴 right = cross(fwd, up)
+      const rx0 = fwd[1] * un[2] - fwd[2] * un[1];
+      const ry0 = fwd[2] * un[0] - fwd[0] * un[2];
+      const rz0 = fwd[0] * un[1] - fwd[1] * un[0];
+      if (Math.hypot(rx0, ry0, rz0) > 1e-5) {
+        right0 = normVec(rx0, ry0, rz0, [1, 0, 0]);
+        up0 = normVec(
+          right0[1] * fwd[2] - right0[2] * fwd[1],
+          right0[2] * fwd[0] - right0[0] * fwd[2],
+          right0[0] * fwd[1] - right0[1] * fwd[0],
+          [0, 1, 0]
+        );
+        hintUpNorm = up0;
+        usedHint = true;
+      }
+    }
   }
 
-  const refUp: ThreeVec3 = Math.abs(fwd[1]) > 0.999 ? [0, 0, -1] : [0, 1, 0];
-  let rx = fwd[1] * refUp[2] - fwd[2] * refUp[1];
-  let ry = fwd[2] * refUp[0] - fwd[0] * refUp[2];
-  let rz = fwd[0] * refUp[1] - fwd[1] * refUp[0];
-  const rLen = Math.hypot(rx, ry, rz) || 1;
-  rx /= rLen;
-  ry /= rLen;
-  rz /= rLen;
-
-  let ux = ry * fwd[2] - rz * fwd[1];
-  let uy = rz * fwd[0] - rx * fwd[2];
-  let uz = rx * fwd[1] - ry * fwd[0];
-
-  const roll = cam.roll ?? 0;
-  if (Math.abs(roll) > 1e-7) {
-    const cr = Math.cos(roll);
-    const sr = Math.sin(roll);
-    const nrx = rx * cr + ux * sr;
-    const nry = ry * cr + uy * sr;
-    const nrz = rz * cr + uz * sr;
-    const nux = ux * cr - rx * sr;
-    const nuy = uy * cr - ry * sr;
-    const nuz = uz * cr - rz * sr;
-    rx = nrx;
-    ry = nry;
-    rz = nrz;
-    ux = nux;
-    uy = nuy;
-    uz = nuz;
+  if (!right0 || !up0) {
+    const def = computeDefaultUnrolledRigBasis(fwd);
+    right0 = def.right0;
+    up0 = def.up0;
   }
 
-  return { right: [rx, ry, rz], up: [ux, uy, uz], fwd };
+  const rawRoll = cam.roll ?? 0;
+  const isPreRolled = usedHint && hintUpNorm
+    ? isThreeCameraUpPreRolled(fwd, hintUpNorm, rawRoll, cam.upPreRolled, cam.up)
+    : false;
+  const roll = usedHint && isPreRolled ? 0 : rawRoll;
+  if (Math.abs(roll) <= 1e-7) {
+    return { right: right0, up: up0, fwd };
+  }
+
+  const cr = Math.cos(roll);
+  const sr = Math.sin(roll);
+  const right: ThreeVec3 = [
+    right0[0] * cr + up0[0] * sr,
+    right0[1] * cr + up0[1] * sr,
+    right0[2] * cr + up0[2] * sr,
+  ];
+  const up: ThreeVec3 = [
+    up0[0] * cr - right0[0] * sr,
+    up0[1] * cr - right0[1] * sr,
+    up0[2] * cr - right0[2] * sr,
+  ];
+  return { right, up, fwd };
 }
 
 /**
@@ -918,7 +987,7 @@ function buildCampfireRig(spec: ThreeCampfireSpec): CampfireRigHandles {
   for (let i = 0; i < logCount; i++) {
     const ang = (i / logCount) * Math.PI * 2 + (rand() - 0.5) * 0.28;
     const logGeo = new THREE.CylinderGeometry(0.032 * sc, 0.044 * sc, 0.42 * sc, 10);
-    const logMesh = new THREE.Mesh(logGeo, woodMat.clone());
+    const logMesh = new THREE.Mesh(logGeo, i === 0 ? woodMat : woodMat.clone());
     logMesh.position.set(Math.cos(ang) * 0.085 * sc, 0.045 * sc, Math.sin(ang) * 0.085 * sc);
     logMesh.rotation.z = Math.cos(ang) * 1.12;
     logMesh.rotation.x = Math.sin(ang) * 1.12;
@@ -1048,14 +1117,33 @@ function buildEmberPoints(spec: ThreeEmberFieldSpec): {
 
 const gltfPromiseCache = new Map<string, Promise<GLTF>>();
 
-function loadCachedGltf(src: string): Promise<GLTF> {
-  const hit = gltfPromiseCache.get(src);
+function loadCachedGltf(src: string, dracoDecoderPath?: string): Promise<GLTF> {
+  const cacheKey = `${src}||${dracoDecoderPath ?? ''}`;
+  const hit = gltfPromiseCache.get(cacheKey);
   if (hit) return hit;
   const loader = new GLTFLoader();
+  let dracoLoader: DRACOLoader | null = null;
+  if (dracoDecoderPath) {
+    dracoLoader = new DRACOLoader();
+    dracoLoader.setDecoderPath(dracoDecoderPath);
+    loader.setDRACOLoader(dracoLoader);
+  }
   const p = new Promise<GLTF>((resolve, reject) => {
-    loader.load(src, resolve, undefined, reject);
+    loader.load(
+      src,
+      (gltf) => {
+        if (dracoLoader) dracoLoader.dispose();
+        resolve(gltf);
+      },
+      undefined,
+      (err) => {
+        if (dracoLoader) dracoLoader.dispose();
+        gltfPromiseCache.delete(cacheKey);
+        reject(err);
+      }
+    );
   });
-  gltfPromiseCache.set(src, p);
+  gltfPromiseCache.set(cacheKey, p);
   return p;
 }
 
@@ -1070,6 +1158,7 @@ interface PostComposerResources {
   compMat: THREE.RawShaderMaterial;
   w: number;
   h: number;
+  quality: 'final' | 'preview';
   dispose: () => void;
 }
 
@@ -1173,6 +1262,7 @@ function createPostComposer(
     compMat,
     w,
     h,
+    quality,
     dispose: () => {
       depthTex.dispose();
       sceneTarget.dispose();
@@ -1185,6 +1275,15 @@ function createPostComposer(
   };
 }
 
+interface NodeInitialPose {
+  node: THREE.Object3D;
+  position: THREE.Vector3;
+  quaternion: THREE.Quaternion;
+  scale: THREE.Vector3;
+  visible: boolean;
+  morphTargetInfluences: number[] | null;
+}
+
 interface MountedModelEntry {
   wrapper: THREE.Group;
   gltf: GLTF;
@@ -1192,6 +1291,60 @@ interface MountedModelEntry {
   overrideMaterial: THREE.Material | null;
   mixer: THREE.AnimationMixer | null;
   activeClip: THREE.AnimationClip | null;
+  initialPose: NodeInitialPose[];
+  skeletons: THREE.Skeleton[];
+  poseModified: boolean;
+}
+
+function captureModelInitialPose(root: THREE.Object3D): {
+  initialPose: NodeInitialPose[];
+  skeletons: THREE.Skeleton[];
+} {
+  const initialPose: NodeInitialPose[] = [];
+  const skeletonSet = new Set<THREE.Skeleton>();
+  root.traverse((node) => {
+    const mesh = node as THREE.Mesh;
+    const skinned = node as THREE.SkinnedMesh;
+    if (skinned.isSkinnedMesh && skinned.skeleton) {
+      skeletonSet.add(skinned.skeleton);
+    }
+    initialPose.push({
+      node,
+      position: node.position.clone(),
+      quaternion: node.quaternion.clone(),
+      scale: node.scale.clone(),
+      visible: node.visible,
+      morphTargetInfluences: Array.isArray(mesh.morphTargetInfluences)
+        ? [...mesh.morphTargetInfluences]
+        : null,
+    });
+  });
+  return { initialPose, skeletons: Array.from(skeletonSet) };
+}
+
+function restoreModelInitialPose(entry: MountedModelEntry): void {
+  for (const sk of entry.skeletons) {
+    sk.pose();
+  }
+  for (const snap of entry.initialPose) {
+    snap.node.position.copy(snap.position);
+    snap.node.quaternion.copy(snap.quaternion);
+    snap.node.scale.copy(snap.scale);
+    snap.node.visible = snap.visible;
+    if (snap.morphTargetInfluences) {
+      const mesh = snap.node as THREE.Mesh;
+      if (Array.isArray(mesh.morphTargetInfluences)) {
+        const len = Math.min(mesh.morphTargetInfluences.length, snap.morphTargetInfluences.length);
+        for (let i = 0; i < len; i++) {
+          mesh.morphTargetInfluences[i] = snap.morphTargetInfluences[i];
+        }
+      }
+    }
+  }
+  entry.clonedRoot.updateMatrixWorld(true);
+  for (const sk of entry.skeletons) {
+    sk.update();
+  }
 }
 
 export const ThreeCinemaStage: React.FC<ThreeCinemaStageProps> = ({
@@ -1215,6 +1368,7 @@ export const ThreeCinemaStage: React.FC<ThreeCinemaStageProps> = ({
   filmGrain = 0.018,
   defocus,
   quality = 'final',
+  dracoDecoderPath,
   onSetup,
   onFrame,
   style,
@@ -1225,6 +1379,12 @@ export const ThreeCinemaStage: React.FC<ThreeCinemaStageProps> = ({
   const sec = frame / fps;
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [contextEpoch, setContextEpoch] = useState(0);
+  const contextLostRef = useRef(false);
+  const disposingRef = useRef(false);
+  const isRestoringRef = useRef(false);
+  const pendingRestoreHandleRef = useRef<number | null>(null);
+  const restoreTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const engineRef = useRef<{
     renderer: THREE.WebGLRenderer;
     scene: THREE.Scene;
@@ -1243,13 +1403,14 @@ export const ThreeCinemaStage: React.FC<ThreeCinemaStageProps> = ({
 
   const modelsLoadKey = useMemo(
     () =>
+      `${dracoDecoderPath ?? ''}::` +
       models
         .map(
           (m, idx) =>
             `${m.id ?? idx}:${m.src}:${m.materialPreset ?? 'keep'}:${m.normalizeHeight ?? 0}:${m.castShadow ?? true}:${m.receiveShadow ?? true}`
         )
         .join('|'),
-    [models]
+    [models, dracoDecoderPath]
   );
 
   // L09 防竞态：加载 GLTF 期间由 delayRender 锁帧，且必须等模型挂入场景并完成当前帧绘制后才释放 continueRender
@@ -1262,10 +1423,61 @@ export const ThreeCinemaStage: React.FC<ThreeCinemaStageProps> = ({
   const targetW = Math.max(16, Math.round(width * renderScale));
   const targetH = Math.max(16, Math.round(height * renderScale));
 
-  // 1. 初始化 WebGLRenderer 与根场景树，卸载时彻底释放 GPU 资源并归还上下文
+  const releasePendingRestore = () => {
+    if (restoreTimerRef.current !== null) {
+      clearTimeout(restoreTimerRef.current);
+      restoreTimerRef.current = null;
+    }
+    const h = pendingRestoreHandleRef.current;
+    if (h !== null) {
+      pendingRestoreHandleRef.current = null;
+      continueRender(h);
+    }
+  };
+
+  const triggerContextAwait = (reason: string) => {
+    contextLostRef.current = true;
+    if (pendingRestoreHandleRef.current === null) {
+      pendingRestoreHandleRef.current = delayRender(reason);
+    }
+    if (restoreTimerRef.current === null) {
+      restoreTimerRef.current = setTimeout(() => {
+        restoreTimerRef.current = null;
+        try {
+          cancelRender(new Error(`${reason} timed out after 8000ms.`));
+        } catch {
+          // cancelRender throws intentionally after recording failure
+        }
+        releasePendingRestore();
+      }, 8000);
+    }
+  };
+
+  // 1. 初始化 WebGLRenderer 与根场景树，卸载时彻底释放 GPU 资源并归还上下文（含 webglcontextlost/restored 防白闪闭环）
   useEffect(() => {
+    disposingRef.current = false;
+    isRestoringRef.current = false;
     const canvas = canvasRef.current;
     if (!canvas) return undefined;
+
+    const onLost = (e: Event) => {
+      if (disposingRef.current) return;
+      e.preventDefault();
+      console.warn('[ThreeCinemaStage] WebGL2 context lost, awaiting restore...');
+      triggerContextAwait('ThreeCinemaStage waiting for WebGL2 context restore');
+    };
+    const onRestored = () => {
+      if (disposingRef.current) return;
+      contextLostRef.current = false;
+      isRestoringRef.current = true;
+      if (restoreTimerRef.current !== null) {
+        clearTimeout(restoreTimerRef.current);
+        restoreTimerRef.current = null;
+      }
+      setContextEpoch((v) => v + 1);
+    };
+    canvas.addEventListener('webglcontextlost', onLost);
+    canvas.addEventListener('webglcontextrestored', onRestored);
 
     const renderer = new THREE.WebGLRenderer({
       canvas,
@@ -1324,6 +1536,15 @@ export const ThreeCinemaStage: React.FC<ThreeCinemaStageProps> = ({
     };
 
     return () => {
+      const rebuildingForRestore = isRestoringRef.current;
+      isRestoringRef.current = false;
+      disposingRef.current = true;
+      canvas.removeEventListener('webglcontextlost', onLost);
+      canvas.removeEventListener('webglcontextrestored', onRestored);
+      if (!rebuildingForRestore) {
+        releasePendingRestore();
+      }
+
       for (const [, handle] of pendingModelHandlesRef.current) {
         continueRender(handle);
       }
@@ -1350,16 +1571,20 @@ export const ThreeCinemaStage: React.FC<ThreeCinemaStageProps> = ({
         }
         mountedModelsRef.current.clear();
         cur.renderer.dispose();
-        try {
-          cur.renderer.forceContextLoss();
-        } catch {
-          // ignore if headless context doesn't expose WEBGL_lose_context
+        if (!rebuildingForRestore) {
+          try {
+            if (!cur.renderer.getContext().isContextLost()) {
+              cur.renderer.forceContextLoss();
+            }
+          } catch {
+            // ignore if headless context doesn't expose WEBGL_lose_context
+          }
         }
       }
       engineRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [contextEpoch]);
 
   // 2. 重建程序化布景（山洞 / 碑台）
   useEffect(() => {
@@ -1370,7 +1595,7 @@ export const ThreeCinemaStage: React.FC<ThreeCinemaStageProps> = ({
     if (proceduralSet !== 'none') {
       eng.setGroup.add(buildProceduralSetGroup(proceduralSet, proceduralSetScale, proceduralSetSeed));
     }
-  }, [proceduralSet, proceduralSetScale, proceduralSetSeed]);
+  }, [proceduralSet, proceduralSetScale, proceduralSetSeed, contextEpoch]);
 
   // 3. 重建灯光组（未显式传 lights 时提供默认三点冷暖环境布光）
   const lightsKey = useMemo(() => JSON.stringify(lights ?? 'default-cinema-rig'), [lights]);
@@ -1462,7 +1687,7 @@ export const ThreeCinemaStage: React.FC<ThreeCinemaStageProps> = ({
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [lightsKey]);
+  }, [lightsKey, contextEpoch]);
 
   // 4. 重建程序化篝火与同深度缓冲火星/星尘粒子
   const campfireKey = useMemo(() => JSON.stringify(campfire ?? null), [campfire]);
@@ -1479,7 +1704,7 @@ export const ThreeCinemaStage: React.FC<ThreeCinemaStageProps> = ({
       eng.campfireHandles = handles;
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [campfireKey]);
+  }, [campfireKey, contextEpoch]);
 
   const embersKey = useMemo(() => JSON.stringify(embers ?? null), [embers]);
   useEffect(() => {
@@ -1494,7 +1719,7 @@ export const ThreeCinemaStage: React.FC<ThreeCinemaStageProps> = ({
       eng.emberHandles = handles;
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [embersKey]);
+  }, [embersKey, contextEpoch]);
 
   // 5. 加载 `.glb`/`.gltf` 模型（带序号锁定 delayRender，待真正绘制完再释放）
   useEffect(() => {
@@ -1502,13 +1727,18 @@ export const ThreeCinemaStage: React.FC<ThreeCinemaStageProps> = ({
     if (!eng) return undefined;
 
     for (const [, entry] of mountedModelsRef.current) {
+      if (entry.mixer) {
+        entry.mixer.stopAllAction();
+        entry.mixer.uncacheRoot(entry.clonedRoot);
+      }
       if (entry.overrideMaterial) entry.overrideMaterial.dispose();
     }
     mountedModelsRef.current.clear();
     eng.modelsGroup.clear();
 
     if (models.length === 0) {
-      setLoadedModelSeq((s) => s + 1);
+      const emptySeq = ++modelSeqRef.current;
+      setLoadedModelSeq(emptySeq);
       return undefined;
     }
 
@@ -1519,7 +1749,7 @@ export const ThreeCinemaStage: React.FC<ThreeCinemaStageProps> = ({
 
     Promise.all(
       models.map(async (spec, idx) => {
-        const gltf = await loadCachedGltf(spec.src);
+        const gltf = await loadCachedGltf(spec.src, dracoDecoderPath);
         return { spec, idx, gltf };
       })
     )
@@ -1535,7 +1765,7 @@ export const ThreeCinemaStage: React.FC<ThreeCinemaStageProps> = ({
         const curEng = engineRef.current;
         for (const { spec, idx, gltf } of loadedList) {
           const id = spec.id ?? `${spec.src}#${idx}`;
-          const clonedRoot = gltf.scene.clone(true);
+          const clonedRoot = SkeletonUtils.clone(gltf.scene);
           const presetMat = createMaterialForPreset(spec.materialPreset ?? 'keep');
 
           clonedRoot.traverse((node) => {
@@ -1550,19 +1780,30 @@ export const ThreeCinemaStage: React.FC<ThreeCinemaStageProps> = ({
           });
 
           if (spec.normalizeHeight && spec.normalizeHeight > 0) {
+            clonedRoot.updateMatrixWorld(true);
             const box = new THREE.Box3().setFromObject(clonedRoot);
             const size = new THREE.Vector3();
-            const center = new THREE.Vector3();
             box.getSize(size);
-            box.getCenter(center);
-            const normScale = spec.normalizeHeight / Math.max(1e-4, size.y);
-            clonedRoot.scale.multiplyScalar(normScale);
-            clonedRoot.position.set(-center.x * normScale, -box.min.y * normScale, -center.z * normScale);
+            if (!box.isEmpty() && Number.isFinite(size.y) && size.y > 1e-6) {
+              const normScale = spec.normalizeHeight / size.y;
+              clonedRoot.scale.multiplyScalar(normScale);
+              clonedRoot.updateMatrixWorld(true);
+              const b2 = new THREE.Box3().setFromObject(clonedRoot);
+              const c2 = new THREE.Vector3();
+              b2.getCenter(c2);
+              if (Number.isFinite(c2.x) && Number.isFinite(b2.min.y) && Number.isFinite(c2.z)) {
+                clonedRoot.position.x -= c2.x;
+                clonedRoot.position.y -= b2.min.y;
+                clonedRoot.position.z -= c2.z;
+                clonedRoot.updateMatrixWorld(true);
+              }
+            }
           }
 
           const wrapper = new THREE.Group();
           wrapper.add(clonedRoot);
           curEng.modelsGroup.add(wrapper);
+          const { initialPose, skeletons } = captureModelInitialPose(clonedRoot);
           mountedModelsRef.current.set(id, {
             wrapper,
             gltf,
@@ -1570,12 +1811,29 @@ export const ThreeCinemaStage: React.FC<ThreeCinemaStageProps> = ({
             overrideMaterial: presetMat,
             mixer: gltf.animations.length > 0 ? new THREE.AnimationMixer(clonedRoot) : null,
             activeClip: null,
+            initialPose,
+            skeletons,
+            poseModified: false,
           });
         }
         setLoadedModelSeq(mySeq);
       })
       .catch((err) => {
-        console.error('[ThreeCinemaStage] Failed to load GLTF model:', err);
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        const isDraco = /draco|KHR_draco_mesh_compression/i.test(rawMsg);
+        const detail =
+          isDraco && !dracoDecoderPath
+            ? `Draco-compressed GLB/glTF requires dracoDecoderPath (local decoder directory) or decompressing via 'npx @gltf-transform/cli copy in.glb out.glb': ${rawMsg}`
+            : rawMsg;
+        const loadErr = new Error(`[ThreeCinemaStage] Failed to load GLTF model: ${detail}`);
+        console.error(loadErr.message);
+        if (!cancelled) {
+          try {
+            cancelRender(loadErr);
+          } catch {
+            // cancelRender throws intentionally after recording failure
+          }
+        }
         const h = pendingModelHandlesRef.current.get(mySeq);
         if (h !== undefined) {
           pendingModelHandlesRef.current.delete(mySeq);
@@ -1592,14 +1850,19 @@ export const ThreeCinemaStage: React.FC<ThreeCinemaStageProps> = ({
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [modelsLoadKey]);
+  }, [modelsLoadKey, contextEpoch]);
 
   // 6. 逐帧同步确定性更新与渲染（含 HDR 后期管线与 delayRender 解锁）
   useEffect(() => {
     const eng = engineRef.current;
-    if (!eng) return;
+    if (!eng || contextLostRef.current) return;
 
     const { renderer, scene, camera } = eng;
+    const rawGl = renderer.getContext();
+    if (rawGl.isContextLost()) {
+      triggerContextAwait('ThreeCinemaStage waiting for WebGL2 context restore');
+      return;
+    }
     if (renderer.domElement.width !== targetW || renderer.domElement.height !== targetH) {
       renderer.setSize(targetW, targetH, false);
     }
@@ -1634,7 +1897,11 @@ export const ThreeCinemaStage: React.FC<ThreeCinemaStageProps> = ({
         entry.wrapper.scale.setScalar(1);
       }
 
-      if (entry.mixer && entry.gltf.animations.length > 0 && (spec.clipName !== undefined || spec.clipIndex !== undefined || spec.animationTimeSec !== undefined)) {
+      const hasAnimProps =
+        spec.clipName !== undefined ||
+        spec.clipIndex !== undefined ||
+        spec.animationTimeSec !== undefined;
+      if (entry.mixer && entry.gltf.animations.length > 0 && hasAnimProps) {
         const clip =
           spec.clipName !== undefined
             ? (THREE.AnimationClip.findByName(entry.gltf.animations, spec.clipName) ?? null)
@@ -1642,13 +1909,27 @@ export const ThreeCinemaStage: React.FC<ThreeCinemaStageProps> = ({
         if (clip) {
           if (entry.activeClip !== clip) {
             entry.mixer.stopAllAction();
+            restoreModelInitialPose(entry);
             const act = entry.mixer.clipAction(clip);
             act.reset();
             act.play();
             entry.activeClip = clip;
           }
-          entry.mixer.setTime(Math.max(0, spec.animationTimeSec ?? sec));
+          const rawAnimT = spec.animationTimeSec ?? sec;
+          const safeAnimT = Number.isFinite(rawAnimT) ? Math.max(0, rawAnimT) : 0;
+          entry.mixer.setTime(safeAnimT);
+          entry.poseModified = true;
+        } else if (entry.activeClip !== null || entry.poseModified) {
+          entry.mixer.stopAllAction();
+          entry.activeClip = null;
+          restoreModelInitialPose(entry);
+          entry.poseModified = false;
         }
+      } else if (entry.mixer && (entry.activeClip !== null || entry.poseModified)) {
+        entry.mixer.stopAllAction();
+        entry.activeClip = null;
+        restoreModelInitialPose(entry);
+        entry.poseModified = false;
       }
       modelObjMap.set(id, entry.wrapper);
     });
@@ -1712,7 +1993,7 @@ export const ThreeCinemaStage: React.FC<ThreeCinemaStageProps> = ({
       renderer.render(scene, camera);
     } else {
       renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
-      if (!eng.composer || eng.composer.w !== targetW || eng.composer.h !== targetH) {
+      if (!eng.composer || eng.composer.w !== targetW || eng.composer.h !== targetH || eng.composer.quality !== quality) {
         if (eng.composer) eng.composer.dispose();
         eng.composer = createPostComposer(renderer, targetW, targetH, quality);
       }
@@ -1753,6 +2034,16 @@ export const ThreeCinemaStage: React.FC<ThreeCinemaStageProps> = ({
 
       renderer.setRenderTarget(null);
       renderer.render(comp.quadScene, comp.quadCam);
+    }
+
+    rawGl.flush();
+    if (rawGl.isContextLost() || contextLostRef.current) {
+      triggerContextAwait('ThreeCinemaStage lost WebGL2 context mid-frame');
+      return;
+    }
+    if (pendingRestoreHandleRef.current !== null) {
+      rawGl.finish();
+      releasePendingRestore();
     }
 
     // 当前帧已完成真实 WebGL2 + 后期绘制，解锁已就绪的模型加载句柄

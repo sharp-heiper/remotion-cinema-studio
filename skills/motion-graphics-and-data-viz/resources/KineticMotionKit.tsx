@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useRef } from 'react';
-import { AbsoluteFill, continueRender, delayRender, interpolate, spring, useCurrentFrame, useVideoConfig } from 'remotion';
+import React, { useEffect, useMemo } from 'react';
+import { AbsoluteFill, cancelRender, continueRender, delayRender, interpolate, spring, useCurrentFrame, useVideoConfig } from 'remotion';
 
 /**
  * 纯码影业 · 2D 动态排印、数据叙事、SVG 路径演进与 2D 虚拟聚焦镜头积木（KineticMotionKit v3.4）
@@ -425,37 +425,52 @@ export const ParallaxStage25D: React.FC<ParallaxStage25DProps> = ({
   const { fps, width, height } = useVideoConfig();
   const sec = frame / fps;
 
-  const srcKey = useMemo(() => layers.map((l) => l.src ?? '').filter(Boolean).join('|'), [layers]);
-  const lockRef = useRef<(() => void) | null>(null);
+  const srcKey = useMemo(() => JSON.stringify(layers.map((l) => l.src ?? '').filter(Boolean)), [layers]);
 
   useEffect(() => {
-    if (!srcKey || typeof document === 'undefined' || typeof Image === 'undefined') return;
-    const urls = srcKey.split('|');
+    const urls: string[] = JSON.parse(srcKey);
+    if (urls.length === 0 || typeof document === 'undefined' || typeof Image === 'undefined') return;
     let cancelled = false;
     let released = false;
     const handle = delayRender(`ParallaxStage25D: waiting for ${urls.length} layer(s)`);
     const finish = () => {
       if (released) return;
       released = true;
-      lockRef.current = null;
       continueRender(handle);
     };
-    lockRef.current = finish;
-    const timer = setTimeout(finish, 4500);
-    Promise.allSettled(
+    const abortRender = (errMsg: string) => {
+      if (cancelled || released) return;
+      cancelled = true;
+      console.error(errMsg);
+      try {
+        cancelRender(new Error(errMsg));
+      } catch {
+        // ignore cancelRender unavailability outside Remotion render
+      }
+      finish();
+    };
+    const timer = setTimeout(() => {
+      abortRender(`[KineticMotionKit] ParallaxStage25D timed out after 4500ms waiting for ${urls.length} layer(s)`);
+    }, 4500);
+    Promise.all(
       urls.map(
         (u) =>
-          new Promise<void>((res) => {
+          new Promise<void>((res, rej) => {
             const img = new Image();
             img.onload = () => res();
-            img.onerror = () => res();
+            img.onerror = () => rej(new Error(`[KineticMotionKit] ParallaxStage25D failed to load layer image '${u}'`));
             img.src = u;
           })
       )
-    ).then(() => {
-      clearTimeout(timer);
-      if (!cancelled) finish();
-    });
+    )
+      .then(() => {
+        clearTimeout(timer);
+        if (!cancelled) finish();
+      })
+      .catch((err) => {
+        clearTimeout(timer);
+        abortRender(err instanceof Error ? err.message : String(err));
+      });
     return () => {
       cancelled = true;
       clearTimeout(timer);

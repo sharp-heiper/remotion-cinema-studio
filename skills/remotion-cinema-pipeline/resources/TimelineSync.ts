@@ -41,18 +41,26 @@ function parseSrtTimeToSec(token: string): number | null {
   return null;
 }
 
+const HTML_ENTITY_DECODE_MAP: Record<string, string> = {
+  nbsp: ' ',
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  '#39': "'",
+};
+
 function decodeHtmlEntities(input: string): string {
-  return input
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;/gi, "'");
+  return input.replace(/&(nbsp|amp|lt|gt|quot|apos|#39);/gi, (full, name: string) => {
+    return HTML_ENTITY_DECODE_MAP[name.toLowerCase()] ?? full;
+  });
 }
 
 function sanitizeCueLine(line: string): string {
-  return decodeHtmlEntities(line.replace(/<[^>]+>/g, ''))
+  return decodeHtmlEntities(
+    line.replace(/<\/?(?:i|b|u|s|em|strong|font|span|ruby|rt|c|v|lang)\b[^>]*>|<\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3}>/gi, '')
+  )
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -186,6 +194,9 @@ export interface SubtitleTrackBundle {
   hasSdhAnnotations: boolean;
 }
 
+const compactSrtField = (val: string | undefined): string =>
+  (val ?? '').replace(/\r\n|\r/g, '\n').replace(/\n[ \t]*\n+/g, '\n').trim();
+
 /** 将 TimelineSubtitleCue[] 格式化为可独立复用、继续编辑校译的标准 UTF-8 .srt 外挂字幕文本 */
 export function formatSrt(
   cues: readonly TimelineSubtitleCue[],
@@ -197,10 +208,10 @@ export function formatSrt(
 
   for (const c of sorted) {
     const bodyLines: string[] = [];
-    const mainText = (c.text ?? '').trim();
-    const secText = (c.secondaryText ?? '').trim();
-    const speaker = (c.speaker ?? '').trim();
-    const soundCue = (c.soundCue ?? '').trim();
+    const mainText = compactSrtField(c.text);
+    const secText = compactSrtField(c.secondaryText);
+    const speaker = compactSrtField(c.speaker).replace(/\s+/g, ' ');
+    const soundCue = compactSrtField(c.soundCue).replace(/\s+/g, ' ');
 
     if (track === 'primary') {
       if (mainText) bodyLines.push(mainText);
@@ -711,7 +722,7 @@ export function exportShotSheetJson(
   let cursorFrame = scenes.length > 0 ? Math.max(0, firstFrameAtOrAfter(scenes[0].startSec, safeFps)) : 0;
   const rows = scenes.map((s, idx) => {
     const durationSec = Number(Math.max(0, s.endSec - s.startSec).toFixed(3));
-    const startFrame = cursorFrame;
+    const startFrame = Math.min(totalFrames, Math.max(cursorFrame, Math.max(0, firstFrameAtOrAfter(s.startSec, safeFps))));
     const isFinalOverall = idx === scenes.length - 1 && effectiveCreditSec <= 0 && Math.abs(s.endSec - totalDurationSec) < 1e-4;
     const rawEnd = isFinalOverall ? totalFrames : firstFrameAtOrAfter(s.endSec, safeFps);
     const endFrame = Math.max(startFrame, Math.min(totalFrames, rawEnd));
@@ -781,7 +792,7 @@ export function exportShotSheetCsv(
   let cursorFrame = effectiveScenes.length > 0 ? Math.max(0, firstFrameAtOrAfter(effectiveScenes[0].startSec, safeFps)) : 0;
   const rows = effectiveScenes.map((s, idx) => {
     const durationSec = Number(Math.max(0, s.endSec - s.startSec).toFixed(3));
-    const startFrame = cursorFrame;
+    const startFrame = Math.min(totalFrames, Math.max(cursorFrame, Math.max(0, firstFrameAtOrAfter(s.startSec, safeFps))));
     const isFinalOverall = idx === effectiveScenes.length - 1 && Math.abs(s.endSec - totalDurationSec) < 1e-4;
     const rawEnd = isFinalOverall ? totalFrames : firstFrameAtOrAfter(s.endSec, safeFps);
     const endFrame = Math.max(startFrame, Math.min(totalFrames, rawEnd));
@@ -893,12 +904,14 @@ export function parseTimecodeToSec(input: string | number): number | null {
   }
   const parts = raw.replace(',', '.').split(':');
   if (parts.length === 2) {
+    if (!/^\d+$/.test(parts[0]) || !/^\d+(?:\.\d+)?$/.test(parts[1])) return null;
     const m = Number(parts[0]);
     const s = Number(parts[1]);
     if (!Number.isFinite(m) || !Number.isFinite(s) || m < 0 || s < 0 || s >= 60) return null;
     return m * 60 + s;
   }
   if (parts.length === 3) {
+    if (!/^\d+$/.test(parts[0]) || !/^\d+$/.test(parts[1]) || !/^\d+(?:\.\d+)?$/.test(parts[2])) return null;
     const h = Number(parts[0]);
     const m = Number(parts[1]);
     const s = Number(parts[2]);
@@ -958,20 +971,21 @@ export function locateFeedbackTimecode<T extends TimelineScene>(
   let sceneIndex = -1;
   let sceneId: string | null = null;
   let localSec = clamped;
-  for (let i = 0; i < scenes.length; i++) {
-    const s = scenes[i];
-    const atContentTail = i === scenes.length - 1 && clamped <= contentEnd + 1e-4 && clamped <= s.endSec + 1e-4;
-    if (clamped >= s.startSec - 1e-4 && (clamped < s.endSec - 1e-4 || atContentTail)) {
-      sceneIndex = i;
-      sceneId = s.id;
-      localSec = Math.max(0, clamped - s.startSec);
-      break;
-    }
-  }
-  if (sceneId === null && creditDur > 0 && clamped > contentEnd + 1e-4 && clamped <= maxTimelineSec + 1e-3) {
+  if (creditDur > 0 && clamped >= contentEnd - 1e-4 && clamped <= maxTimelineSec + 1e-3) {
     sceneIndex = scenes.length;
     sceneId = 'credit';
     localSec = Math.max(0, clamped - contentEnd);
+  } else {
+    for (let i = 0; i < scenes.length; i++) {
+      const s = scenes[i];
+      const atContentTail = creditDur <= 0 && i === scenes.length - 1 && clamped <= contentEnd + 1e-4 && clamped <= s.endSec + 1e-4;
+      if (clamped >= s.startSec - 1e-4 && (clamped < s.endSec - 1e-4 || atContentTail)) {
+        sceneIndex = i;
+        sceneId = s.id;
+        localSec = Math.max(0, clamped - s.startSec);
+        break;
+      }
+    }
   }
 
   return {
@@ -1091,8 +1105,13 @@ function validateAndSetSceneOverrideProp(
     errors.push(`Unknown scene override property '${sid}.${prop}'`);
     return;
   }
+  const strVal = typeof rawVal === 'string' ? unquoteChoiceVal(rawVal) : String(rawVal ?? '').trim();
   if (prop === 'variant') {
-    const uv = String(rawVal ?? '').trim().toUpperCase();
+    if (typeof rawVal !== 'string') {
+      errors.push(`Invalid variant '${String(rawVal)}' for '${sid}.variant' (expected string)`);
+      return;
+    }
+    const uv = strVal.toUpperCase();
     if (!VALID_CHOICE_VARIANTS.has(uv)) {
       errors.push(`Invalid variant '${String(rawVal)}' for '${sid}.variant'`);
       return;
@@ -1101,33 +1120,34 @@ function validateAndSetSceneOverrideProp(
     return;
   }
   if (prop === 'fidelity') {
-    const fid = typeof rawVal === 'string' ? unquoteChoiceVal(rawVal) : String(rawVal ?? '').trim();
-    if (!VALID_CHOICE_FIDELITY.has(fid)) {
+    if (typeof rawVal !== 'string' || !VALID_CHOICE_FIDELITY.has(strVal)) {
       errors.push(`Invalid fidelity '${String(rawVal)}' for '${sid}.fidelity'`);
       return;
     }
-    target.fidelity = fid;
+    target.fidelity = strVal;
     return;
   }
   if (prop === 'fontPreset') {
-    const fp = String(rawVal ?? '').trim();
-    if (!VALID_CHOICE_FONT_PRESETS.has(fp)) {
-      errors.push(`Invalid fontPreset '${fp}' for '${sid}.fontPreset'`);
+    if (typeof rawVal !== 'string' || !VALID_CHOICE_FONT_PRESETS.has(strVal)) {
+      errors.push(`Invalid fontPreset '${String(rawVal)}' for '${sid}.fontPreset'`);
       return;
     }
-    target.fontPreset = fp;
+    target.fontPreset = strVal;
     return;
   }
   if (prop === 'accentColor' || prop === 'secondaryColor') {
-    const col = typeof rawVal === 'string' ? unquoteChoiceVal(rawVal) : String(rawVal ?? '').trim();
-    if (!col) {
-      errors.push(`Empty color for '${sid}.${prop}'`);
+    if (typeof rawVal !== 'string' || !strVal) {
+      errors.push(`Invalid color '${String(rawVal)}' for '${sid}.${prop}' (expected non-empty string)`);
       return;
     }
-    target[prop] = col;
+    target[prop] = strVal;
     return;
   }
-  const n = typeof rawVal === 'number' ? rawVal : Number(String(rawVal ?? '').trim());
+  if (typeof rawVal !== 'number' && strVal.length === 0) {
+    errors.push(`Empty numeric value for '${sid}.${prop}'`);
+    return;
+  }
+  const n = typeof rawVal === 'number' ? rawVal : Number(strVal);
   if (prop === 'subtitleBottomPx') {
     if (!Number.isFinite(n) || n < 0) {
       errors.push(`Invalid subtitleBottomPx '${String(rawVal)}' for '${sid}.subtitleBottomPx'`);
@@ -1317,7 +1337,7 @@ export function parseChoiceShorthand(
       else if (/^(false|0|off|no)$/i.test(val)) out.showCredit = false;
       else out.errors.push(`Invalid showCredit boolean '${val}'`);
     } else if (key === 'sub' || key === 'subtitleBottomPx') {
-      const n = Number(val);
+      const n = val.length > 0 ? Number(val) : NaN;
       if (!Number.isFinite(n) || n < 0) out.errors.push(`Invalid subtitleBottomPx '${val}'`);
       else out.subtitleBottomPx = n;
     } else if (key.includes('.')) {
@@ -1332,8 +1352,11 @@ export function parseChoiceShorthand(
         out.errors.push(`Unknown scene '${sid}' in '${key}'`);
         continue;
       }
-      out.sceneOverrides[sid] = out.sceneOverrides[sid] ?? {};
-      validateAndSetSceneOverrideProp(out.sceneOverrides[sid], sid, prop, rawVal, out.errors);
+      const stagedPatch: Record<string, unknown> = {};
+      validateAndSetSceneOverrideProp(stagedPatch, sid, prop, rawVal, out.errors);
+      if (Object.keys(stagedPatch).length > 0) {
+        out.sceneOverrides[sid] = { ...(out.sceneOverrides[sid] ?? {}), ...stagedPatch };
+      }
     } else if (knownScenes.size > 0 ? knownScenes.has(key) : /^[A-Za-z0-9_-]+$/.test(key)) {
       const uv = val.toUpperCase();
       if (!VALID_CHOICE_VARIANTS.has(uv)) out.errors.push(`Invalid variant '${val}' for scene '${key}'`);
@@ -1528,7 +1551,7 @@ export interface GeoJsonSandboxResult {
   bbox: [number, number, number, number];
 }
 
-/** 将标准 GeoJSON (FeatureCollection/Point/MultiPoint/LineString/MultiLineString/GeometryCollection) 经纬度等比映射为 3D 沙盘峰、路线与标牌 */
+/** 将标准 GeoJSON (FeatureCollection/Point/MultiPoint/LineString/MultiLineString/Polygon/MultiPolygon/GeometryCollection) 经纬度等比映射为 3D 沙盘峰、路线与标牌（自动处理跨 ±180° 经线与真实数值高度归一化） */
 export function parseGeoJsonToSandbox(
   geojson: string | Record<string, unknown>,
   options: {
@@ -1556,49 +1579,110 @@ export function parseGeoJsonToSandbox(
         ? [doc]
         : [{ type: 'Feature', properties: {}, geometry: doc }];
 
+  const parseFinitePropNum = (v: unknown): number => {
+    if (typeof v === 'number') return Number.isFinite(v) ? v : NaN;
+    if (typeof v === 'string') {
+      const t = v.trim();
+      if (!t) return NaN;
+      const n = Number(t);
+      return Number.isFinite(n) ? n : NaN;
+    }
+    return NaN;
+  };
   const allCoords: [number, number][] = [];
+  const rawValues: number[] = [];
   const collectCoords = (coords: unknown) => {
     if (!Array.isArray(coords)) return;
-    if (coords.length >= 2 && typeof coords[0] === 'number' && typeof coords[1] === 'number') {
+    if (
+      coords.length >= 2 &&
+      typeof coords[0] === 'number' &&
+      typeof coords[1] === 'number' &&
+      Number.isFinite(coords[0]) &&
+      Number.isFinite(coords[1])
+    ) {
       allCoords.push([coords[0], coords[1]]);
       return;
     }
     for (const item of coords) collectCoords(item);
   };
-  const collectGeom = (geom: Record<string, unknown> | undefined) => {
+  const collectGeom = (geom: Record<string, unknown> | undefined, props: Record<string, unknown>) => {
     if (!geom || typeof geom !== 'object') return;
     if (geom.type === 'GeometryCollection' && Array.isArray(geom.geometries)) {
-      for (const sub of geom.geometries) collectGeom(sub as Record<string, unknown> | undefined);
+      for (const sub of geom.geometries) collectGeom(sub as Record<string, unknown> | undefined, props);
       return;
     }
-    collectCoords(geom.coordinates);
+    if (
+      geom.type === 'Point' ||
+      geom.type === 'MultiPoint' ||
+      geom.type === 'LineString' ||
+      geom.type === 'MultiLineString' ||
+      geom.type === 'Polygon' ||
+      geom.type === 'MultiPolygon'
+    ) {
+      collectCoords(geom.coordinates);
+      const rawVal = parseFinitePropNum(props[valueProperty]);
+      if (Number.isFinite(rawVal)) {
+        rawValues.push(rawVal);
+      }
+    }
   };
   for (const f of features) {
-    collectGeom(f.geometry as Record<string, unknown> | undefined);
+    const props = (f.properties as Record<string, unknown> | undefined) ?? {};
+    collectGeom(f.geometry as Record<string, unknown> | undefined, props);
   }
   if (allCoords.length === 0) {
     return { peaks: [], routes: [], pins: [], bbox: [0, 0, 0, 0] };
   }
 
-  let minLon = Number.POSITIVE_INFINITY;
-  let maxLon = Number.NEGATIVE_INFINITY;
+  let minLonRaw = Number.POSITIVE_INFINITY;
+  let maxLonRaw = Number.NEGATIVE_INFINITY;
+  let wrapMinLon = Number.POSITIVE_INFINITY;
+  let wrapMaxLon = Number.NEGATIVE_INFINITY;
   let minLat = Number.POSITIVE_INFINITY;
   let maxLat = Number.NEGATIVE_INFINITY;
   for (const [lon, lat] of allCoords) {
-    minLon = Math.min(minLon, lon);
-    maxLon = Math.max(maxLon, lon);
+    minLonRaw = Math.min(minLonRaw, lon);
+    maxLonRaw = Math.max(maxLonRaw, lon);
+    const wLon = lon < 0 ? lon + 360 : lon;
+    wrapMinLon = Math.min(wrapMinLon, wLon);
+    wrapMaxLon = Math.max(wrapMaxLon, wLon);
     minLat = Math.min(minLat, lat);
     maxLat = Math.max(maxLat, lat);
   }
-  const lonSpan = Math.max(1e-6, maxLon - minLon);
+  const rawLonSpan = maxLonRaw - minLonRaw;
+  const wrapLonSpan = wrapMaxLon - wrapMinLon;
+  const unwrapAntimeridian = rawLonSpan > 180 && wrapLonSpan < rawLonSpan;
+  const projMinLon = unwrapAntimeridian ? wrapMinLon : minLonRaw;
+  const projMaxLon = unwrapAntimeridian ? wrapMaxLon : maxLonRaw;
+  const lonSpan = Math.max(1e-6, projMaxLon - projMinLon);
   const latSpan = Math.max(1e-6, maxLat - minLat);
   const uniformScale = Math.min(worldSpanX / lonSpan, worldSpanZ / latSpan);
-  const midLon = (minLon + maxLon) * 0.5;
+  const midLon = (projMinLon + projMaxLon) * 0.5;
   const midLat = (minLat + maxLat) * 0.5;
-  const toXZ = ([lon, lat]: readonly [number, number]): [number, number] => [
-    Number(((lon - midLon) * uniformScale).toFixed(4)),
-    Number((-(lat - midLat) * uniformScale).toFixed(4)),
-  ];
+  const toXZ = ([lon, lat]: readonly [number, number]): [number, number] => {
+    const adjLon = unwrapAntimeridian && lon < 0 ? lon + 360 : lon;
+    return [
+      Number(((adjLon - midLon) * uniformScale).toFixed(4)),
+      Number((-(lat - midLat) * uniformScale).toFixed(4)),
+    ];
+  };
+
+  const needsValueNormalization = rawValues.some((v) => v < 0.2 || v > 1.2);
+  let valMin = Number.POSITIVE_INFINITY;
+  let valMax = Number.NEGATIVE_INFINITY;
+  if (needsValueNormalization) {
+    for (const v of rawValues) {
+      valMin = Math.min(valMin, v);
+      valMax = Math.max(valMax, v);
+    }
+  }
+  const mapRawValueToHeight = (rawVal: number): number => {
+    if (!Number.isFinite(rawVal)) return 0.58;
+    if (!needsValueNormalization) return rawVal;
+    const span = valMax - valMin;
+    if (span <= 1e-9) return 0.72;
+    return Number((0.25 + ((rawVal - valMin) / span) * 0.90).toFixed(4));
+  };
 
   const peaks: DataSandboxPeak[] = [];
   const routes: DataSandboxRoute[] = [];
@@ -1606,9 +1690,14 @@ export function parseGeoJsonToSandbox(
 
   const addPoint = (coord: unknown, props: Record<string, unknown>) => {
     if (peaks.length >= maxPeaks || !Array.isArray(coord) || coord.length < 2) return;
-    if (typeof coord[0] !== 'number' || typeof coord[1] !== 'number') return;
-    const rawVal = Number(props[valueProperty]);
-    const peakHeight = Number.isFinite(rawVal) ? Math.max(0.2, Math.min(1.2, rawVal)) : 0.58;
+    if (
+      typeof coord[0] !== 'number' ||
+      typeof coord[1] !== 'number' ||
+      !Number.isFinite(coord[0]) ||
+      !Number.isFinite(coord[1])
+    ) return;
+    const rawVal = parseFinitePropNum(props[valueProperty]);
+    const peakHeight = mapRawValueToHeight(rawVal);
     const label = String(props[labelProperty] ?? `Point ${pins.length + 1}`);
     const [x, z] = toXZ([coord[0], coord[1]]);
     peaks.push({ x, z, height: peakHeight, crag: 0.09 });
@@ -1617,7 +1706,15 @@ export function parseGeoJsonToSandbox(
 
   const addLine = (coords: unknown) => {
     if (!Array.isArray(coords) || coords.length < 2) return;
-    const valid = coords.filter((c): c is [number, number] => Array.isArray(c) && c.length >= 2 && typeof c[0] === 'number' && typeof c[1] === 'number');
+    const valid = coords.filter(
+      (c): c is [number, number] =>
+        Array.isArray(c) &&
+        c.length >= 2 &&
+        typeof c[0] === 'number' &&
+        typeof c[1] === 'number' &&
+        Number.isFinite(c[0]) &&
+        Number.isFinite(c[1])
+    );
     if (valid.length < 2) return;
     const pts = valid.map(toXZ);
     for (let i = 0; i < pts.length - 1 && routes.length < maxRoutes; i++) {
@@ -1629,6 +1726,59 @@ export function parseGeoJsonToSandbox(
         to: b,
         progress: 1,
       });
+    }
+  };
+
+  const addPolygon = (rings: unknown, props: Record<string, unknown>) => {
+    if (!Array.isArray(rings) || rings.length === 0) return;
+    const outer = rings[0];
+    if (!Array.isArray(outer) || outer.length < 3) return;
+    const valid = outer.filter(
+      (c): c is [number, number] =>
+        Array.isArray(c) &&
+        c.length >= 2 &&
+        typeof c[0] === 'number' &&
+        typeof c[1] === 'number' &&
+        Number.isFinite(c[0]) &&
+        Number.isFinite(c[1])
+    );
+    if (valid.length < 3) return;
+
+    const last = valid[valid.length - 1];
+    const first = valid[0];
+    const isClosed = Math.abs(last[0] - first[0]) < 1e-8 && Math.abs(last[1] - first[1]) < 1e-8;
+    const openRing = isClosed ? valid.slice(0, -1) : valid;
+    if (openRing.length >= 3) {
+      const rawLbl = props[labelProperty];
+      const hasLabel = rawLbl !== undefined && rawLbl !== null && String(rawLbl).trim().length > 0;
+      const hasMeta = hasLabel || Number.isFinite(parseFinitePropNum(props[valueProperty]));
+      if (hasMeta) {
+        let sumLon = 0;
+        let sumLat = 0;
+        for (const [lon, lat] of openRing) {
+          sumLon += unwrapAntimeridian && lon < 0 ? lon + 360 : lon;
+          sumLat += lat;
+        }
+        let cLon = sumLon / openRing.length;
+        if (unwrapAntimeridian && cLon > 180) cLon -= 360;
+        addPoint([cLon, sumLat / openRing.length], props);
+      }
+
+      const budget = Math.max(0, maxRoutes - routes.length);
+      if (budget >= 3) {
+        const ringCap = Math.min(budget, 8);
+        let sampled: [number, number][];
+        if (openRing.length <= ringCap) {
+          sampled = [...openRing, openRing[0]];
+        } else {
+          sampled = [];
+          for (let k = 0; k < ringCap; k++) {
+            sampled.push(openRing[Math.floor((k * openRing.length) / ringCap)]);
+          }
+          sampled.push(sampled[0]);
+        }
+        addLine(sampled);
+      }
     }
   };
 
@@ -1649,6 +1799,10 @@ export function parseGeoJsonToSandbox(
       addLine(geom.coordinates);
     } else if (geom.type === 'MultiLineString' && Array.isArray(geom.coordinates)) {
       for (const line of geom.coordinates) addLine(line);
+    } else if (geom.type === 'Polygon') {
+      addPolygon(geom.coordinates, props);
+    } else if (geom.type === 'MultiPolygon' && Array.isArray(geom.coordinates)) {
+      for (const poly of geom.coordinates) addPolygon(poly, props);
     }
   };
 
@@ -1657,7 +1811,7 @@ export function parseGeoJsonToSandbox(
     const geom = f.geometry as Record<string, unknown> | undefined;
     processGeometry(geom, props);
   }
-  return { peaks, routes, pins, bbox: [minLon, minLat, maxLon, maxLat] };
+  return { peaks, routes, pins, bbox: [minLonRaw, minLat, maxLonRaw, maxLat] };
 }
 
 /** 根据已校验数据点序列自动生成与动画同步的时间码字幕（支持一源多用驱动数值展示） */
@@ -1686,6 +1840,8 @@ export interface NleSegmentInput {
   filePath: string;
   startFrame: number;
   endFrame: number;
+  /** 可选：该片段是否包含内嵌音频流（默认 true） */
+  hasAudio?: boolean;
   /** 可选：磁盘源媒体实测总帧数（供 FCPXML <asset> 如实登记源片长度；CLI export-nle --require-media 会由 ffprobe 实测校验） */
   sourceDurationFrames?: number;
   /** 可选：该片段在源媒体中的入点帧号（默认 0） */
@@ -1696,6 +1852,10 @@ export interface NleAudioStemInput {
   role: string;
   filePath: string;
   durationFrames: number;
+  audioChannels?: number;
+  audioRate?: number;
+  /** 可选：分轨混音增益（dB，绝对值 >= 0.001 时导出 <adjust-volume>） */
+  gainDb?: number;
 }
 
 export interface NleExportOptions {
@@ -1707,6 +1867,7 @@ export interface NleExportOptions {
   segments: readonly NleSegmentInput[];
   audioStems?: readonly NleAudioStemInput[];
   cues?: readonly TimelineSubtitleCue[];
+  muteVideoAudioWhenStemsAttached?: boolean;
 }
 
 function xmlEsc(s: string): string {
@@ -1793,20 +1954,51 @@ export function resolveRationalFrameRate(fps: number): RationalFrameRate {
 function toFcpxmlMediaSrc(filePath: string): string {
   const raw = String(filePath ?? '').trim();
   if (!raw) return '';
-  if (/^(?:file|https?):/i.test(raw)) {
+  if (/^https?:/i.test(raw)) {
     return raw;
   }
+  const encodeUriSeg = (seg: string): string => {
+    if (seg === '' || seg === '.' || seg === '..' || /^[A-Za-z]:$/.test(seg)) return seg;
+    let decoded = seg;
+    try {
+      decoded = decodeURIComponent(seg);
+    } catch {
+      decoded = seg;
+    }
+    return encodeURIComponent(decoded);
+  };
+  if (/^file:/i.test(raw)) {
+    const rest = raw.slice(5).replace(/\\/g, '/');
+    if (rest.startsWith('///')) {
+      const encodedPath = rest.slice(2).split('/').map(encodeUriSeg).join('/');
+      return `file://${encodedPath}`;
+    }
+    if (rest.startsWith('//')) {
+      const afterSlashes = rest.slice(2);
+      const firstSlash = afterSlashes.indexOf('/');
+      if (firstSlash < 0) return `file://${afterSlashes}`;
+      const authority = afterSlashes.slice(0, firstSlash);
+      const pathPart = afterSlashes.slice(firstSlash);
+      return `file://${authority}${pathPart.split('/').map(encodeUriSeg).join('/')}`;
+    }
+    return `file:${rest.split('/').map(encodeUriSeg).join('/')}`;
+  }
   const posix = raw.replace(/\\/g, '/');
+  const encodeRelSegments = (relPath: string): string =>
+    relPath
+      .split('/')
+      .map((seg) => (seg === '' || seg === '.' || seg === '..' ? seg : encodeURIComponent(seg)))
+      .join('/');
   if (/^[A-Za-z]:\//.test(posix)) {
-    return `file:///${encodeURI(posix).replace(/#/g, '%23').replace(/\?/g, '%3F')}`;
+    return `file:///${posix.slice(0, 2)}${encodeRelSegments(posix.slice(2))}`;
   }
   if (posix.startsWith('//')) {
-    return `file:${encodeURI(posix).replace(/#/g, '%23').replace(/\?/g, '%3F')}`;
+    return `file:${encodeRelSegments(posix)}`;
   }
   if (posix.startsWith('/')) {
-    return `file://${encodeURI(posix).replace(/#/g, '%23').replace(/\?/g, '%3F')}`;
+    return `file://${encodeRelSegments(posix)}`;
   }
-  return encodeURI(posix);
+  return encodeRelSegments(posix);
 }
 
 export function toFcpxmlTime(frames: number, fps: number): string {
@@ -1834,13 +2026,35 @@ export function exportFcpxml19(options: NleExportOptions): string {
   const { frameNum, frameDen, nominalFps } = resolveRationalFrameRate(exactFps);
   const stems = options.audioStems ?? [];
   const cues = options.cues ?? [];
-  const segAssets = options.segments
-    .map((seg, i) => {
-      const fLen = Math.max(1, seg.endFrame - seg.startFrame + 1);
-      const assetLen = Math.max(fLen, seg.sourceDurationFrames ?? fLen);
-      const src = toFcpxmlMediaSrc(seg.filePath);
+  const segAssetIds = new Map<string, string>();
+  const assetGroups: Array<{ id: string; title: string; filePath: string; totalAssetFrames: number; hasAudio: boolean }> = [];
+  for (const seg of options.segments) {
+    const fLen = Math.max(1, seg.endFrame - seg.startFrame + 1);
+    const srcIn = Math.max(0, Math.round(seg.sourceStartFrame ?? 0));
+    const reqAssetLen = Math.max(srcIn + fLen, seg.sourceDurationFrames ?? srcIn + fLen);
+    const segHasAudio = seg.hasAudio !== false;
+    const existingId = segAssetIds.get(seg.filePath);
+    if (existingId) {
+      const grp = assetGroups.find((g) => g.id === existingId)!;
+      grp.totalAssetFrames = Math.max(grp.totalAssetFrames, reqAssetLen);
+      grp.hasAudio = grp.hasAudio || segHasAudio;
+    } else {
+      const id = `r_v${assetGroups.length + 1}`;
+      segAssetIds.set(seg.filePath, id);
+      assetGroups.push({
+        id,
+        title: seg.title ?? seg.id,
+        filePath: seg.filePath,
+        totalAssetFrames: reqAssetLen,
+        hasAudio: segHasAudio,
+      });
+    }
+  }
+  const segAssets = assetGroups
+    .map((grp) => {
+      const src = toFcpxmlMediaSrc(grp.filePath);
       return [
-        `    <asset id="r_v${i + 1}" name="${xmlEsc(seg.title ?? seg.id)}" start="0s" duration="${toFcpxmlTime(assetLen, exactFps)}" hasVideo="1" format="r1" hasAudio="1">`,
+        `    <asset id="${grp.id}" name="${xmlEsc(grp.title)}" start="0s" duration="${toFcpxmlTime(grp.totalAssetFrames, exactFps)}" hasVideo="1" format="r1" hasAudio="${grp.hasAudio ? '1' : '0'}">`,
         `      <media-rep kind="original-media" src="${xmlEsc(src)}"/>`,
         '    </asset>',
       ].join('\n');
@@ -1849,39 +2063,70 @@ export function exportFcpxml19(options: NleExportOptions): string {
   const stemAssets = stems
     .map((st, i) => {
       const src = toFcpxmlMediaSrc(st.filePath);
+      const stemCh = typeof st.audioChannels === 'number' && Number.isFinite(st.audioChannels) && st.audioChannels > 0 ? Math.round(st.audioChannels) : 2;
+      const stemRate = typeof st.audioRate === 'number' && Number.isFinite(st.audioRate) && st.audioRate > 0 ? Math.round(st.audioRate) : 48000;
       return [
-        `    <asset id="r_a${i + 1}" name="${xmlEsc(st.role)}" start="0s" duration="${toFcpxmlTime(st.durationFrames, exactFps)}" hasAudio="1" audioSources="1" audioChannels="2" audioRate="48000">`,
+        `    <asset id="r_a${i + 1}" name="${xmlEsc(st.role)}" start="0s" duration="${toFcpxmlTime(st.durationFrames, exactFps)}" hasAudio="1" audioSources="1" audioChannels="${stemCh}" audioRate="${stemRate}">`,
         `      <media-rep kind="original-media" src="${xmlEsc(src)}"/>`,
         '    </asset>',
       ].join('\n');
     })
     .join('\n');
 
-  const markerNodes = cues
-    .map((c) => {
-      const sf = Math.max(0, Math.round(c.startSec * exactFps));
-      const df = Math.max(1, Math.round(Math.max(0.05, c.endSec - c.startSec) * exactFps));
+  const maxContentSec = options.totalFrames > 0 ? options.totalFrames / exactFps : 0;
+  const markersBySeg = options.segments.map(() => [] as string[]);
+  if (options.segments.length > 0 && maxContentSec > 0) {
+    for (const c of cues) {
+      const startClamped = Math.max(0, Number(c.startSec) || 0);
+      const rawEnd = Math.max(startClamped + 0.05, Number(c.endSec) || startClamped);
+      const endClamped = Math.min(maxContentSec, rawEnd);
+      if (startClamped >= maxContentSec - 1e-6 || endClamped <= startClamped + 1e-4) continue;
+      const sf = Math.max(0, Math.round(startClamped * exactFps));
+      const df = Math.max(1, Math.round(Math.max(0.05, endClamped - startClamped) * exactFps));
+      let segIdx = options.segments.findIndex((seg) => sf >= seg.startFrame && sf <= seg.endFrame);
+      if (segIdx < 0) {
+        segIdx = sf < options.segments[0].startFrame ? 0 : options.segments.length - 1;
+      }
+      const targetSeg = options.segments[segIdx];
+      const clampedTimelineStart = Math.max(targetSeg.startFrame, Math.min(targetSeg.endFrame, sf));
+      const srcIn = Math.max(0, Math.round(targetSeg.sourceStartFrame ?? 0));
+      const localStart = srcIn + (clampedTimelineStart - targetSeg.startFrame);
+      const localDur = Math.max(1, Math.min(df, targetSeg.endFrame + 1 - clampedTimelineStart));
       const label = c.speaker ? `[${c.speaker}] ${c.text}` : c.text;
-      return `            <marker start="${toFcpxmlTime(sf, exactFps)}" duration="${toFcpxmlTime(df, exactFps)}" value="${xmlEsc(label)}"/>`;
+      markersBySeg[segIdx].push(
+        `            <marker start="${toFcpxmlTime(localStart, exactFps)}" duration="${toFcpxmlTime(localDur, exactFps)}" value="${xmlEsc(label)}"/>`
+      );
+    }
+  }
+
+  const firstSegSrcIn = options.segments.length > 0 ? Math.max(0, Math.round(options.segments[0].sourceStartFrame ?? 0)) : 0;
+  const attachedStems = stems
+    .map((st, i) => {
+      const attrs = `ref="r_a${i + 1}" lane="-${i + 1}" offset="${toFcpxmlTime(firstSegSrcIn, exactFps)}" name="${xmlEsc(st.role)}" start="0s" duration="${toFcpxmlTime(st.durationFrames, exactFps)}" audioRole="${xmlEsc(st.role)}"`;
+      const gDb = typeof st.gainDb === 'number' ? st.gainDb : NaN;
+      if (Number.isFinite(gDb) && Math.abs(gDb) >= 0.001) {
+        return `            <asset-clip ${attrs}>\n              <adjust-volume amount="${gDb}dB"/>\n            </asset-clip>`;
+      }
+      return `            <asset-clip ${attrs}/>`;
     })
     .join('\n');
 
-  const attachedStems = stems
-    .map(
-      (st, i) =>
-        `            <asset-clip ref="r_a${i + 1}" lane="-${i + 1}" offset="0s" name="${xmlEsc(st.role)}" start="0s" duration="${toFcpxmlTime(st.durationFrames, exactFps)}" audioRole="${xmlEsc(st.role)}"/>`
-    )
-    .join('\n');
+  const muteVideoAudio = stems.length > 0 && options.muteVideoAudioWhenStemsAttached !== false;
+  const volumeAdjustLine = muteVideoAudio ? '            <adjust-volume amount="-96dB"/>' : '';
 
   const spineClips = options.segments
     .map((seg, i) => {
       const fLen = Math.max(1, seg.endFrame - seg.startFrame + 1);
-      const nested =
-        i === 0 && (attachedStems || markerNodes)
-          ? `\n${[attachedStems, markerNodes].filter(Boolean).join('\n')}\n          `
-          : '';
+      const srcIn = Math.max(0, Math.round(seg.sourceStartFrame ?? 0));
+      const refId = segAssetIds.get(seg.filePath) ?? `r_v${i + 1}`;
+      const segMarkers = markersBySeg[i].join('\n');
+      const segVolLine = seg.hasAudio === false ? '' : volumeAdjustLine;
+      const nestedParts = i === 0
+        ? [segVolLine, attachedStems, segMarkers].filter(Boolean)
+        : [segVolLine, segMarkers].filter(Boolean);
+      const nested = nestedParts.length > 0 ? `\n${nestedParts.join('\n')}\n          ` : '';
       const closeTag = nested ? `>${nested}</asset-clip>` : '/>';
-      return `          <asset-clip ref="r_v${i + 1}" offset="${toFcpxmlTime(seg.startFrame, exactFps)}" name="${xmlEsc(seg.title ?? seg.id)}" start="0s" duration="${toFcpxmlTime(fLen, exactFps)}"${closeTag}`;
+      return `          <asset-clip ref="${refId}" offset="${toFcpxmlTime(seg.startFrame, exactFps)}" name="${xmlEsc(seg.title ?? seg.id)}" start="${toFcpxmlTime(srcIn, exactFps)}" duration="${toFcpxmlTime(fLen, exactFps)}"${closeTag}`;
     })
     .join('\n');
 
@@ -1913,87 +2158,131 @@ export function exportFcpxml19(options: NleExportOptions): string {
 export function exportCmx3600Edl(options: NleExportOptions): string {
   const exactFps = typeof options.fps === 'number' && Number.isFinite(options.fps) && options.fps > 0 ? options.fps : 30;
   const nominalFps = resolveRationalFrameRate(exactFps).nominalFps;
-  const lines = [`TITLE: ${options.projectName}`, 'FCM: NON-DROP FRAME', ''];
+  const sanitizeEdlText = (v: unknown): string => String(v ?? '').replace(/[\r\n]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
+  const sanitizeEdlMediaPath = (v: unknown, allowPipe = true): string => {
+    const s = String(v ?? '').replace(/\\/g, '/');
+    if (!s || /[\x00-\x1f\x7f]/.test(s) || s !== s.trim()) {
+      throw new Error(`Invalid EDL media path (unrepresentable control or boundary whitespace): ${JSON.stringify(s)}`);
+    }
+    if (!allowPipe && s.includes('|')) {
+      throw new Error(`Invalid EDL audio stem path containing '|' delimiter: ${JSON.stringify(s)}`);
+    }
+    return s;
+  };
+  const lines = [`TITLE: ${sanitizeEdlText(options.projectName)}`, 'FCM: NON-DROP FRAME', ''];
   let evtIdx = 1;
+
+  const stems = options.audioStems ?? [];
+  const muteVideoAudio = stems.length > 0 && options.muteVideoAudioWhenStemsAttached !== false;
 
   for (const seg of options.segments) {
     const num = String(evtIdx++).padStart(3, '0');
     const durF = Math.max(1, seg.endFrame - seg.startFrame + 1);
-    const srcIn = framesToSmpte(0, nominalFps);
-    const srcOut = framesToSmpte(durF, nominalFps);
+    const srcInF = Math.max(0, Math.round(seg.sourceStartFrame ?? 0));
+    const srcIn = framesToSmpte(srcInF, nominalFps);
+    const srcOut = framesToSmpte(srcInF + durF, nominalFps);
     const recIn = framesToSmpte(seg.startFrame, nominalFps);
     const recOut = framesToSmpte(seg.endFrame + 1, nominalFps);
-    const reel = seg.id.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 8).padEnd(8, ' ');
-    lines.push(`${num}  ${reel} V     C        ${srcIn} ${srcOut} ${recIn} ${recOut}`);
-    lines.push(`* FROM CLIP NAME: ${seg.filePath.replace(/\\/g, '/')}`);
+    const rawReel = seg.id.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 8);
+    const reel = (rawReel || `REEL${String(evtIdx - 1).padStart(4, '0')}`).padEnd(8, ' ');
+    const segHasAudio = seg.hasAudio !== false;
+    const edlTrack = segHasAudio && !muteVideoAudio ? 'B' : 'V';
+    lines.push(`${num}  ${reel} ${edlTrack}     C        ${srcIn} ${srcOut} ${recIn} ${recOut}`);
+    lines.push(`* FROM CLIP NAME: ${sanitizeEdlMediaPath(seg.filePath, true)}`);
   }
 
-  for (const st of options.audioStems ?? []) {
+  for (const st of stems) {
     const num = String(evtIdx++).padStart(3, '0');
-    const reel = st.role.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 8).padEnd(8, ' ');
+    const rawReel = st.role.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 8);
+    const reel = (rawReel || `AUD${String(evtIdx - 1).padStart(5, '0')}`).padEnd(8, ' ');
     lines.push(`${num}  ${reel} A     C        ${framesToSmpte(0, nominalFps)} ${framesToSmpte(st.durationFrames, nominalFps)} ${framesToSmpte(0, nominalFps)} ${framesToSmpte(st.durationFrames, nominalFps)}`);
-    lines.push(`* AUDIO STEM ROLE: ${st.role} | FILE: ${st.filePath.replace(/\\/g, '/')}`);
+    const gDb = typeof st.gainDb === 'number' ? st.gainDb : NaN;
+    const gainNote = Number.isFinite(gDb) && Math.abs(gDb) >= 0.001 ? ` | GAIN: ${gDb > 0 ? '+' : ''}${gDb}dB` : '';
+    lines.push(`* AUDIO STEM ROLE: ${sanitizeEdlMediaPath(st.role, false)} | FILE: ${sanitizeEdlMediaPath(st.filePath, false)}${gainNote}`);
   }
 
+  const maxContentSec = options.totalFrames > 0 ? options.totalFrames / exactFps : 0;
   for (const c of options.cues ?? []) {
-    const sf = Math.max(0, Math.round(c.startSec * exactFps));
-    lines.push(`* LOC: ${framesToSmpte(sf, nominalFps)} YELLOW  ${c.text}`);
+    if (!(maxContentSec > 0)) break;
+    const startClamped = Math.max(0, Number(c.startSec) || 0);
+    const rawEnd = Math.max(startClamped + 0.05, Number(c.endSec) || startClamped);
+    const endClamped = Math.min(maxContentSec, rawEnd);
+    if (startClamped >= maxContentSec - 1e-6 || endClamped <= startClamped + 1e-4) continue;
+    const sf = Math.max(0, Math.round(startClamped * exactFps));
+    lines.push(`* LOC: ${framesToSmpte(sf, nominalFps)} YELLOW  ${sanitizeEdlText(c.text)}`);
   }
 
   return lines.join('\n') + '\n';
+}
+
+function smpteToFrames(tc: string, nominalFps: number): number {
+  const m = String(tc || '').trim().match(/^(\d{2}):(\d{2}):(\d{2}):(\d{2})$/);
+  if (!m) return NaN;
+  const hh = Number(m[1]);
+  const mm = Number(m[2]);
+  const ss = Number(m[3]);
+  const ff = Number(m[4]);
+  if (mm >= 60 || ss >= 60 || ff >= nominalFps) return NaN;
+  return ((hh * 3600 + mm * 60 + ss) * nominalFps) + ff;
 }
 
 /** 解析校验导出的 FCPXML v1.9 与 CMX3600 EDL，确认 DTD 合规性、有理数帧率、切点无间隙总帧数与分轨数量往返闭环一致 */
 export function validateNleTimelineRoundTrip(
   fcpxml: string,
   edl: string,
-  expected: { fps: number; totalFrames: number; segmentCount: number; stemCount?: number }
+  expected: {
+    fps: number;
+    totalFrames: number;
+    segmentCount: number;
+    stemCount?: number;
+    expectMutedVideoAudio?: boolean;
+    expectedVideoTracks?: readonly ('V' | 'B')[];
+    segments?: readonly {
+      id?: string;
+      filePath?: string;
+      startFrame: number;
+      endFrame: number;
+      sourceStartFrame?: number;
+      assetDurationFrames?: number;
+    }[];
+    audioStems?: readonly {
+      role: string;
+      filePath?: string;
+      clipDurationFrames: number;
+      assetDurationFrames?: number;
+      gainDb?: number;
+    }[];
+  }
 ): { ok: boolean; errors: string[] } {
   const errors: string[] = [];
   const { frameNum, frameDen, nominalFps } = resolveRationalFrameRate(expected.fps);
   const expectedFrameDuration = `${frameNum}/${frameDen}s`;
-  if (!fcpxml.includes('<fcpxml version="1.9">')) errors.push('Missing <fcpxml version="1.9"> header');
-  if (!fcpxml.includes(`frameDuration="${expectedFrameDuration}"`)) {
-    errors.push(`Missing frameDuration="${expectedFrameDuration}"`);
-  }
-  if (!fcpxml.includes(`duration="${toFcpxmlTime(expected.totalFrames, expected.fps)}"`)) {
-    errors.push(`Sequence duration mismatch (expected ${expected.totalFrames} frames @ ${expected.fps}fps)`);
-  }
-  if (/file:\/\/\.\./i.test(fcpxml)) {
-    errors.push('FCPXML contains invalid relative file://.. URL');
-  }
-
-  const assetRe = /<asset\b(?!-)([^>]*?)(\/>|>([\s\S]*?)<\/asset>)/g;
-  let assetM: RegExpExecArray | null;
-  let assetCount = 0;
-  while ((assetM = assetRe.exec(fcpxml)) !== null) {
-    assetCount++;
-    const attrs = assetM[1];
-    if (/(?:^|\s)src\s*=/.test(attrs)) {
-      errors.push('FCPXML <asset> must not carry src= attribute (DTD requires <media-rep>)');
+  const unescXml = (raw: string): string =>
+    String(raw || '').replace(/&(amp|lt|gt|quot|apos);/g, (_m, ent: string) => {
+      if (ent === 'amp') return '&';
+      if (ent === 'lt') return '<';
+      if (ent === 'gt') return '>';
+      if (ent === 'quot') return '"';
+      return "'";
+    });
+  const normalizeNleMediaRef = (raw: string, isXmlUri: boolean): string => {
+    let s = String(raw ?? '');
+    if (!s) return '';
+    if (isXmlUri) s = unescXml(s);
+    const isFileUri = /^file:\/\//i.test(s);
+    if (isFileUri) {
+      s = s.replace(/^file:\/\/localhost/i, '').replace(/^file:\/\//i, '');
+      if (/^\/[A-Za-z]:\//.test(s)) s = s.slice(1);
     }
-    if (assetM[2] === '/>' || !assetM[3]) {
-      errors.push('FCPXML <asset> must contain a <media-rep> child element');
-      continue;
+    if (isXmlUri || isFileUri) {
+      try {
+        s = s.split('/').map((seg) => decodeURIComponent(seg)).join('/');
+      } catch {
+        // preserve raw string when percent-encoding is malformed
+      }
     }
-    const repM = assetM[3].match(/<media-rep\b([^>]*?)>/);
-    if (!repM || !/(?:^|\s)src\s*=\s*"[^"]+"/.test(repM[1])) {
-      errors.push('FCPXML <asset> missing <media-rep ... src="..."/>');
-    }
-  }
-  if (expected.segmentCount > 0 && assetCount === 0) {
-    errors.push('FCPXML contains no <asset> elements');
-  }
-
-  const anyClipRe = /<asset-clip\b([^>]*?)(?:\/>|>)/g;
-  let anyClipM: RegExpExecArray | null;
-  while ((anyClipM = anyClipRe.exec(fcpxml)) !== null) {
-    if (/(?:^|\s)role\s*=/.test(anyClipM[1])) {
-      errors.push('FCPXML <asset-clip> must use audioRole= instead of role=');
-    }
-  }
-
-  const spineM = fcpxml.match(/<spine>([\s\S]*?)<\/spine>/);
+    return s.replace(/\\/g, '/').replace(/^\.\//, '');
+  };
   const parseRatioFrames = (tok: string): number => {
     if (tok === '0s') return 0;
     const m = tok.match(/^(\d+)\/(\d+)s$/);
@@ -2008,8 +2297,158 @@ export function validateNleTimelineRoundTrip(
     }
     return NaN;
   };
+  if (!fcpxml.includes('<fcpxml version="1.9">')) errors.push('Missing <fcpxml version="1.9"> header');
+  if (!fcpxml.includes(`frameDuration="${expectedFrameDuration}"`)) {
+    errors.push(`Missing frameDuration="${expectedFrameDuration}"`);
+  }
+  const seqM = fcpxml.match(/<sequence\b([^>]*?)>/);
+  if (!seqM) {
+    errors.push('Missing <sequence> element in FCPXML');
+  } else {
+    const seqDurM = seqM[1].match(/\bduration="([^"]+)"/);
+    const seqDurF = seqDurM ? parseRatioFrames(seqDurM[1]) : NaN;
+    if (!seqDurM || !Number.isFinite(seqDurF) || seqDurF !== expected.totalFrames) {
+      errors.push(`Sequence duration mismatch (expected ${expected.totalFrames} frames @ ${expected.fps}fps, got '${seqDurM?.[1] ?? ''}')`);
+    }
+  }
+  if (/file:\/\/\.\./i.test(fcpxml)) {
+    errors.push('FCPXML contains invalid relative file://.. URL');
+  }
+
+  const assetRe = /<asset\b(?!-)([^>]*?)(\/>|>([\s\S]*?)<\/asset>)/g;
+  let assetM: RegExpExecArray | null;
+  let assetCount = 0;
+  type DeclaredAsset = {
+    id: string;
+    startF: number;
+    durF: number;
+    srcRaw: string;
+    srcNorm: string;
+    hasVideoAttr: '1' | '0' | null;
+    hasAudioAttr: '1' | '0' | null;
+  };
+  const declaredAssets = new Map<string, DeclaredAsset>();
+  const videoAssetsWithoutAudio = new Set<string>();
+  while ((assetM = assetRe.exec(fcpxml)) !== null) {
+    assetCount++;
+    const attrs = assetM[1];
+    const idM = attrs.match(/\bid="([^"]+)"/);
+    let assetEntry: DeclaredAsset | null = null;
+    const hvM = attrs.match(/\bhasVideo="(0|1)"/);
+    const haM = attrs.match(/\bhasAudio="(0|1)"/);
+    const hasVideoAttr = hvM ? (hvM[1] as '0' | '1') : null;
+    const hasAudioAttr = haM ? (haM[1] as '0' | '1') : null;
+    if (!idM) {
+      errors.push('FCPXML <asset> missing id attribute');
+    } else if (declaredAssets.has(idM[1])) {
+      errors.push(`FCPXML duplicate <asset id="${idM[1]}">`);
+    } else {
+      const aStartM = attrs.match(/\bstart="([^"]+)"/);
+      const aDurM = attrs.match(/\bduration="([^"]+)"/);
+      const aStartF = aStartM ? parseRatioFrames(aStartM[1]) : 0;
+      const aDurF = aDurM ? parseRatioFrames(aDurM[1]) : NaN;
+      if (!Number.isFinite(aStartF) || aStartF < 0) {
+        errors.push(`FCPXML <asset id="${idM[1]}"> invalid start '${aStartM?.[1] ?? ''}'`);
+      }
+      if (aDurM && (!Number.isFinite(aDurF) || aDurF <= 0)) {
+        errors.push(`FCPXML <asset id="${idM[1]}"> invalid duration '${aDurM[1]}'`);
+      }
+      assetEntry = {
+        id: idM[1],
+        startF: Number.isFinite(aStartF) ? aStartF : 0,
+        durF: aDurF,
+        srcRaw: '',
+        srcNorm: '',
+        hasVideoAttr,
+        hasAudioAttr,
+      };
+      declaredAssets.set(idM[1], assetEntry);
+    }
+    if (hasVideoAttr === '1' && hasAudioAttr === '0') {
+      if (idM) videoAssetsWithoutAudio.add(idM[1]);
+    }
+    if (/(?:^|\s)src\s*=/.test(attrs)) {
+      errors.push('FCPXML <asset> must not carry src= attribute (DTD requires <media-rep>)');
+    }
+    if (assetM[2] === '/>' || !assetM[3]) {
+      errors.push('FCPXML <asset> must contain a <media-rep> child element');
+      continue;
+    }
+    const repM = assetM[3].match(/<media-rep\b([^>]*?)>/);
+    const repSrcM = repM ? repM[1].match(/(?:^|\s)src\s*=\s*"([^"]+)"/) : null;
+    if (!repM || !repSrcM) {
+      errors.push('FCPXML <asset> missing <media-rep ... src="..."/>');
+    } else {
+      const uriRaw = unescXml(repSrcM[1]);
+      if (!/^https?:/i.test(uriRaw) && /[?#]/.test(uriRaw)) {
+        errors.push(`FCPXML <media-rep src="${uriRaw}"> contains unescaped '#' or '?' delimiter`);
+      }
+      if (assetEntry) {
+        assetEntry.srcRaw = uriRaw;
+        assetEntry.srcNorm = normalizeNleMediaRef(uriRaw, true);
+      }
+    }
+  }
+  if (expected.segmentCount > 0 && assetCount === 0) {
+    errors.push('FCPXML contains no <asset> elements');
+  }
+
+  const anyClipRe = /<asset-clip\b([^>]*?)(?:\/>|>)/g;
+  let anyClipM: RegExpExecArray | null;
+  let allLaneClipCount = 0;
+  while ((anyClipM = anyClipRe.exec(fcpxml)) !== null) {
+    const cAttrs = anyClipM[1];
+    if (/(?:^|\s)role\s*=/.test(cAttrs)) {
+      errors.push('FCPXML <asset-clip> must use audioRole= instead of role=');
+    }
+    const cRefM = cAttrs.match(/\bref="([^"]+)"/);
+    const cStartM = cAttrs.match(/\bstart="([^"]+)"/);
+    const cDurM = cAttrs.match(/\bduration="([^"]+)"/);
+    const cStartF = cStartM ? parseRatioFrames(cStartM[1]) : 0;
+    const cDurF = cDurM ? parseRatioFrames(cDurM[1]) : NaN;
+    const cAsset = cRefM ? declaredAssets.get(cRefM[1]) : undefined;
+    if (/\blane="-/.test(cAttrs)) {
+      allLaneClipCount++;
+      if (cAsset && cAsset.hasAudioAttr !== '1') {
+        errors.push(`FCPXML audio stem <asset-clip ref="${cAsset.id}"> references non-audio asset (hasAudio=${cAsset.hasAudioAttr ?? 'missing'})`);
+      }
+    }
+    if (!cRefM || !cAsset) {
+      errors.push(`FCPXML <asset-clip> references undeclared asset ref="${cRefM?.[1] ?? ''}"`);
+    } else {
+      if (!Number.isFinite(cStartF) || cStartF < 0) {
+        errors.push(`FCPXML <asset-clip ref="${cRefM[1]}"> invalid start '${cStartM?.[1] ?? ''}'`);
+      } else if (!Number.isFinite(cDurF) || cDurF <= 0) {
+        errors.push(`FCPXML <asset-clip ref="${cRefM[1]}"> invalid duration '${cDurM?.[1] ?? ''}'`);
+      } else if (Number.isFinite(cAsset.durF) && (cStartF < cAsset.startF || cStartF + cDurF > cAsset.startF + cAsset.durF)) {
+        errors.push(
+          `FCPXML <asset-clip ref="${cRefM[1]}"> [${cStartF}, ${cStartF + cDurF}) exceeds <asset id="${cRefM[1]}"> bounds [${cAsset.startF}, ${cAsset.startF + cAsset.durF})`
+        );
+      }
+    }
+  }
+
+  const spineM = fcpxml.match(/<spine>([\s\S]*?)<\/spine>/);
   let videoClips = 0;
   let totalVideoDurF = 0;
+  const fcpxmlVideoClips: Array<{
+    refId: string;
+    offF: number;
+    startF: number;
+    durF: number;
+    asset?: DeclaredAsset;
+  }> = [];
+  const fcpxmlStemClips: Array<{
+    refId: string;
+    lane: number;
+    audioRole: string | null;
+    offsetF: number;
+    timelineStartF: number;
+    startF: number;
+    durF: number;
+    gainDb: number;
+    asset?: DeclaredAsset;
+  }> = [];
   if (!spineM) {
     errors.push('Missing <spine> element in FCPXML');
   } else {
@@ -2018,10 +2457,17 @@ export function validateNleTimelineRoundTrip(
     while ((m = clipRe.exec(spineM[1])) !== null) {
       const attrs = m[1];
       if (/\blane="-/.test(attrs)) continue;
+      const refM = attrs.match(/\bref="([^"]+)"/);
       const offM = attrs.match(/\boffset="([^"]+)"/);
+      const startM = attrs.match(/\bstart="([^"]+)"/);
       const durM = attrs.match(/\bduration="([^"]+)"/);
       const offF = offM ? parseRatioFrames(offM[1]) : NaN;
+      const startF = startM ? parseRatioFrames(startM[1]) : 0;
       const durF = durM ? parseRatioFrames(durM[1]) : NaN;
+      const asset = refM ? declaredAssets.get(refM[1]) : undefined;
+      if (asset && asset.hasVideoAttr !== '1') {
+        errors.push(`FCPXML spine segment #${videoClips + 1} ref="${asset.id}" references non-video asset (hasVideo=${asset.hasVideoAttr ?? 'missing'})`);
+      }
       if (offF !== totalVideoDurF) {
         errors.push(`FCPXML segment #${videoClips + 1} offset ${offF} != cursor ${totalVideoDurF}`);
       }
@@ -2030,6 +2476,7 @@ export function validateNleTimelineRoundTrip(
       } else {
         totalVideoDurF += durF;
       }
+      fcpxmlVideoClips.push({ refId: refM?.[1] ?? '', offF, startF, durF, asset });
       videoClips++;
     }
   }
@@ -2039,18 +2486,377 @@ export function validateNleTimelineRoundTrip(
   if (totalVideoDurF !== expected.totalFrames) {
     errors.push(`FCPXML summed segment frames ${totalVideoDurF} != expected ${expected.totalFrames}`);
   }
+  if (spineM) {
+    const spineXml = spineM[1];
+    const bodyClipRe = /<asset-clip\b([^>]*?)(?<!\/)>/g;
+    let bcm: RegExpExecArray | null;
+    while ((bcm = bodyClipRe.exec(spineXml)) !== null) {
+      const attrs = bcm[1];
+      if (/\blane="-/.test(attrs)) continue;
+      let clipDepth = 1;
+      let cursor = bodyClipRe.lastIndex;
+      let closeIdx = -1;
+      while (cursor < spineXml.length) {
+        const nextOpen = spineXml.indexOf('<asset-clip', cursor);
+        const nextClose = spineXml.indexOf('</asset-clip>', cursor);
+        if (nextClose < 0) break;
+        if (nextOpen >= 0 && nextOpen < nextClose) {
+          const gtIdx = spineXml.indexOf('>', nextOpen);
+          if (gtIdx < 0) break;
+          if (spineXml[gtIdx - 1] !== '/') clipDepth++;
+          cursor = gtIdx + 1;
+        } else {
+          clipDepth--;
+          if (clipDepth === 0) {
+            closeIdx = nextClose;
+            break;
+          }
+          cursor = nextClose + '</asset-clip>'.length;
+        }
+      }
+      if (closeIdx < 0) {
+        errors.push('Malformed FCPXML <asset-clip> missing closing </asset-clip>');
+        break;
+      }
+      const inner = spineXml.slice(bodyClipRe.lastIndex, closeIdx);
+      bodyClipRe.lastIndex = closeIdx + '</asset-clip>'.length;
+      const offM = attrs.match(/\boffset="([^"]+)"/);
+      const startM = attrs.match(/\bstart="([^"]+)"/);
+      const durM = attrs.match(/\bduration="([^"]+)"/);
+      const clipOffF = offM ? parseRatioFrames(offM[1]) : NaN;
+      const clipStartF = startM ? parseRatioFrames(startM[1]) : 0;
+      const clipDurF = durM ? parseRatioFrames(durM[1]) : 0;
+      const refM = attrs.match(/\bref="([^"]+)"/);
+      const isSilentAsset = Boolean(refM && videoAssetsWithoutAudio.has(refM[1]));
+      const nestedStemRe = /<asset-clip\b([^>]*?\blane="-[^>]*?)(?:\/>|>([\s\S]*?)<\/asset-clip>)/g;
+      let nsm: RegExpExecArray | null;
+      while ((nsm = nestedStemRe.exec(inner)) !== null) {
+        const sAttrs = nsm[1];
+        const sBody = nsm[2] ?? '';
+        const sRefM = sAttrs.match(/\bref="([^"]+)"/);
+        const sLaneM = sAttrs.match(/\blane="(-\d+)"/);
+        const sRoleM = sAttrs.match(/\baudioRole="([^"]+)"/);
+        const sOffM = sAttrs.match(/\boffset="([^"]+)"/);
+        const sStartM = sAttrs.match(/\bstart="([^"]+)"/);
+        const sDurM = sAttrs.match(/\bduration="([^"]+)"/);
+        const sOffF = sOffM ? parseRatioFrames(sOffM[1]) : NaN;
+        const sStartF = sStartM ? parseRatioFrames(sStartM[1]) : 0;
+        const sDurF = sDurM ? parseRatioFrames(sDurM[1]) : NaN;
+        const timelineStartF = Number.isFinite(clipOffF) && Number.isFinite(clipStartF) && Number.isFinite(sOffF)
+          ? clipOffF + (sOffF - clipStartF)
+          : NaN;
+        if (!sOffM || !Number.isFinite(sOffF) || sOffF < 0) {
+          errors.push(`FCPXML audio stem <asset-clip ref="${sRefM?.[1] ?? ''}"> invalid offset '${sOffM?.[1] ?? ''}'`);
+        }
+        const volNodes = [...sBody.matchAll(/<adjust-volume\b([^>]*?)\/?>/g)];
+        let stemGainDb = 0;
+        if (volNodes.length > 1) {
+          errors.push(`FCPXML audio stem <asset-clip ref="${sRefM?.[1] ?? ''}"> contains duplicate <adjust-volume> elements`);
+        } else if (volNodes.length === 1) {
+          const amtM = volNodes[0][1].match(/\bamount="([+-]?\d+(?:\.\d+)?)dB"/);
+          if (!amtM || !Number.isFinite(Number(amtM[1]))) {
+            errors.push(`FCPXML audio stem <asset-clip ref="${sRefM?.[1] ?? ''}"> malformed <adjust-volume> '${volNodes[0][0]}'`);
+          } else {
+            stemGainDb = Number(amtM[1]);
+          }
+        }
+        fcpxmlStemClips.push({
+          refId: sRefM?.[1] ?? '',
+          lane: sLaneM ? Number(sLaneM[1]) : NaN,
+          audioRole: sRoleM ? unescXml(sRoleM[1]) : null,
+          offsetF: sOffF,
+          timelineStartF,
+          startF: sStartF,
+          durF: sDurF,
+          gainDb: stemGainDb,
+          asset: sRefM ? declaredAssets.get(sRefM[1]) : undefined,
+        });
+      }
+      const topLevelMasked = inner.replace(
+        /<asset-clip\b[^>]*\blane="-[^>]*\/>|<asset-clip\b[^>]*\blane="-[^>]*>[\s\S]*?<\/asset-clip>/g,
+        (m) => ' '.repeat(m.length)
+      );
+      const volMatch = topLevelMasked.match(/<adjust-volume\b[^>]*>/);
+      if (expected.expectMutedVideoAudio === true && !isSilentAsset && (!volMatch || !/amount="-96dB"/.test(volMatch[0]))) {
+        errors.push('FCPXML spine <asset-clip> missing <adjust-volume amount="-96dB"/> when audio stems are attached');
+      }
+      if (expected.expectMutedVideoAudio === false && volMatch && /amount="-96dB"/.test(volMatch[0])) {
+        errors.push('FCPXML spine <asset-clip> unexpectedly muted with <adjust-volume amount="-96dB"/>');
+      }
+      if (volMatch) {
+        const volIdx = volMatch.index ?? -1;
+        const firstAnchorIdx = inner.search(/<(?:asset-clip\b[^>]*\blane="-|marker\b)/);
+        if (firstAnchorIdx >= 0 && volIdx > firstAnchorIdx) {
+          errors.push('FCPXML <adjust-volume> must appear before <asset-clip lane="-..."> and <marker> per FCPXML 1.9 DTD');
+        }
+      }
+      const markerRe = /<marker\b([^>]*?)\/>/g;
+      let mm: RegExpExecArray | null;
+      while ((mm = markerRe.exec(inner)) !== null) {
+        const mStartM = mm[1].match(/\bstart="([^"]+)"/);
+        const mStartF = mStartM ? parseRatioFrames(mStartM[1]) : NaN;
+        if (!Number.isFinite(mStartF) || mStartF < clipStartF || mStartF >= clipStartF + clipDurF) {
+          errors.push(`FCPXML <marker> start=${mStartM?.[1] ?? 'N/A'} outside parent clip [${clipStartF}, ${clipStartF + clipDurF})`);
+        }
+      }
+    }
+    if (expected.expectMutedVideoAudio === true) {
+      const selfCloseRe = /<asset-clip\b([^>]*?)\/>/g;
+      let scm: RegExpExecArray | null;
+      while ((scm = selfCloseRe.exec(spineXml)) !== null) {
+        const scRefM = scm[1].match(/\bref="([^"]+)"/);
+        if (!/\blane="-/.test(scm[1]) && !(scRefM && videoAssetsWithoutAudio.has(scRefM[1]))) {
+          errors.push('FCPXML self-closing spine <asset-clip> cannot mute embedded audio when audio stems are attached');
+        }
+      }
+    }
+  }
   const stemMatches = fcpxml.match(/\blane="-\d+"/g) ?? [];
   if (expected.stemCount !== undefined && stemMatches.length !== expected.stemCount) {
     errors.push(`FCPXML audio stem lane count ${stemMatches.length} != expected ${expected.stemCount}`);
   }
+  if (fcpxmlStemClips.length !== allLaneClipCount || fcpxmlStemClips.length !== stemMatches.length) {
+    errors.push(`FCPXML audio stem placement/structure mismatch (parsed=${fcpxmlStemClips.length}, laneAttrs=${stemMatches.length})`);
+  }
 
-  const edlVideoLines = edl.split('\n').filter((l) => /^\d{3}\s+\S+\s+V\s+C\s+/.test(l));
+  const edlLines = edl.split(/\r?\n/).map((l) => l.trimEnd());
+  const edlVideoEvents: Array<{ line: string; clipName: string | null }> = [];
+  const edlAudioEvents: Array<{ line: string; role: string | null; filePath: string | null; gainDb: number }> = [];
+  let activeEdlEvent: { kind: 'video'; idx: number } | { kind: 'audio'; idx: number } | null = null;
+  for (const line of edlLines) {
+    if (/^\d{3}\s+\S+\s+(?:V|B)\s+C\s+/.test(line)) {
+      edlVideoEvents.push({ line, clipName: null });
+      activeEdlEvent = { kind: 'video', idx: edlVideoEvents.length - 1 };
+    } else if (/^\d{3}\s+\S+\s+A\s+C\s+/.test(line)) {
+      edlAudioEvents.push({ line, role: null, filePath: null, gainDb: 0 });
+      activeEdlEvent = { kind: 'audio', idx: edlAudioEvents.length - 1 };
+    } else if (/^\d{3}\s/.test(line)) {
+      errors.push(`EDL contains unsupported or malformed event line: '${line}'`);
+      activeEdlEvent = null;
+    } else if (activeEdlEvent?.kind === 'video') {
+      const clipM = line.match(/^\*\s+FROM CLIP NAME: (.+)$/i);
+      if (clipM && !edlVideoEvents[activeEdlEvent.idx].clipName) {
+        edlVideoEvents[activeEdlEvent.idx].clipName = clipM[1];
+      }
+    } else if (activeEdlEvent?.kind === 'audio') {
+      const stemM = line.match(/^\*\s+AUDIO STEM ROLE: (.+?) \| FILE: ([^|]+?)(?: \| (.+))?$/i);
+      if (stemM && !edlAudioEvents[activeEdlEvent.idx].filePath) {
+        edlAudioEvents[activeEdlEvent.idx].role = stemM[1];
+        edlAudioEvents[activeEdlEvent.idx].filePath = stemM[2];
+        const tailClause = stemM[3]?.trim();
+        if (tailClause) {
+          const gainM = tailClause.match(/^GAIN:\s*([+-]?\d+(?:\.\d+)?)dB$/i);
+          if (!gainM || !Number.isFinite(Number(gainM[1]))) {
+            errors.push(`EDL audio event #${activeEdlEvent.idx + 1} malformed gain comment '${tailClause}'`);
+          } else {
+            edlAudioEvents[activeEdlEvent.idx].gainDb = Number(gainM[1]);
+          }
+        }
+      }
+    }
+  }
+  const edlVideoLines = edlVideoEvents.map((e) => e.line);
   if (edlVideoLines.length !== expected.segmentCount) {
     errors.push(`EDL video event count ${edlVideoLines.length} != expected ${expected.segmentCount}`);
   }
+  if (Array.isArray(expected.segments) && expected.segments.length !== expected.segmentCount) {
+    errors.push(`Expected segments count ${expected.segments.length} != segmentCount ${expected.segmentCount}`);
+  }
+  if (Array.isArray(expected.expectedVideoTracks) && edlVideoLines.length === expected.expectedVideoTracks.length) {
+    for (let i = 0; i < expected.expectedVideoTracks.length; i++) {
+      const mTrk = edlVideoLines[i].match(/^\d{3}\s+\S+\s+(V|B)\s+C\s+/);
+      const actualTrk = mTrk ? mTrk[1] : null;
+      if (actualTrk !== expected.expectedVideoTracks[i]) {
+        errors.push(`EDL clip #${i + 1} track '${actualTrk}' != expected '${expected.expectedVideoTracks[i]}'`);
+      }
+    }
+  }
+  if (expected.expectMutedVideoAudio === true && edlVideoLines.some((l) => /^\d{3}\s+\S+\s+B\s+C\s+/.test(l))) {
+    errors.push('EDL clip unexpectedly retains embedded audio (B track) when video audio should be muted');
+  }
+  let edlRecCursorF = 0;
+  let lastEdlRecOutTc = '';
+  for (let i = 0; i < edlVideoEvents.length; i++) {
+    const ev = edlVideoEvents[i];
+    const parts = ev.line.trim().split(/\s+/);
+    if (parts.length < 8) {
+      errors.push(`EDL video event #${i + 1} malformed timecode fields`);
+      continue;
+    }
+    const srcInF = smpteToFrames(parts[4], nominalFps);
+    const srcOutF = smpteToFrames(parts[5], nominalFps);
+    const recInF = smpteToFrames(parts[6], nominalFps);
+    const recOutF = smpteToFrames(parts[7], nominalFps);
+    if (!Number.isFinite(srcInF) || !Number.isFinite(srcOutF) || !Number.isFinite(recInF) || !Number.isFinite(recOutF)) {
+      errors.push(`EDL video event #${i + 1} contains invalid SMPTE timecode`);
+      continue;
+    }
+    if (recOutF <= recInF || srcOutF <= srcInF) {
+      errors.push(`EDL video event #${i + 1} must have positive duration (src=${parts[4]}..${parts[5]}, rec=${parts[6]}..${parts[7]})`);
+    }
+    if ((recOutF - recInF) !== (srcOutF - srcInF)) {
+      errors.push(`EDL video event #${i + 1} source duration ${srcOutF - srcInF}f != record duration ${recOutF - recInF}f`);
+    }
+    if (recInF !== edlRecCursorF) {
+      errors.push(`EDL video event #${i + 1} record-in ${parts[6]} (${recInF}f) != expected ${framesToSmpte(edlRecCursorF, nominalFps)} (${edlRecCursorF}f)`);
+    }
+    if (i < fcpxmlVideoClips.length) {
+      const fx = fcpxmlVideoClips[i];
+      const fxEndF = Number.isFinite(fx.offF) && Number.isFinite(fx.durF) ? fx.offF + fx.durF : NaN;
+      const fxSrcEndF = Number.isFinite(fx.startF) && Number.isFinite(fx.durF) ? fx.startF + fx.durF : NaN;
+      if (Number.isFinite(fx.offF) && Number.isFinite(fxEndF) && (recInF !== fx.offF || recOutF !== fxEndF)) {
+        errors.push(`Segment #${i + 1} record range mismatch: EDL [${recInF}, ${recOutF}) != FCPXML [${fx.offF}, ${fxEndF})`);
+      }
+      if (Number.isFinite(fx.startF) && Number.isFinite(fxSrcEndF) && (srcInF !== fx.startF || srcOutF !== fxSrcEndF)) {
+        errors.push(`Segment #${i + 1} source range mismatch: EDL [${srcInF}, ${srcOutF}) != FCPXML [${fx.startF}, ${fxSrcEndF})`);
+      }
+      if (fx.asset && Number.isFinite(fx.asset.durF) && (srcInF < fx.asset.startF || srcOutF > fx.asset.startF + fx.asset.durF)) {
+        errors.push(
+          `EDL video event #${i + 1} source [${srcInF}, ${srcOutF}) exceeds FCPXML <asset id="${fx.asset.id}"> bounds [${fx.asset.startF}, ${fx.asset.startF + fx.asset.durF})`
+        );
+      }
+      if (ev.clipName && fx.asset?.srcNorm) {
+        const edlClipNorm = normalizeNleMediaRef(ev.clipName, false);
+        if (edlClipNorm && edlClipNorm !== fx.asset.srcNorm) {
+          errors.push(`Segment #${i + 1} media mismatch: FCPXML ref="${fx.refId}" (${fx.asset.srcNorm}) != EDL FROM CLIP NAME (${edlClipNorm})`);
+        }
+      }
+    }
+    if (Array.isArray(expected.segments) && i < expected.segments.length) {
+      const expSeg = expected.segments[i];
+      const expStart = Math.max(0, Math.round(expSeg.startFrame));
+      const expEndExcl = Math.max(expStart + 1, Math.round(expSeg.endFrame) + 1);
+      const expDur = expEndExcl - expStart;
+      const expSrcIn = Math.max(0, Math.round(expSeg.sourceStartFrame ?? 0));
+      const expSrcOut = expSrcIn + expDur;
+      if (recInF !== expStart || recOutF !== expEndExcl || srcInF !== expSrcIn || srcOutF !== expSrcOut) {
+        errors.push(
+          `EDL video event #${i + 1} [${srcInF}..${srcOutF} -> ${recInF}..${recOutF}] != manifest segment [${expSrcIn}..${expSrcOut} -> ${expStart}..${expEndExcl}]`
+        );
+      }
+      if (i < fcpxmlVideoClips.length) {
+        const fx = fcpxmlVideoClips[i];
+        if (fx.offF !== expStart || fx.durF !== expDur || fx.startF !== expSrcIn) {
+          errors.push(
+            `FCPXML segment #${i + 1} [start=${fx.startF}, off=${fx.offF}, dur=${fx.durF}] != manifest [start=${expSrcIn}, off=${expStart}, dur=${expDur}]`
+          );
+        }
+        if (expSeg.filePath) {
+          const expNorm = normalizeNleMediaRef(expSeg.filePath, false);
+          if (fx.asset?.srcNorm && fx.asset.srcNorm !== expNorm) {
+            errors.push(`FCPXML segment #${i + 1} media '${fx.asset.srcNorm}' != manifest '${expNorm}'`);
+          }
+          if (!ev.clipName || normalizeNleMediaRef(ev.clipName, false) !== expNorm) {
+            errors.push(`EDL video event #${i + 1} FROM CLIP NAME '${ev.clipName ?? ''}' != manifest '${expNorm}'`);
+          }
+        }
+      }
+    }
+    edlRecCursorF = recOutF;
+    lastEdlRecOutTc = parts[7];
+  }
+  const edlAudioLines = edlAudioEvents.map((e) => e.line);
+  if (expected.stemCount !== undefined && edlAudioLines.length !== expected.stemCount) {
+    errors.push(`EDL audio event count ${edlAudioLines.length} != expected ${expected.stemCount}`);
+  }
+  for (let i = 0; i < edlAudioEvents.length; i++) {
+    const ev = edlAudioEvents[i];
+    const parts = ev.line.trim().split(/\s+/);
+    if (parts.length < 8) {
+      errors.push(`EDL audio event #${i + 1} malformed timecode fields`);
+      continue;
+    }
+    const srcInF = smpteToFrames(parts[4], nominalFps);
+    const srcOutF = smpteToFrames(parts[5], nominalFps);
+    const recInF = smpteToFrames(parts[6], nominalFps);
+    const recOutF = smpteToFrames(parts[7], nominalFps);
+    if (!Number.isFinite(srcInF) || !Number.isFinite(srcOutF) || !Number.isFinite(recInF) || !Number.isFinite(recOutF)) {
+      errors.push(`EDL audio event #${i + 1} contains invalid SMPTE timecode`);
+      continue;
+    }
+    if (recOutF <= recInF || srcOutF <= srcInF) {
+      errors.push(`EDL audio event #${i + 1} must have positive duration`);
+    }
+    if ((recOutF - recInF) !== (srcOutF - srcInF)) {
+      errors.push(`EDL audio event #${i + 1} source duration ${srcOutF - srcInF}f != record duration ${recOutF - recInF}f`);
+    }
+    if (srcInF !== 0 || recInF !== 0) {
+      errors.push(`EDL audio event #${i + 1} unexpected non-zero start timecode (${parts[4]}/${parts[6]})`);
+    }
+    if (i < fcpxmlStemClips.length) {
+      const fxStem = fcpxmlStemClips[i];
+      const expectedLane = -(i + 1);
+      if (fxStem.lane !== expectedLane) {
+        errors.push(`FCPXML audio stem #${i + 1} lane=${fxStem.lane} != expected ${expectedLane}`);
+      }
+      if (!Number.isFinite(fxStem.timelineStartF) || fxStem.timelineStartF !== recInF) {
+        errors.push(`Audio stem #${i + 1} timeline start mismatch: FCPXML ${fxStem.timelineStartF}f != EDL ${recInF}f`);
+      }
+      if (Number.isFinite(fxStem.durF) && (recOutF - recInF) !== fxStem.durF) {
+        errors.push(`EDL audio event #${i + 1} duration ${recOutF - recInF}f != FCPXML stem duration ${fxStem.durF}f`);
+      }
+      if (Number.isFinite(fxStem.startF) && srcInF !== fxStem.startF) {
+        errors.push(`EDL audio event #${i + 1} source-in ${srcInF}f != FCPXML stem start ${fxStem.startF}f`);
+      }
+      if (Math.abs(fxStem.gainDb - ev.gainDb) >= 0.001) {
+        errors.push(`Audio stem #${i + 1} gain mismatch: FCPXML ${fxStem.gainDb}dB != EDL ${ev.gainDb}dB`);
+      }
+      if (ev.role && fxStem.audioRole && ev.role !== fxStem.audioRole) {
+        errors.push(`Audio stem #${i + 1} role mismatch: FCPXML '${fxStem.audioRole}' != EDL '${ev.role}'`);
+      }
+      if (ev.filePath && fxStem.asset?.srcNorm) {
+        const edlStemNorm = normalizeNleMediaRef(ev.filePath, false);
+        if (edlStemNorm && edlStemNorm !== fxStem.asset.srcNorm) {
+          errors.push(`Audio stem #${i + 1} media mismatch: FCPXML ref="${fxStem.refId}" (${fxStem.asset.srcNorm}) != EDL FILE (${edlStemNorm})`);
+        }
+      }
+    }
+    if (Array.isArray(expected.audioStems) && i < expected.audioStems.length) {
+      const st = expected.audioStems[i];
+      const clipDurF = st.clipDurationFrames;
+      const assetDurF = st.assetDurationFrames;
+      if (assetDurF !== undefined && clipDurF > assetDurF) {
+        errors.push(`Audio stem '${st.role}' clipDurationFrames ${clipDurF} exceeds assetDurationFrames ${assetDurF}`);
+      }
+      const expOutTc = framesToSmpte(clipDurF, nominalFps);
+      if (parts[5] !== expOutTc || parts[7] !== expOutTc) {
+        errors.push(`EDL audio stem '${st.role}' out point (${parts[5]}/${parts[7]}) != expected ${expOutTc}`);
+      }
+      const expGainRaw = st.gainDb !== undefined && st.gainDb !== null ? Number(st.gainDb) : 0;
+      const expGain = Number.isFinite(expGainRaw) && Math.abs(expGainRaw) >= 0.001 ? expGainRaw : 0;
+      if (Math.abs(ev.gainDb - expGain) >= 0.001) {
+        errors.push(`EDL audio stem '${st.role}' gain ${ev.gainDb}dB != expected ${expGain}dB`);
+      }
+      if (!ev.role || ev.role !== st.role) {
+        errors.push(`EDL audio stem #${i + 1} role '${ev.role ?? ''}' != expected '${st.role}'`);
+      }
+      if (i < fcpxmlStemClips.length) {
+        const fxStem = fcpxmlStemClips[i];
+        if (fxStem.audioRole !== st.role) {
+          errors.push(`FCPXML audio stem #${i + 1} audioRole '${fxStem.audioRole ?? ''}' != expected '${st.role}'`);
+        }
+        if (Math.abs(fxStem.gainDb - expGain) >= 0.001) {
+          errors.push(`FCPXML audio stem '${st.role}' gain ${fxStem.gainDb}dB != expected ${expGain}dB`);
+        }
+        if (st.filePath) {
+          const expStemNorm = normalizeNleMediaRef(st.filePath, false);
+          if (!fxStem.asset?.srcNorm || fxStem.asset.srcNorm !== expStemNorm) {
+            errors.push(`FCPXML audio stem '${st.role}' media '${fxStem.asset?.srcNorm ?? ''}' != manifest '${expStemNorm}'`);
+          }
+          if (!ev.filePath || normalizeNleMediaRef(ev.filePath, false) !== expStemNorm) {
+            errors.push(`EDL audio stem '${st.role}' FILE '${ev.filePath ?? ''}' != manifest '${expStemNorm}'`);
+          }
+        }
+      }
+    }
+  }
   const expectedEndTc = framesToSmpte(expected.totalFrames, nominalFps);
-  if (edlVideoLines.length > 0 && !edlVideoLines[edlVideoLines.length - 1].endsWith(expectedEndTc)) {
-    errors.push(`EDL final record-out timecode does not match ${expectedEndTc}`);
+  if (edlVideoLines.length > 0 && (edlRecCursorF !== expected.totalFrames || lastEdlRecOutTc !== expectedEndTc)) {
+    errors.push(`EDL final record-out timecode '${lastEdlRecOutTc}' (${edlRecCursorF}f) does not match ${expectedEndTc} (${expected.totalFrames}f)`);
+  }
+  const edlInvalidLines = edlLines.filter((l) => l.trim().length > 0 && !/^(?:TITLE:|FCM:|\d{3}\s|\*\s)/.test(l));
+  if (edlInvalidLines.length > 0) {
+    errors.push(`EDL contains ${edlInvalidLines.length} malformed non-comment line(s)`);
   }
   return { ok: errors.length === 0, errors };
 }

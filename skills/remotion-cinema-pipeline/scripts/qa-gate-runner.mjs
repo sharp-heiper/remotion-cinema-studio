@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 纯码影业 · 跨平台自动化质检门禁、统一渲染清单、并行预打包分段续渲、真局部重做热修补与多轨交付导出脚本（qa-gate-runner.mjs v3.18.0）
+ * 纯码影业 · 跨平台自动化质检门禁、统一渲染清单、并行预打包分段续渲、真局部重做热修补与多轨交付导出脚本（qa-gate-runner.mjs v3.29.0）
  * 零外部 npm 依赖，支持 Windows / macOS / Linux，优先复用系统 PATH 的 ffprobe / ffmpeg 与本机 Chrome/Edge（chrome-for-testing），缺省再自动回退至 Remotion 内置二进制。
  *
  * 用法：
@@ -33,7 +33,65 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const RUNNER_PLUGIN_FALLBACK_VERSION = '3.29.0';
+function resolveRuntimePluginVersion() {
+  try {
+    const dir = path.dirname(fileURLToPath(import.meta.url));
+    const root = path.resolve(dir, '..', '..', '..');
+    for (const rel of ['plugin.json', path.join('.zcode-plugin', 'plugin.json')]) {
+      const cand = path.join(root, rel);
+      if (!fs.existsSync(cand)) continue;
+      const raw = JSON.parse(fs.readFileSync(cand, 'utf8').replace(/^\uFEFF/, ''));
+      if (typeof raw?.version === 'string' && raw.version.trim()) {
+        return raw.version.trim();
+      }
+    }
+  } catch {
+    // standalone project scripts/ copy falls back to bundled release version
+  }
+  return RUNNER_PLUGIN_FALLBACK_VERSION;
+}
+
+const VALID_REMOTION_GL_BACKENDS = new Set(['angle', 'egl', 'swiftshader', 'swangle', 'vulkan', 'angle-egl', 'auto']);
+
+function resolveValidatedGlBackend(flags = {}, envObj = process.env, platform = process.platform) {
+  let raw = flags?.gl;
+  if (raw === true || (typeof raw === 'string' && raw.trim() === '')) {
+    return {
+      ok: false,
+      gl: null,
+      error: `Invalid --gl '${String(raw)}' (expected angle|egl|swiftshader|swangle|vulkan|angle-egl|auto)`,
+    };
+  }
+  if (typeof raw !== 'string') {
+    const envGl = envObj?.REMOTION_GL;
+    if (typeof envGl === 'string' && envGl.trim()) raw = envGl;
+  }
+  if (typeof raw === 'string') {
+    const gl = raw.trim().toLowerCase();
+    if (!VALID_REMOTION_GL_BACKENDS.has(gl)) {
+      return {
+        ok: false,
+        gl: null,
+        error: `Unsupported --gl '${raw}' (expected angle|egl|swiftshader|swangle|vulkan|angle-egl|auto)`,
+      };
+    }
+    return { ok: true, gl: gl === 'auto' ? null : gl, error: null };
+  }
+  return { ok: true, gl: platform === 'win32' ? 'angle' : null, error: null };
+}
+
+function validateNonEmptyStringFlag(flags, flagName) {
+  if (!flags || !Object.prototype.hasOwnProperty.call(flags, flagName)) return { ok: true, value: null, error: null };
+  const raw = flags[flagName];
+  if (raw === undefined || raw === false) return { ok: true, value: null, error: null };
+  if (raw === true || typeof raw !== 'string' || raw.trim().length === 0) {
+    return { ok: false, value: null, error: `Invalid --${flagName}: expected a non-empty string value` };
+  }
+  return { ok: true, value: raw.trim(), error: null };
+}
 
 const BOOLEAN_FLAGS = new Set([
   'self-test',
@@ -48,6 +106,8 @@ const BOOLEAN_FLAGS = new Set([
   'allow-silent',
   'allow-hot-audio',
   'allow-short-audio',
+  'allow-audio-offset',
+  'allow-vfr',
   'allow-flash-frames',
   'skip-flash-scan',
   'allow-dirty-scratch',
@@ -56,12 +116,15 @@ const BOOLEAN_FLAGS = new Set([
   'no-overlap-expand',
   'muted',
   'show-credit',
+  'keep-video-audio',
 ]);
 
 function parseArgs(argv) {
   const cleanArgv = argv.filter((tok) => tok !== '--');
   const pos = [];
   const flags = {};
+  const invalidBoolFlags = [];
+  const bareBoolNextTokens = [];
   for (let i = 0; i < cleanArgv.length; i++) {
     const tok = cleanArgv[i];
     if (tok.startsWith('--')) {
@@ -71,7 +134,12 @@ function parseArgs(argv) {
         const rawVal = tok.slice(eq + 1);
         if (BOOLEAN_FLAGS.has(key)) {
           const parsedBool = parseBoolFlag(rawVal);
-          flags[key] = parsedBool !== undefined ? parsedBool : rawVal;
+          if (parsedBool === undefined) {
+            invalidBoolFlags.push({ flag: `--${key}`, rawValue: rawVal });
+            flags[key] = false;
+          } else {
+            flags[key] = parsedBool;
+          }
         } else {
           flags[key] = rawVal;
         }
@@ -84,6 +152,9 @@ function parseArgs(argv) {
             i++;
           } else {
             flags[key] = true;
+            if (next !== undefined && !next.startsWith('--')) {
+              bareBoolNextTokens.push({ flag: `--${key}`, rawValue: next, posIndex: pos.length });
+            }
           }
         } else if (key === 'from-manifest') {
           if (next !== undefined && !next.startsWith('--') && /^[A-Za-z0-9_-]+$/.test(next)) {
@@ -103,7 +174,148 @@ function parseArgs(argv) {
       pos.push(tok);
     }
   }
+  if (invalidBoolFlags.length > 0) flags.__invalidBoolFlags = invalidBoolFlags;
+  if (bareBoolNextTokens.length > 0) {
+    Object.defineProperty(flags, '__bareBoolNextTokens', { value: bareBoolNextTokens, enumerable: false, configurable: true });
+  }
   return { pos, flags };
+}
+
+const ALLOWED_FLAGS_BY_CMD = {
+  'self-test': new Set(['self-test', 'help', 'project', 'ffmpeg-bin', 'ffprobe-bin']),
+  gate1: new Set(['project', 'help', 'src', 'no-tsc', 'strict-angle', 'allow-system-font-fallback']),
+  manifest: new Set(['project', 'help', 'comp', 'entry', 'props', 'show-credit', 'fps', 'out']),
+  choice: new Set(['project', 'help', 'scene', 'note', 'spec']),
+  feedback: new Set([
+    'project', 'help', 'at', 'note', 'comp', 'entry', 'props', 'preview-file', 'replay', 'live',
+    'out', 'dry-run', 'fps', 'scale', 'every-nth-frame', 'show-credit', 'gl', 'concurrency',
+    'timeout', 'port', 'base-port', 'process-timeout', 'browser-executable', 'chrome-mode',
+    'ffmpeg-bin', 'ffprobe-bin',
+  ]),
+  preview: new Set([
+    'project', 'help', 'comp', 'entry', 'scene', 'cut', 'pad', 'fps', 'scale', 'every-nth-frame',
+    'props', 'show-credit', 'out', 'gl', 'concurrency', 'timeout', 'port', 'base-port',
+    'process-timeout', 'browser-executable', 'chrome-mode', 'ffmpeg-bin', 'ffprobe-bin', 'dry-run',
+  ]),
+  render: new Set([
+    'project', 'help', 'comp', 'entry', 'fps', 'out', 'gl', 'props', 'show-credit',
+    'video-bitrate', 'audio-bitrate', 'concurrency', 'timeout', 'port', 'base-port',
+    'process-timeout', 'browser-executable', 'chrome-mode', 'ffmpeg-bin', 'ffprobe-bin',
+    'allow-short-audio', 'allow-audio-offset', 'muted', 'crf', 'dry-run',
+    'only-scenes', 'invalidate-transitions', 'patch-from',
+  ]),
+  deliverables: new Set(['project', 'help', 'comp', 'entry', 'props', 'show-credit', 'fps', 'out-dir', 'out']),
+  'render-segments': new Set([
+    'project', 'help', 'comp', 'entry', 'seg-dir', 'fps', 'workers', 'concurrency',
+    'base-port', 'port', 'stagger-ms', 'timeout', 'process-timeout', 'retries', 'audio',
+    'only-scenes', 'invalidate-transitions', 'no-overlap-expand', 'patch-from', 'clean-cache',
+    'force-rebuild', 'no-prebundle', 'muted', 'video-bitrate', 'audio-bitrate', 'gl', 'props',
+    'show-credit', 'out', 'browser-executable', 'chrome-mode', 'ffmpeg-bin', 'ffprobe-bin',
+    'allow-short-audio', 'allow-flash-frames', 'skip-flash-scan', 'crf', 'dry-run',
+  ]),
+  'export-nle': new Set([
+    'project', 'help', 'comp', 'entry', 'props', 'show-credit', 'fps', 'seg-dir', 'stems-dir',
+    'master', 'require-media', 'keep-video-audio', 'out-dir', 'ffmpeg-bin', 'ffprobe-bin',
+    'allow-short-audio', 'allow-audio-offset', 'allow-vfr',
+  ]),
+  gate4: new Set([
+    'project', 'help', 'from-manifest', 'comp', 'entry', 'props', 'show-credit', 'fps',
+    'expected-frames', 'expected-width', 'expected-height', 'expected-fps', 'min-bitrate-mbps',
+    'max-true-peak-dbtp', 'allow-silent', 'allow-hot-audio', 'allow-short-audio',
+    'allow-audio-offset', 'allow-vfr', 'allow-flash-frames', 'skip-flash-scan',
+    'allow-dirty-scratch', 'report', 'ffmpeg-bin', 'ffprobe-bin',
+  ]),
+};
+
+function validateKnownFlagsForCommand(cmdKey, flags) {
+  const allowed = ALLOWED_FLAGS_BY_CMD[cmdKey];
+  if (!allowed || !flags || typeof flags !== 'object') return { ok: true, error: null };
+  const unknown = [];
+  for (const key of Object.keys(flags)) {
+    if (key.startsWith('__')) continue;
+    if (!allowed.has(key)) unknown.push(`--${key}`);
+  }
+  if (unknown.length > 0) {
+    return {
+      ok: false,
+      error: `Unknown option(s) for '${cmdKey}': ${unknown.join(', ')}. Run with --help to view supported flags.`,
+    };
+  }
+  return { ok: true, error: null };
+}
+
+const PROTECTED_PROJECT_ROOT_DIRS = new Set(['src', '.git', 'public', 'scripts', 'node_modules']);
+const PROTECTED_PROJECT_ROOT_FILES = new Set([
+  'package.json', 'package-lock.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'yarn.lock',
+  'tsconfig.json', 'remotion.config.ts', 'remotion.config.mjs', 'remotion.config.js', 'project_choices.json',
+]);
+const NON_VIDEO_PROTECTED_EXTS = new Set([
+  '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.mts', '.cts',
+  '.json', '.md', '.txt', '.css', '.scss', '.sass', '.less', '.html', '.htm', '.xml', '.svg',
+  '.py', '.yml', '.yaml', '.toml', '.sh', '.ps1', '.cmd', '.bat', '.srt', '.vtt', '.wav', '.mp3', '.flac',
+]);
+
+function assertSafeProjectOutputPath(projectDir, targetPath, label, { requireVideoExt = false } = {}) {
+  const projAbs = path.resolve(projectDir);
+  const tgtAbs = path.resolve(targetPath);
+  const checkRel = (baseDir, candPath) => {
+    const rel = path.relative(baseDir, candPath);
+    if (rel === '') {
+      return `Refusing to target project root via ${label}: ${targetPath}`;
+    }
+    if (!rel.startsWith('..') && !path.isAbsolute(rel)) {
+      const segs = rel.split(/[\\/]/).filter(Boolean);
+      const top = (segs[0] || '').toLowerCase();
+      if (PROTECTED_PROJECT_ROOT_DIRS.has(top)) {
+        return `Refusing to write ${label} inside protected project directory '${segs[0]}/': ${targetPath}`;
+      }
+      if (segs.length === 1 && PROTECTED_PROJECT_ROOT_FILES.has(top)) {
+        return `Refusing to overwrite protected project file '${segs[0]}' via ${label}: ${targetPath}`;
+      }
+    }
+    return null;
+  };
+  const lexErr = checkRel(projAbs, tgtAbs);
+  if (lexErr) return { ok: false, error: lexErr };
+  if (fs.existsSync(projAbs) && fs.existsSync(tgtAbs)) {
+    try {
+      const realErr = checkRel(fs.realpathSync(projAbs), fs.realpathSync(tgtAbs));
+      if (realErr) return { ok: false, error: realErr };
+    } catch {
+      // ignore realpath resolution errors on unreadable paths
+    }
+  }
+  if (requireVideoExt) {
+    const ext = path.extname(tgtAbs).toLowerCase();
+    if (NON_VIDEO_PROTECTED_EXTS.has(ext)) {
+      return { ok: false, error: `Refusing to write video output ${label} to non-video extension '${ext}': ${targetPath}` };
+    }
+  }
+  return { ok: true, error: null };
+}
+
+function validateBooleanFlags(flags) {
+  if (!flags || typeof flags !== 'object') return { ok: true, error: null };
+  const invalidList = Array.isArray(flags.__invalidBoolFlags) ? flags.__invalidBoolFlags : [];
+  if (invalidList.length > 0) {
+    const first = invalidList[0];
+    return {
+      ok: false,
+      error: `Invalid boolean value '${first.rawValue}' for ${first.flag} (expected true|false|1|0|yes|no|on|off)`,
+    };
+  }
+  for (const key of BOOLEAN_FLAGS) {
+    if (!Object.prototype.hasOwnProperty.call(flags, key) || flags[key] === undefined) continue;
+    const parsed = parseBoolFlag(flags[key]);
+    if (parsed === undefined) {
+      return {
+        ok: false,
+        error: `Invalid boolean value '${String(flags[key])}' for --${key} (expected true|false|1|0|yes|no|on|off)`,
+      };
+    }
+    flags[key] = parsed;
+  }
+  return { ok: true, error: null };
 }
 
 function findBin(projectDir, name) {
@@ -150,6 +362,26 @@ function findBin(projectDir, name) {
     }
   }
   return null;
+}
+
+function resolveFfprobeBin(projectDir, flags = {}) {
+  const raw = flags?.['ffprobe-bin'];
+  if (raw === 'none') return null;
+  if (typeof raw === 'string' && raw.trim().length > 0) {
+    const trimmed = raw.trim();
+    return trimmed.toLowerCase() === 'none' ? null : trimmed;
+  }
+  return findBin(projectDir, 'ffprobe');
+}
+
+function resolveFfmpegBin(projectDir, flags = {}) {
+  const raw = flags?.['ffmpeg-bin'];
+  if (raw === 'none') return null;
+  if (typeof raw === 'string' && raw.trim().length > 0) {
+    const trimmed = raw.trim();
+    return trimmed.toLowerCase() === 'none' ? null : trimmed;
+  }
+  return findBin(projectDir, 'ffmpeg');
 }
 
 function resolveSystemBrowser(flags = {}) {
@@ -208,13 +440,14 @@ function resolveRemotionCli(projectDir) {
   return null;
 }
 
-const SKIP_DIRS = new Set(['node_modules', '.git', 'out', 'dist', 'build', '.remotion', 'scratch', '__pycache__']);
+const INTERNAL_SKIP_DIRS = new Set(['node_modules', '.git', '.remotion', '__pycache__', '.cache']);
+const ROOT_SKIP_DIRS = new Set(['out', 'dist', 'build', 'scratch', 'qa_stills', 'coverage', '.next']);
 
 function walkFiles(dir, exts, out = []) {
   if (!fs.existsSync(dir)) return out;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     if (entry.isDirectory()) {
-      if (!SKIP_DIRS.has(entry.name)) walkFiles(path.join(dir, entry.name), exts, out);
+      if (!INTERNAL_SKIP_DIRS.has(entry.name.toLowerCase())) walkFiles(path.join(dir, entry.name), exts, out);
     } else if (entry.isFile()) {
       const ext = path.extname(entry.name).toLowerCase();
       if (!exts || exts.has(ext)) out.push(path.join(dir, entry.name));
@@ -224,9 +457,7 @@ function walkFiles(dir, exts, out = []) {
 }
 
 function stripJsComments(code) {
-  return code
-    .replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' '))
-    .replace(/(^|[^:\\])\/\/[^\n]*/g, '$1');
+  return stripCommentsPreservingStrings(code);
 }
 
 function unescapeJsString(raw) {
@@ -324,25 +555,204 @@ function collectCjkChars(text, outSet) {
   }
 }
 
-function stripCommentsPreservingStrings(code) {
-  let out = '';
-  let i = 0;
-  let quote = null;
+const JS_REGEX_PREFIX_WORDS = new Set(['return', 'throw', 'case', 'default', 'in', 'instanceof', 'of', 'typeof', 'void', 'delete', 'yield', 'await', 'new', 'else', 'do']);
+
+function tryScanJsRegexLiteral(code, slashPos) {
+  let i = slashPos + 1;
+  let inClass = false;
   while (i < code.length) {
-    const ch = code[i];
-    if (quote) {
-      out += ch;
-      if (ch === '\\' && i + 1 < code.length) {
-        out += code[i + 1];
-        i += 2;
-        continue;
-      }
-      if (ch === quote) quote = null;
+    const c = code[i];
+    if (c === '\r' || c === '\n') return -1;
+    if (c === '\\') {
+      if (i + 1 >= code.length || code[i + 1] === '\r' || code[i + 1] === '\n') return -1;
+      i += 2;
+      continue;
+    }
+    if (c === '[') {
+      inClass = true;
       i++;
       continue;
     }
-    if (ch === "'" || ch === '"' || ch === '`') {
+    if (c === ']' && inClass) {
+      inClass = false;
+      i++;
+      continue;
+    }
+    if (c === '/' && !inClass) {
+      let end = i + 1;
+      while (end < code.length && /[a-zA-Z]/.test(code[end])) end++;
+      return end;
+    }
+    i++;
+  }
+  return -1;
+}
+
+function canPrecedeJsRegexLiteral(lastSigCh, prevSigCh, lastWord, wordPrecededByDot) {
+  if (!lastSigCh) return true;
+  if (lastWord && !wordPrecededByDot && JS_REGEX_PREFIX_WORDS.has(lastWord)) return true;
+  if ('([{:,;=!?&|~%^'.includes(lastSigCh)) return true;
+  if (lastSigCh === '>' && prevSigCh === '=') return true;
+  if ((lastSigCh === '+' || lastSigCh === '-' || lastSigCh === '*') && prevSigCh !== lastSigCh) return true;
+  return false;
+}
+
+function stripCommentsPreservingStrings(code, options = {}) {
+  const stripInsideStrings = Boolean(options?.stripInsideStrings);
+  const blankStringLiterals = Boolean(options?.blankStringLiterals);
+  const maskKeepNl = (text) => text.replace(/[^\r\n]/g, ' ');
+  let out = '';
+  let i = 0;
+  let quote = null;
+  const tplStack = [];
+  let lastSigCh = '';
+  let prevSigCh = '';
+  let lastWord = '';
+  let wordPrecededByDot = false;
+  const recordSig = (ch, wordPart = false, dotBeforeWord = false) => {
+    prevSigCh = lastSigCh;
+    lastSigCh = ch;
+    if (!wordPart) {
+      lastWord = '';
+      wordPrecededByDot = false;
+    } else {
+      wordPrecededByDot = dotBeforeWord;
+    }
+  };
+  while (i < code.length) {
+    const ch = code[i];
+    if (quote) {
+      if (ch === '\\' && i + 1 < code.length) {
+        const escPair = ch + code[i + 1];
+        out += blankStringLiterals ? maskKeepNl(escPair) : escPair;
+        i += 2;
+        continue;
+      }
+      if (stripInsideStrings && ch === '/' && code[i + 1] === '*') {
+        out += '  ';
+        let k = i + 2;
+        while (k < code.length) {
+          const c = code[k];
+          if (c === '\\' && k + 1 < code.length) {
+            out += '  ';
+            k += 2;
+            continue;
+          }
+          if (c === quote) break;
+          if (c === '*' && code[k + 1] === '/') {
+            out += '  ';
+            k += 2;
+            break;
+          }
+          out += c === '\n' ? '\n' : c === '\r' ? '\r' : ' ';
+          k++;
+        }
+        i = k;
+        continue;
+      }
+      if (stripInsideStrings && ch === '/' && code[i + 1] === '/') {
+        const prev = i > 0 ? code[i - 1] : '';
+        if (prev !== ':' && prev !== '\\') {
+          out += '  ';
+          let k = i + 2;
+          while (k < code.length && code[k] !== '\n' && code[k] !== '\r') {
+            if (code[k] === '\\' && k + 1 < code.length) {
+              out += '  ';
+              k += 2;
+              continue;
+            }
+            if (code[k] === quote) break;
+            out += ' ';
+            k++;
+          }
+          i = k;
+          continue;
+        }
+      }
+      if (ch === quote) {
+        quote = null;
+        out += ch;
+        recordSig(ch);
+      } else {
+        out += blankStringLiterals ? (ch === '\n' || ch === '\r' ? ch : ' ') : ch;
+      }
+      i++;
+      continue;
+    }
+    if (tplStack.length > 0 && tplStack[tplStack.length - 1] === 0) {
+      if (ch === '\\' && i + 1 < code.length) {
+        const escPair = ch + code[i + 1];
+        out += blankStringLiterals ? maskKeepNl(escPair) : escPair;
+        i += 2;
+        continue;
+      }
+      if (ch === '`') {
+        tplStack.pop();
+        out += ch;
+        recordSig('`');
+        i++;
+        continue;
+      }
+      if (ch === '$' && code[i + 1] === '{') {
+        tplStack[tplStack.length - 1] = 1;
+        out += '${';
+        recordSig('{');
+        i += 2;
+        continue;
+      }
+      if (stripInsideStrings && ch === '/' && code[i + 1] === '*') {
+        out += '  ';
+        let k = i + 2;
+        while (k < code.length) {
+          const c = code[k];
+          if (c === '\\' && k + 1 < code.length) {
+            out += '  ';
+            k += 2;
+            continue;
+          }
+          if (c === '`' || (c === '$' && code[k + 1] === '{')) break;
+          if (c === '*' && code[k + 1] === '/') {
+            out += '  ';
+            k += 2;
+            break;
+          }
+          out += c === '\n' ? '\n' : c === '\r' ? '\r' : ' ';
+          k++;
+        }
+        i = k;
+        continue;
+      }
+      if (stripInsideStrings && ch === '/' && code[i + 1] === '/') {
+        const prev = i > 0 ? code[i - 1] : '';
+        if (prev !== ':' && prev !== '\\') {
+          out += '  ';
+          let k = i + 2;
+          while (k < code.length && code[k] !== '\n' && code[k] !== '\r') {
+            if (code[k] === '\\' && k + 1 < code.length) {
+              out += '  ';
+              k += 2;
+              continue;
+            }
+            if (code[k] === '`' || (code[k] === '$' && code[k + 1] === '{')) break;
+            out += ' ';
+            k++;
+          }
+          i = k;
+          continue;
+        }
+      }
+      out += blankStringLiterals ? (ch === '\n' || ch === '\r' ? ch : ' ') : ch;
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
       quote = ch;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === '`') {
+      tplStack.push(0);
       out += ch;
       i++;
       continue;
@@ -350,7 +760,7 @@ function stripCommentsPreservingStrings(code) {
     if (ch === '/' && code[i + 1] === '*') {
       const end = code.indexOf('*/', i + 2);
       const slice = end >= 0 ? code.slice(i, end + 2) : code.slice(i);
-      out += slice.replace(/[^\n]/g, ' ');
+      out += maskKeepNl(slice);
       i = end >= 0 ? end + 2 : code.length;
       continue;
     }
@@ -363,7 +773,30 @@ function stripCommentsPreservingStrings(code) {
         continue;
       }
     }
+    if (ch === '/' && code[i + 1] !== '>' && canPrecedeJsRegexLiteral(lastSigCh, prevSigCh, lastWord, wordPrecededByDot)) {
+      const rxEnd = tryScanJsRegexLiteral(code, i);
+      if (rxEnd > i) {
+        out += blankStringLiterals ? ' '.repeat(rxEnd - i) : code.slice(i, rxEnd);
+        recordSig('/');
+        i = rxEnd;
+        continue;
+      }
+    }
     out += ch;
+    if (tplStack.length > 0) {
+      if (ch === '{') tplStack[tplStack.length - 1] += 1;
+      else if (ch === '}') tplStack[tplStack.length - 1] -= 1;
+    }
+    if (!/\s/.test(ch)) {
+      if (/[A-Za-z0-9_$]/.test(ch)) {
+        const startNewWord = !lastWord && /[A-Za-z_$]/.test(ch);
+        const dotBefore = startNewWord ? lastSigCh === '.' : wordPrecededByDot;
+        lastWord = /[A-Za-z0-9_$]/.test(lastSigCh) && lastWord ? lastWord + ch : (/[A-Za-z_$]/.test(ch) ? ch : '');
+        recordSig(ch, Boolean(lastWord), dotBefore);
+      } else {
+        recordSig(ch);
+      }
+    }
     i++;
   }
   return out;
@@ -415,32 +848,72 @@ function transpileTsFallback(src) {
     }
   );
 
-  // Strip interface / type declarations
+  // Strip interface / type declarations (supporting semicolonless multi-line or single-line TS type aliases)
   while (true) {
     const m = code.match(/(?:^|\n)\s*(?:export\s+)?(interface|type)\s+\w+/);
     if (!m || m.index === undefined) break;
     const isIface = m[1] === 'interface';
     let i = m.index + m[0].length;
-    let depth = 0;
+    let braceDepth = 0;
+    let parenDepth = 0;
+    let bracketDepth = 0;
+    let angleDepth = 0;
+    let strQ = null;
     let sawBrace = false;
     while (i < code.length) {
       const ch = code[i];
+      if (strQ) {
+        if (ch === '\\') {
+          i += 2;
+          continue;
+        }
+        if (ch === strQ) strQ = null;
+        i++;
+        continue;
+      }
+      if (ch === "'" || ch === '"' || ch === '`') {
+        strQ = ch;
+        i++;
+        continue;
+      }
+      if (ch === '=' && code[i + 1] === '>') {
+        i += 2;
+        continue;
+      }
       if (ch === '{') {
-        depth++;
+        braceDepth++;
         sawBrace = true;
       } else if (ch === '}') {
-        depth = Math.max(0, depth - 1);
-        if (isIface && sawBrace && depth === 0) {
+        braceDepth = Math.max(0, braceDepth - 1);
+        if (isIface && sawBrace && braceDepth === 0) {
           i++;
           break;
         }
-      } else if (!isIface && ch === ';' && depth === 0) {
-        i++;
-        break;
+      } else if (!isIface) {
+        if (ch === '(') parenDepth++;
+        else if (ch === ')') parenDepth = Math.max(0, parenDepth - 1);
+        else if (ch === '[') bracketDepth++;
+        else if (ch === ']') bracketDepth = Math.max(0, bracketDepth - 1);
+        else if (ch === '<') angleDepth++;
+        else if (ch === '>') angleDepth = Math.max(0, angleDepth - 1);
+        else if (ch === ';' && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0 && angleDepth === 0) {
+          i++;
+          break;
+        } else if (ch === '\n' && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0 && angleDepth === 0) {
+          const curLine = code.slice(m.index, i).trimEnd();
+          const rest = code.slice(i + 1);
+          const nextNonEmpty = rest.split(/\r?\n/).find((l) => l.trim().length > 0)?.trim() || '';
+          const endsWithCont = /[=|&,:?]$|\b(?:extends|infer)$/.test(curLine);
+          const nextIsCont = /^[|&?:]/.test(nextNonEmpty);
+          if (!endsWithCont && !nextIsCont) {
+            i++;
+            break;
+          }
+        }
       }
       i++;
     }
-    code = code.slice(0, m.index) + code.slice(i);
+    code = code.slice(0, m.index) + (m[0].startsWith('\n') ? '\n' : '') + code.slice(i);
   }
 
   // Strip variable type annotations (`const|let|var NAME: Type =`) without breaking `=>` or `{ k: v }`
@@ -594,7 +1067,7 @@ function stripTsAndRunTimeline(projectDir) {
       return moduleCache.get(normKey).exports;
     }
     if (path.extname(normKey).toLowerCase() === '.json') {
-      const parsed = JSON.parse(fs.readFileSync(normKey, 'utf8'));
+      const parsed = JSON.parse(fs.readFileSync(normKey, 'utf8').replace(/^\uFEFF/, ''));
       moduleCache.set(normKey, { exports: parsed });
       return parsed;
     }
@@ -670,17 +1143,809 @@ function sha256File(filePath) {
   return h.digest('hex');
 }
 
-function computeProjectAssetHash(projectDir) {
+const MASTER_RENDER_STATE_FILE = '.master_render_state.json';
+
+function isPlainJsonObject(val) {
+  return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
+}
+
+function extractVideoRotationDeg(vs) {
+  if (!isPlainJsonObject(vs)) return 0;
+  if (Array.isArray(vs.side_data_list)) {
+    const dm = vs.side_data_list.find(
+      (sd) =>
+        isPlainJsonObject(sd) &&
+        typeof sd.side_data_type === 'string' &&
+        /display\s*matrix/i.test(sd.side_data_type) &&
+        Number.isFinite(Number(sd.rotation))
+    );
+    if (dm) return Number(dm.rotation);
+    const anyRot = vs.side_data_list.find(
+      (sd) => isPlainJsonObject(sd) && sd.rotation !== undefined && sd.rotation !== null && Number.isFinite(Number(sd.rotation))
+    );
+    if (anyRot) return Number(anyRot.rotation);
+  }
+  const tagRot = vs.tags?.rotate ?? vs.tags?.ROTATE;
+  if (tagRot !== undefined && tagRot !== null && String(tagRot).trim() !== '' && Number.isFinite(Number(tagRot))) {
+    return Number(tagRot);
+  }
+  return 0;
+}
+
+function resolveDisplayDimensions(vs) {
+  const codedWidth = Number(vs?.width) || 0;
+  const codedHeight = Number(vs?.height) || 0;
+  const rotationDeg = extractVideoRotationDeg(vs);
+  const mod180 = ((rotationDeg % 180) + 180) % 180;
+  const swapDims = Math.abs(mod180 - 90) < 1;
+  return {
+    codedWidth,
+    codedHeight,
+    rotationDeg,
+    width: swapDims ? codedHeight : codedWidth,
+    height: swapDims ? codedWidth : codedHeight,
+  };
+}
+
+function selectPrimaryVideoStream(streams) {
+  if (!Array.isArray(streams)) return undefined;
+  return streams.find((st) => st && st.codec_type === 'video' && st.disposition?.attached_pic !== 1);
+}
+
+function getMasterRenderStatePath(targetVideoPath) {
+  return path.join(path.dirname(path.resolve(targetVideoPath)), MASTER_RENDER_STATE_FILE);
+}
+
+function readMasterRenderState(targetVideoPath) {
+  const statePath = getMasterRenderStatePath(targetVideoPath);
+  if (!fs.statSync(statePath, { throwIfNoEntry: false })?.isFile()) {
+    return { exists: false, statePath, data: null, error: null };
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(statePath, 'utf8').replace(/^\uFEFF/, ''));
+    if (!isPlainJsonObject(parsed) || !isPlainJsonObject(parsed.outputs)) {
+      return {
+        exists: true,
+        statePath,
+        data: null,
+        error: `${MASTER_RENDER_STATE_FILE}: invalid master render state (expected JSON object with outputs map)`,
+      };
+    }
+    return { exists: true, statePath, data: parsed, error: null };
+  } catch {
+    return {
+      exists: true,
+      statePath,
+      data: null,
+      error: `${MASTER_RENDER_STATE_FILE}: corrupt/unparseable master render state`,
+    };
+  }
+}
+
+function readMaxStateTimestampMs(filePath) {
+  let maxMs = 0;
+  try {
+    if (!filePath || !fs.statSync(filePath, { throwIfNoEntry: false })?.isFile()) return 0;
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, ''));
+    if (isPlainJsonObject(parsed)) {
+      if (typeof parsed.updatedAtMs === 'number' && Number.isFinite(parsed.updatedAtMs)) {
+        maxMs = Math.max(maxMs, parsed.updatedAtMs);
+      }
+      if (isPlainJsonObject(parsed.outputs)) {
+        for (const rec of Object.values(parsed.outputs)) {
+          if (isPlainJsonObject(rec) && typeof rec.updatedAtMs === 'number' && Number.isFinite(rec.updatedAtMs)) {
+            maxMs = Math.max(maxMs, rec.updatedAtMs);
+          }
+        }
+      }
+    }
+  } catch {
+    return 0;
+  }
+  return maxMs;
+}
+
+function nextMonotonicStateMs(peerPaths = []) {
+  let maxFound = 0;
+  for (const fp of peerPaths) {
+    maxFound = Math.max(maxFound, readMaxStateTimestampMs(fp));
+  }
+  return Math.max(Date.now(), maxFound + 1);
+}
+
+function writeMasterRenderStateEntry(targetVideoPath, entry) {
+  const absTarget = path.resolve(targetVideoPath);
+  const statePath = getMasterRenderStatePath(absTarget);
+  const fileName = path.basename(absTarget);
+  fs.mkdirSync(path.dirname(statePath), { recursive: true });
+  let outputs = {};
+  const existing = readMasterRenderState(absTarget);
+  if (existing.exists && existing.data?.outputs) {
+    outputs = { ...existing.data.outputs };
+  }
+  const peerPaths = [statePath];
+  if (typeof entry?.compId === 'string' && entry.compId.trim().length > 0) {
+    peerPaths.push(path.join(path.dirname(absTarget), `.segments_${entry.compId}`, 'segments_state.json'));
+  }
+  const nowMs = nextMonotonicStateMs(peerPaths);
+  const nowIso = new Date(nowMs).toISOString();
+  outputs[fileName] = {
+    ...entry,
+    fileName,
+    updatedAtMs: nowMs,
+    updatedAtIso: nowIso,
+  };
+  const payload = {
+    version: resolveRuntimePluginVersion(),
+    outputs,
+    updatedAtMs: nowMs,
+    updatedAtIso: nowIso,
+  };
+  const stagePath = `${statePath}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(stagePath, JSON.stringify(payload, null, 2) + '\n', 'utf8');
+    fs.renameSync(stagePath, statePath);
+  } finally {
+    fs.rmSync(stagePath, { force: true });
+  }
+  return statePath;
+}
+
+const LOCAL_DEP_CODE_EXTS = new Set([
+  '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.mts', '.cts',
+  '.css', '.scss', '.sass', '.less',
+]);
+const LOCAL_DEP_TRY_EXTS = [
+  '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.mts', '.cts',
+  '.json', '.css', '.scss', '.sass', '.less',
+];
+
+function normalizeRelPosix(projectDir, targetAbs) {
+  return path.relative(projectDir, targetAbs).replace(/\\/g, '/');
+}
+
+function isPathWithinDir(rootDir, candidateAbs) {
+  const resRoot = path.resolve(rootDir);
+  const resCand = path.resolve(candidateAbs);
+  const rel = path.relative(resRoot, resCand);
+  if (rel === '' || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return false;
+  const parts = rel.split(/[\\/]/).filter(Boolean);
+  if (parts.some((p) => INTERNAL_SKIP_DIRS.has(p.toLowerCase()))) return false;
+  if (parts.length > 0 && ROOT_SKIP_DIRS.has(parts[0].toLowerCase())) return false;
+  try {
+    const realRoot = fs.realpathSync(resRoot);
+    const realCand = fs.realpathSync(resCand);
+    const realRel = path.relative(realRoot, realCand);
+    if (realRel === '' || realRel === '..' || realRel.startsWith(`..${path.sep}`) || path.isAbsolute(realRel)) return false;
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+function isPathWithinProjectDir(projectDir, candidateAbs) {
+  return isPathWithinDir(projectDir, candidateAbs);
+}
+
+/** Check containment within a data/stems directory (ignores ROOT_SKIP_DIRS and works for missing paths before realpath). */
+function isPathContainedInDataDir(rootDir, candidateAbs) {
+  const resRoot = path.resolve(rootDir);
+  const resCand = path.resolve(candidateAbs);
+  const rel = path.relative(resRoot, resCand);
+  if (rel === '' || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return false;
+  const parts = rel.split(/[\\/]/).filter(Boolean);
+  if (parts.some((p) => p === '.git' || p.toLowerCase() === 'node_modules')) return false;
+  return true;
+}
+
+/** Check raw containment within projectDir (allowing out/ and scratch/, blocking traversal or VCS internals). */
+function isAssetContainedInProjectDir(projectDir, candidateAbs) {
+  const resRoot = path.resolve(projectDir);
+  const resCand = path.resolve(candidateAbs);
+  const rel = path.relative(resRoot, resCand);
+  if (rel === '' || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return false;
+  const parts = rel.split(/[\\/]/).filter(Boolean);
+  if (parts.some((p) => p === '.git' || p.toLowerCase() === 'node_modules')) return false;
+  try {
+    const realRoot = fs.realpathSync(resRoot);
+    const realCand = fs.realpathSync(resCand);
+    const realRel = path.relative(realRoot, realCand);
+    return realRel !== '' && realRel !== '..' && !realRel.startsWith(`..${path.sep}`) && !path.isAbsolute(realRel);
+  } catch {
+    return false;
+  }
+}
+
+function isPathWithinAllowedRoots(allowedRoots, candidateAbs) {
+  const roots = Array.isArray(allowedRoots) ? allowedRoots : [allowedRoots];
+  return roots.some((rootDir) => rootDir && isPathWithinDir(rootDir, candidateAbs));
+}
+
+function getExtraRootsForFile(projectDir, fileAbs) {
+  if (!fileAbs || isPathWithinProjectDir(projectDir, fileAbs)) return [];
+  const dir = path.dirname(path.resolve(fileAbs));
+  return path.dirname(dir) !== dir ? [dir] : [];
+}
+
+function resolveProjectEntryInfo(projectDir, flags = {}) {
+  const entryChk = validateNonEmptyStringFlag(flags, 'entry');
+  if (!entryChk.ok) {
+    throw new ProjectChoicesError(entryChk.error);
+  }
+  const resProj = path.resolve(projectDir);
+  const rawFlag = entryChk.value;
+  let entryRel;
+  let candidateAbs;
+  if (rawFlag) {
+    candidateAbs = path.isAbsolute(rawFlag) ? path.resolve(rawFlag) : path.resolve(resProj, rawFlag);
+    const rel = path.relative(resProj, candidateAbs).replace(/\\/g, '/');
+    if (rel && !path.isAbsolute(rel)) {
+      entryRel = rel.replace(/^\.\//, '');
+    } else {
+      entryRel = rawFlag.replace(/\\/g, '/').replace(/^\.\//, '');
+    }
+  } else {
+    const detected = ['src/index.ts', 'src/index.tsx', 'src/index.js', 'src/index.jsx']
+      .find((cand) => fs.statSync(path.join(resProj, cand), { throwIfNoEntry: false })?.isFile());
+    entryRel = detected || 'src/index.ts';
+    candidateAbs = path.resolve(resProj, entryRel);
+  }
+  const existsAsFile = Boolean(fs.statSync(candidateAbs, { throwIfNoEntry: false })?.isFile());
+  const resolvedAbs = existsAsFile && (Boolean(rawFlag) || isPathWithinProjectDir(resProj, candidateAbs)) ? candidateAbs : null;
+  const entryHash = resolvedAbs ? sha256File(resolvedAbs) : null;
+  return {
+    entryRel,
+    entryAbs: resolvedAbs,
+    entryHash,
+  };
+}
+
+function resolveRelativeImportTarget(fromFileAbs, rawSpec, allowedRoots) {
+  const cleanSpec = String(rawSpec || '').split(/[?#]/)[0].trim();
+  if (!cleanSpec) return null;
+  const isExplicitRel = cleanSpec.startsWith('./') || cleanSpec.startsWith('../') || cleanSpec === '.' || cleanSpec === '..';
+  if (!isExplicitRel) return null;
+  const fromDir = path.dirname(fromFileAbs);
+  const baseAbs = path.resolve(fromDir, cleanSpec);
+  const candidates = [baseAbs];
+  const baseExt = path.extname(baseAbs).toLowerCase();
+  if (/\.(?:mjs|cjs|js|jsx)$/i.test(baseAbs)) {
+    const stem = baseAbs.slice(0, -baseExt.length);
+    const alts = baseExt === '.js' ? ['.ts', '.tsx']
+      : baseExt === '.jsx' ? ['.tsx']
+        : baseExt === '.mjs' ? ['.mts']
+          : ['.cts'];
+    for (const alt of alts) candidates.push(`${stem}${alt}`);
+  }
+  // Support dotted extensionless basenames such as './tools.core' -> './tools.core.ts' or './dir.v1/index.ts'
+  if (!baseExt || !LOCAL_DEP_TRY_EXTS.includes(baseExt)) {
+    for (const ext of LOCAL_DEP_TRY_EXTS) candidates.push(`${baseAbs}${ext}`);
+    for (const ext of LOCAL_DEP_TRY_EXTS) candidates.push(path.join(baseAbs, `index${ext}`));
+  }
+  for (const cand of candidates) {
+    const st = fs.statSync(cand, { throwIfNoEntry: false });
+    if (st?.isFile() && isPathWithinAllowedRoots(allowedRoots, cand)) {
+      return path.resolve(cand);
+    }
+  }
+  return null;
+}
+
+function stripCssCommentsNode(src, allowLineComments = false) {
+  let out = '';
+  let i = 0;
+  let quote = '';
+  while (i < src.length) {
+    const ch = src[i];
+    const next = src[i + 1];
+    if (quote) {
+      out += ch;
+      if (ch === '\\' && i + 1 < src.length) {
+        out += src[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === quote) quote = '';
+      i += 1;
+      continue;
+    }
+    if (ch === '\'' || ch === '"') {
+      quote = ch;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      out += '  ';
+      i += 2;
+      while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) {
+        out += src[i] === '\n' ? '\n' : src[i] === '\r' ? '\r' : ' ';
+        i += 1;
+      }
+      if (i < src.length) {
+        out += '  ';
+        i += 2;
+      }
+      continue;
+    }
+    if (allowLineComments && ch === '/' && next === '/') {
+      const prev = i > 0 ? src[i - 1] : '';
+      if (prev !== ':' && prev !== '(') {
+        out += '  ';
+        i += 2;
+        while (i < src.length && src[i] !== '\n' && src[i] !== '\r') {
+          out += ' ';
+          i += 1;
+        }
+        continue;
+      }
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function tokenizeJsForImportScan(rawSrc) {
+  const tokens = [];
+  let i = 0;
+  const tplStack = [];
+  let lastSig = '';
+  let prevSig = '';
+  let lastWord = '';
+  let wordAfterDot = false;
+  let buildingWord = false;
+  const pushSig = (ch) => {
+    prevSig = lastSig;
+    lastSig = ch;
+  };
+  const scanQuotedString = (quoteCh, startIdx) => {
+    let k = startIdx + 1;
+    let val = '';
+    while (k < rawSrc.length) {
+      const c = rawSrc[k];
+      if (c === '\\' && k + 1 < rawSrc.length) {
+        const nxt = rawSrc[k + 1];
+        if (nxt === 'n') val += '\n';
+        else if (nxt === 'r') val += '\r';
+        else if (nxt === 't') val += '\t';
+        else val += nxt;
+        k += 2;
+        continue;
+      }
+      if (c === quoteCh) return { val, nextIdx: k + 1, closed: true };
+      if (c === '\n' || c === '\r') return { val, nextIdx: k, closed: false };
+      val += c;
+      k += 1;
+    }
+    return { val, nextIdx: k, closed: false };
+  };
+  while (i < rawSrc.length) {
+    const ch = rawSrc[i];
+    const next = rawSrc[i + 1];
+    if (tplStack.length > 0 && tplStack[tplStack.length - 1].braceDepth === 0) {
+      const topTpl = tplStack[tplStack.length - 1];
+      if (ch === '\\' && i + 1 < rawSrc.length) {
+        const nxt = rawSrc[i + 1];
+        if (!topTpl.hasExpr) {
+          if (nxt === 'n') topTpl.rawText += '\n';
+          else if (nxt === 'r') topTpl.rawText += '\r';
+          else if (nxt === 't') topTpl.rawText += '\t';
+          else topTpl.rawText += nxt;
+        }
+        i += 2;
+        continue;
+      }
+      if (ch === '`') {
+        const finished = tplStack.pop();
+        if (!finished.hasExpr) {
+          tokens.push({ kind: 'tpl', value: finished.rawText });
+        } else {
+          tokens.push({ kind: 'tpl_end', value: '' });
+        }
+        pushSig('0');
+        lastWord = '';
+        wordAfterDot = false;
+        buildingWord = false;
+        i += 1;
+        continue;
+      }
+      if (ch === '$' && next === '{') {
+        topTpl.hasExpr = true;
+        topTpl.braceDepth = 1;
+        tokens.push({ kind: 'punct', value: '${' });
+        pushSig('{');
+        lastWord = '';
+        wordAfterDot = false;
+        buildingWord = false;
+        i += 2;
+        continue;
+      }
+      if (!topTpl.hasExpr) topTpl.rawText += ch;
+      i += 1;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      buildingWord = false;
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      buildingWord = false;
+      i += 2;
+      while (i < rawSrc.length && !(rawSrc[i] === '*' && rawSrc[i + 1] === '/')) i += 1;
+      i = Math.min(rawSrc.length, i + 2);
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      buildingWord = false;
+      i += 2;
+      while (i < rawSrc.length && rawSrc[i] !== '\n' && rawSrc[i] !== '\r') i += 1;
+      continue;
+    }
+    if (ch === '/' && canPrecedeJsRegexLiteral(lastSig, prevSig, lastWord, wordAfterDot)) {
+      const endRe = tryScanJsRegexLiteral(rawSrc, i);
+      if (endRe > i) {
+        tokens.push({ kind: 'regex', value: rawSrc.slice(i, endRe) });
+        prevSig = '';
+        lastSig = '0';
+        lastWord = '';
+        wordAfterDot = false;
+        buildingWord = false;
+        i = endRe;
+        continue;
+      }
+    }
+    if (ch === '\'' || ch === '"') {
+      const res = scanQuotedString(ch, i);
+      tokens.push({ kind: 'str', value: res.val });
+      pushSig('0');
+      lastWord = '';
+      wordAfterDot = false;
+      buildingWord = false;
+      i = res.nextIdx;
+      continue;
+    }
+    if (ch === '`') {
+      tplStack.push({ braceDepth: 0, hasExpr: false, rawText: '' });
+      i += 1;
+      continue;
+    }
+    if (tplStack.length > 0) {
+      if (ch === '{') tplStack[tplStack.length - 1].braceDepth += 1;
+      else if (ch === '}') {
+        tplStack[tplStack.length - 1].braceDepth -= 1;
+        if (tplStack[tplStack.length - 1].braceDepth === 0) {
+          tokens.push({ kind: 'punct', value: '}' });
+          pushSig('}');
+          lastWord = '';
+          wordAfterDot = false;
+          buildingWord = false;
+          i += 1;
+          continue;
+        }
+      }
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      let end = i + 1;
+      while (end < rawSrc.length && /[A-Za-z0-9_$]/.test(rawSrc[end])) end += 1;
+      const word = rawSrc.slice(i, end);
+      tokens.push({ kind: 'id', value: word });
+      wordAfterDot = lastSig === '.';
+      lastWord = word;
+      buildingWord = false;
+      pushSig(word[word.length - 1]);
+      i = end;
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      let end = i + 1;
+      while (end < rawSrc.length && /[A-Za-z0-9_.]/.test(rawSrc[end])) end += 1;
+      tokens.push({ kind: 'num', value: rawSrc.slice(i, end) });
+      pushSig('0');
+      lastWord = '';
+      wordAfterDot = false;
+      buildingWord = false;
+      i = end;
+      continue;
+    }
+    tokens.push({ kind: 'punct', value: ch });
+    if (ch !== '.') lastWord = '';
+    wordAfterDot = false;
+    buildingWord = false;
+    pushSig(ch);
+    i += 1;
+  }
+  return tokens;
+}
+
+function extractCssRelativeSpecsNode(rawCss, allowLineComments = false) {
+  const clean = stripCssCommentsNode(rawCss, allowLineComments);
+  const specs = new Set();
+  const isCssRelSpec = (val) =>
+    Boolean(val) &&
+    !val.startsWith('#') &&
+    !val.startsWith('/') &&
+    !val.startsWith('\\') &&
+    !val.startsWith('~') &&
+    !/^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|\/\/|var\(|env\()/i.test(val);
+  const addCssSpec = (val) => {
+    const trimmed = String(val || '').trim();
+    if (isCssRelSpec(trimmed)) {
+      specs.add(trimmed.startsWith('.') ? trimmed : `./${trimmed}`);
+    }
+  };
+  let i = 0;
+  while (i < clean.length) {
+    const ch = clean[i];
+    if (ch === '\'' || ch === '"') {
+      i += 1;
+      while (i < clean.length) {
+        if (clean[i] === '\\') { i += 2; continue; }
+        if (clean[i] === ch) { i += 1; break; }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '@' && clean.slice(i, i + 7).toLowerCase() === '@import' && !/[A-Za-z0-9_-]/.test(clean[i + 7] || '')) {
+      let j = i + 7;
+      while (j < clean.length && /\s/.test(clean[j])) j += 1;
+      if (clean.slice(j, j + 3).toLowerCase() === 'url' && /^\s*\(/.test(clean.slice(j + 3))) {
+        const parenOpen = clean.indexOf('(', j + 3);
+        const closeM = clean.slice(parenOpen + 1).match(/^\s*(?:(['"])([^'"\r\n]+)\1|([^'")\s\r\n]+))\s*\)/);
+        if (closeM) {
+          addCssSpec(closeM[2] ?? closeM[3] ?? '');
+          i = parenOpen + 1 + closeM[0].length;
+          continue;
+        }
+      } else if (clean[j] === '\'' || clean[j] === '"') {
+        const q = clean[j];
+        let k = j + 1;
+        let val = '';
+        while (k < clean.length && clean[k] !== q && clean[k] !== '\r' && clean[k] !== '\n') {
+          if (clean[k] === '\\' && k + 1 < clean.length) { val += clean[k + 1]; k += 2; continue; }
+          val += clean[k];
+          k += 1;
+        }
+        if (clean[k] === q) {
+          addCssSpec(val);
+          i = k + 1;
+          continue;
+        }
+      }
+    }
+    if ((ch === 'u' || ch === 'U') && clean.slice(i, i + 3).toLowerCase() === 'url') {
+      const prev = i > 0 ? clean[i - 1] : '';
+      if (!/[A-Za-z0-9_-]/.test(prev)) {
+        const rest = clean.slice(i + 3);
+        const um = rest.match(/^\s*\(\s*(?:(['"])([^'"\r\n]+)\1|([^'")\s\r\n]+))\s*\)/);
+        if (um) {
+          addCssSpec(um[2] ?? um[3] ?? '');
+          i += 3 + um[0].length;
+          continue;
+        }
+      }
+    }
+    i += 1;
+  }
+  return [...specs];
+}
+
+function extractJsTsRelativeSpecsNode(rawSource) {
+  const specs = new Set();
+  const addRelSpec = (val) => {
+    const trimmed = String(val || '').trim();
+    if (trimmed.startsWith('./') || trimmed.startsWith('../') || trimmed === '.' || trimmed === '..') {
+      specs.add(trimmed);
+    }
+  };
+  const tokens = tokenizeJsForImportScan(rawSource);
+  const skipBraced = (idx) => {
+    let depth = 0;
+    let j = idx;
+    while (j < tokens.length) {
+      if (tokens[j].kind === 'punct' && (tokens[j].value === '{' || tokens[j].value === '${')) depth += 1;
+      else if (tokens[j].kind === 'punct' && tokens[j].value === '}') {
+        depth -= 1;
+        if (depth <= 0) return j + 1;
+      }
+      j += 1;
+    }
+    return j;
+  };
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok.kind !== 'id') continue;
+    const prev = tokens[i - 1];
+    const isPropAfterDot = prev?.kind === 'punct' && prev.value === '.';
+    const nextIsColon = tokens[i + 1]?.kind === 'punct' && tokens[i + 1].value === ':';
+    if (isPropAfterDot || nextIsColon) continue;
+
+    if (tok.value === 'import') {
+      let j = i + 1;
+      if (tokens[j]?.kind === 'punct' && tokens[j].value === '.') continue;
+      if (tokens[j]?.kind === 'punct' && tokens[j].value === '(') {
+        const arg = tokens[j + 1];
+        const after = tokens[j + 2];
+        if ((arg?.kind === 'str' || arg?.kind === 'tpl') &&
+            after?.kind === 'punct' && (after.value === ')' || after.value === ',')) {
+          addRelSpec(arg.value);
+        }
+        continue;
+      }
+      if (
+        tokens[j]?.kind === 'id' &&
+        tokens[j].value === 'type' &&
+        tokens[j + 1] &&
+        !(tokens[j + 1].kind === 'id' && tokens[j + 1].value === 'from') &&
+        !(tokens[j + 1].kind === 'punct' && tokens[j + 1].value === ',')
+      ) {
+        j += 1;
+      }
+      if (tokens[j]?.kind === 'str') {
+        addRelSpec(tokens[j].value);
+        continue;
+      }
+      if (tokens[j]?.kind === 'id' && tokens[j].value !== 'from') {
+        j += 1;
+        if (tokens[j]?.kind === 'punct' && tokens[j].value === ',') j += 1;
+      }
+      if (tokens[j]?.kind === 'punct' && tokens[j].value === '*') {
+        j += 1;
+        if (tokens[j]?.kind === 'id' && tokens[j].value === 'as' && tokens[j + 1]?.kind === 'id') j += 2;
+      } else if (tokens[j]?.kind === 'punct' && tokens[j].value === '{') {
+        j = skipBraced(j);
+      }
+      if (tokens[j]?.kind === 'id' && tokens[j].value === 'from' && tokens[j + 1]?.kind === 'str') {
+        addRelSpec(tokens[j + 1].value);
+      }
+      continue;
+    }
+
+    if (tok.value === 'export') {
+      let j = i + 1;
+      if (tokens[j]?.kind === 'id' && tokens[j].value === 'type') j += 1;
+      if (tokens[j]?.kind === 'punct' && tokens[j].value === '*') {
+        j += 1;
+        if (tokens[j]?.kind === 'id' && tokens[j].value === 'as' && tokens[j + 1]?.kind === 'id') j += 2;
+      } else if (tokens[j]?.kind === 'punct' && tokens[j].value === '{') {
+        j = skipBraced(j);
+      } else {
+        continue;
+      }
+      if (tokens[j]?.kind === 'id' && tokens[j].value === 'from' && tokens[j + 1]?.kind === 'str') {
+        addRelSpec(tokens[j + 1].value);
+      }
+      continue;
+    }
+
+    if (tok.value === 'require') {
+      if (prev?.kind === 'id' && prev.value === 'function') continue;
+      let argStart = i + 1;
+      if (
+        tokens[argStart]?.kind === 'punct' && tokens[argStart].value === '.' &&
+        tokens[argStart + 1]?.kind === 'id' && tokens[argStart + 1].value === 'resolve'
+      ) {
+        argStart += 2;
+      }
+      if (tokens[argStart]?.kind === 'punct' && tokens[argStart].value === '(') {
+        const arg = tokens[argStart + 1];
+        const close = tokens[argStart + 2];
+        if ((arg?.kind === 'str' || arg?.kind === 'tpl') && close?.kind === 'punct' && close.value === ')') {
+          addRelSpec(arg.value);
+        }
+      }
+      continue;
+    }
+
+    if (tok.value === 'new') {
+      if (
+        tokens[i + 1]?.kind === 'id' && tokens[i + 1].value === 'URL' &&
+        tokens[i + 2]?.kind === 'punct' && tokens[i + 2].value === '(' &&
+        (tokens[i + 3]?.kind === 'str' || tokens[i + 3]?.kind === 'tpl') &&
+        tokens[i + 4]?.kind === 'punct' && tokens[i + 4].value === ',' &&
+        tokens[i + 5]?.kind === 'id' && tokens[i + 5].value === 'import' &&
+        tokens[i + 6]?.kind === 'punct' && tokens[i + 6].value === '.' &&
+        tokens[i + 7]?.kind === 'id' && tokens[i + 7].value === 'meta' &&
+        tokens[i + 8]?.kind === 'punct' && tokens[i + 8].value === '.' &&
+        tokens[i + 9]?.kind === 'id' && tokens[i + 9].value === 'url' &&
+        tokens[i + 10]?.kind === 'punct' && tokens[i + 10].value === ')'
+      ) {
+        addRelSpec(tokens[i + 3].value);
+      }
+    }
+  }
+  return [...specs];
+}
+
+function extractRelativeImportSpecs(fileAbs, rawSource) {
+  const ext = path.extname(fileAbs).toLowerCase();
+  if (ext === '.css' || ext === '.scss' || ext === '.sass' || ext === '.less') {
+    return extractCssRelativeSpecsNode(rawSource, ext !== '.css');
+  }
+  return extractJsTsRelativeSpecsNode(rawSource);
+}
+
+function collectLocalImportedFiles(projectDir, seedFiles = [], { maxFiles = 2000, extraAllowedRoots = [] } = {}) {
+  const resProj = path.resolve(projectDir);
+  const allowedRoots = [resProj];
+  for (const r of extraAllowedRoots) {
+    if (!r) continue;
+    const resR = path.resolve(r);
+    if (path.dirname(resR) !== resR) allowedRoots.push(resR);
+  }
+  const visited = new Map();
+  const queue = [];
+  const enqueue = (absFile) => {
+    if (visited.size >= maxFiles) return;
+    if (!absFile) return;
+    const resAbs = path.resolve(absFile);
+    if (!isPathWithinAllowedRoots(allowedRoots, resAbs)) return;
+    if (!fs.statSync(resAbs, { throwIfNoEntry: false })?.isFile()) return;
+    const key = normalizeFsPathCompare(resAbs);
+    if (visited.has(key)) return;
+    visited.set(key, resAbs);
+    queue.push(resAbs);
+  };
+  for (const s of seedFiles) enqueue(s);
+
+  let idx = 0;
+  while (idx < queue.length && visited.size < maxFiles) {
+    const cur = queue[idx++];
+    const ext = path.extname(cur).toLowerCase();
+    if (!LOCAL_DEP_CODE_EXTS.has(ext)) continue;
+    let rawSrc = '';
+    try {
+      rawSrc = fs.readFileSync(cur, 'utf8');
+    } catch {
+      continue;
+    }
+    const specs = extractRelativeImportSpecs(cur, rawSrc);
+    for (const sp of specs) {
+      const resolved = resolveRelativeImportTarget(cur, sp, allowedRoots);
+      if (resolved) enqueue(resolved);
+    }
+  }
+  return [...visited.values()];
+}
+
+function computeProjectAssetHash(projectDir, entryRel = null) {
   const h = crypto.createHash('sha256');
-  const files = [
-    ...walkFiles(path.join(projectDir, 'src'), null),
-    ...walkFiles(path.join(projectDir, 'public'), null),
-    ...['remotion.config.ts', 'remotion.config.js', 'remotion.config.mjs', 'package.json', 'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock']
-      .map((name) => path.join(projectDir, name))
-      .filter((file) => fs.statSync(file, { throwIfNoEntry: false })?.isFile()),
-  ].sort();
+  const resProj = path.resolve(projectDir);
+  const srcFiles = walkFiles(path.join(resProj, 'src'), null);
+  const pubFiles = walkFiles(path.join(resProj, 'public'), null);
+  const seedFiles = [...srcFiles];
+  let extraAllowedRoots = [];
+  if (typeof entryRel === 'string' && entryRel.trim().length > 0) {
+    const entryAbs = path.resolve(resProj, entryRel.trim());
+    if (fs.statSync(entryAbs, { throwIfNoEntry: false })?.isFile()) {
+      seedFiles.push(entryAbs);
+      extraAllowedRoots = getExtraRootsForFile(resProj, entryAbs);
+    }
+  }
+  const depFiles = collectLocalImportedFiles(resProj, seedFiles, { extraAllowedRoots });
+  const rootConfigFiles = [
+    'remotion.config.ts',
+    'remotion.config.js',
+    'remotion.config.mjs',
+    'tsconfig.json',
+    'package.json',
+    'package-lock.json',
+    'pnpm-lock.yaml',
+    'yarn.lock',
+  ]
+    .map((name) => path.join(resProj, name))
+    .filter((file) => fs.statSync(file, { throwIfNoEntry: false })?.isFile());
+
+  const byNorm = new Map();
+  for (const fp of [...srcFiles, ...pubFiles, ...depFiles, ...rootConfigFiles]) {
+    const resFp = path.resolve(fp);
+    const key = normalizeFsPathCompare(resFp);
+    if (!byNorm.has(key)) byNorm.set(key, resFp);
+  }
+  const files = [...byNorm.values()].sort((a, b) => normalizeRelPosix(resProj, a).localeCompare(normalizeRelPosix(resProj, b), 'en'));
   for (const fp of files) {
-    const rel = path.relative(projectDir, fp).replace(/\\/g, '/');
+    const rel = normalizeRelPosix(resProj, fp);
     const st = fs.statSync(fp);
     h.update(`${rel}:${st.size}:`);
     h.update(sha256File(fp));
@@ -700,19 +1965,333 @@ function parseBoolFlag(val) {
 
 function parsePropsInput(flags) {
   const raw = flags.props;
-  if (!raw || typeof raw !== 'string') return {};
-  const trimmed = raw.trim();
-  if (trimmed.startsWith('{')) {
-    return JSON.parse(trimmed);
+  if (raw === undefined || raw === null) return {};
+  if (raw === true || typeof raw !== 'string') {
+    throw new Error('--props requires a JSON string or existing file path');
   }
-  const abs = path.resolve(trimmed);
-  if (fs.existsSync(abs)) {
-    return JSON.parse(fs.readFileSync(abs, 'utf8'));
+  const trimmed = raw.replace(/^\uFEFF/, '').trim();
+  if (!trimmed) {
+    throw new Error('--props must not be empty');
   }
-  throw new Error(`--props '${raw}' is neither valid JSON nor an existing file path`);
+  let parsed;
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    parsed = JSON.parse(trimmed);
+  } else {
+    const abs = path.resolve(trimmed);
+    if (!fs.statSync(abs, { throwIfNoEntry: false })?.isFile()) {
+      throw new Error(`--props '${raw}' is neither valid JSON nor an existing file path`);
+    }
+    const fileText = fs.readFileSync(abs, 'utf8').replace(/^\uFEFF/, '').trim();
+    if (!fileText) {
+      throw new Error(`--props file is empty: ${trimmed}`);
+    }
+    parsed = JSON.parse(fileText);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('--props must parse to a JSON object');
+  }
+  return parsed;
 }
 
-function parseRootCompositionSpecs(projectDir, timeline, entryRel = null) {
+function extractJsxCompositionTags(src) {
+  const tags = [];
+  const codeStack = [];
+  const skipQuoted = (pos, q) => {
+    pos++;
+    while (pos < src.length) {
+      if (src[pos] === '\\') { pos += 2; continue; }
+      if (src[pos] === q) return pos + 1;
+      pos++;
+    }
+    return src.length;
+  };
+  const skipAngleTypeArgs = (pos) => {
+    let depth = 0;
+    let gQuote = null;
+    for (let g = pos; g < src.length; g++) {
+      const c = src[g];
+      if (gQuote) {
+        if (c === '\\') { g++; continue; }
+        if (c === gQuote) gQuote = null;
+        continue;
+      }
+      if (c === '"' || c === "'" || c === '`') { gQuote = c; continue; }
+      if (c === '<') depth++;
+      else if (c === '>') {
+        if (g > pos && src[g - 1] === '=') continue;
+        depth--;
+        if (depth === 0) return g + 1;
+      }
+    }
+    return -1;
+  };
+  let lastSigCh = '';
+  let prevSigCh = '';
+  let lastWord = '';
+  let wordPrecededByDot = false;
+  const recordSig = (ch, wordPart = false, dotBeforeWord = false) => {
+    prevSigCh = lastSigCh;
+    lastSigCh = ch;
+    if (!wordPart) { lastWord = ''; wordPrecededByDot = false; }
+    else wordPrecededByDot = dotBeforeWord;
+  };
+  let i = 0;
+  while (i < src.length) {
+    const top = codeStack[codeStack.length - 1];
+    if (top === '`') {
+      if (src[i] === '\\') { i += 2; continue; }
+      if (src[i] === '`') { codeStack.pop(); recordSig('`'); i++; continue; }
+      if (src[i] === '$' && src[i + 1] === '{') { codeStack.push('${'); recordSig('{'); i += 2; continue; }
+      i++;
+      continue;
+    }
+    const ch = src[i];
+    if (ch === '"' || ch === "'") { i = skipQuoted(i, ch); recordSig(ch); continue; }
+    if (ch === '`') { codeStack.push('`'); i++; continue; }
+    if (ch === '{') { codeStack.push('{'); recordSig('{'); i++; continue; }
+    if (ch === '}' && (top === '{' || top === '${')) { codeStack.pop(); recordSig('}'); i++; continue; }
+    if (ch === '/' && src[i + 1] !== '*' && src[i + 1] !== '/' && src[i + 1] !== '>' && canPrecedeJsRegexLiteral(lastSigCh, prevSigCh, lastWord, wordPrecededByDot)) {
+      const rxEnd = tryScanJsRegexLiteral(src, i);
+      if (rxEnd > i) { recordSig('/'); i = rxEnd; continue; }
+    }
+    if (ch === '<' && src.startsWith('<Composition', i)) {
+      let bodyStart = i + 12;
+      if (src[bodyStart] === '<') {
+        const afterGenerics = skipAngleTypeArgs(bodyStart);
+        if (afterGenerics < 0) { i += 12; recordSig('<'); continue; }
+        bodyStart = afterGenerics;
+      }
+      const nextCh = src[bodyStart];
+      if (nextCh === '/' || nextCh === '>' || /\s/.test(nextCh || '')) {
+        const attrStack = [];
+        let aLastSig = '';
+        let aPrevSig = '';
+        let aLastWord = '';
+        let aWordDot = false;
+        const recAttrSig = (ch, wordPart = false, dotBefore = false) => {
+          aPrevSig = aLastSig;
+          aLastSig = ch;
+          if (!wordPart) { aLastWord = ''; aWordDot = false; }
+          else aWordDot = dotBefore;
+        };
+        let j = bodyStart;
+        while (j < src.length) {
+          const aTop = attrStack[attrStack.length - 1];
+          const c = src[j];
+          if (aTop === '"' || aTop === "'") {
+            if (c === '\\') { j += 2; continue; }
+            if (c === aTop) {
+              attrStack.pop();
+              recAttrSig(c);
+            }
+            j++;
+            continue;
+          }
+          if (aTop === '`') {
+            if (c === '\\') { j += 2; continue; }
+            if (c === '`') {
+              attrStack.pop();
+              recAttrSig('`');
+              j++;
+              continue;
+            }
+            if (c === '$' && src[j + 1] === '{') {
+              attrStack.push('${');
+              recAttrSig('{');
+              j += 2;
+              continue;
+            }
+            j++;
+            continue;
+          }
+          if (attrStack.length > 0) {
+            if (c === '/' && src[j + 1] === '*') {
+              const end = src.indexOf('*/', j + 2);
+              j = end >= 0 ? end + 2 : src.length;
+              continue;
+            }
+            if (c === '/' && src[j + 1] === '/') {
+              const nl = src.indexOf('\n', j + 2);
+              j = nl >= 0 ? nl + 1 : src.length;
+              continue;
+            }
+            if (c === '/' && src[j + 1] !== '>' && canPrecedeJsRegexLiteral(aLastSig, aPrevSig, aLastWord, aWordDot)) {
+              const rxEnd = tryScanJsRegexLiteral(src, j);
+              if (rxEnd > j) { recAttrSig('/'); j = rxEnd; continue; }
+            }
+            if (c === '"' || c === "'" || c === '`') { attrStack.push(c); j++; continue; }
+            if (c === '{') { attrStack.push('{'); recAttrSig('{'); j++; continue; }
+            if (c === '}') { attrStack.pop(); recAttrSig('}'); j++; continue; }
+            if (!/\s/.test(c)) {
+              if (/[A-Za-z0-9_$]/.test(c)) {
+                const startNewWord = !aLastWord && /[A-Za-z_$]/.test(c);
+                const dotBefore = startNewWord ? aLastSig === '.' : aWordDot;
+                aLastWord = /[A-Za-z0-9_$]/.test(aLastSig) && aLastWord ? aLastWord + c : (/[A-Za-z_$]/.test(c) ? c : '');
+                recAttrSig(c, Boolean(aLastWord), dotBefore);
+              } else {
+                recAttrSig(c);
+              }
+            }
+            j++;
+            continue;
+          }
+          if (c === '"' || c === "'") { attrStack.push(c); j++; continue; }
+          if (c === '{') { attrStack.push('{'); aLastSig = '{'; aPrevSig = ''; aLastWord = ''; aWordDot = false; j++; continue; }
+          if (c === '/' && src[j + 1] === '>') {
+            tags.push(src.slice(bodyStart, j));
+            j += 2;
+            break;
+          }
+          if (c === '>') {
+            tags.push(src.slice(bodyStart, j));
+            j += 1;
+            break;
+          }
+          j++;
+        }
+        recordSig('>');
+        i = j;
+        continue;
+      }
+    }
+    if (!/\s/.test(ch)) {
+      if (/[A-Za-z0-9_$]/.test(ch)) {
+        const startNewWord = !lastWord && /[A-Za-z_$]/.test(ch);
+        const dotBefore = startNewWord ? lastSigCh === '.' : wordPrecededByDot;
+        lastWord = /[A-Za-z0-9_$]/.test(lastSigCh) && lastWord ? lastWord + ch : (/[A-Za-z_$]/.test(ch) ? ch : '');
+        recordSig(ch, Boolean(lastWord), dotBefore);
+      } else {
+        recordSig(ch);
+      }
+    }
+    i++;
+  }
+  return tags;
+}
+
+function readJsxAttributeList(tagBody) {
+  const attrs = [];
+  let i = 0;
+  const skipWs = () => {
+    while (i < tagBody.length && /\s/.test(tagBody[i])) i++;
+  };
+  const scanBalanced = (openCh, closeCh) => {
+    const stack = [openCh];
+    const start = i + 1;
+    let sLastSig = openCh;
+    let sPrevSig = '';
+    let sLastWord = '';
+    let sWordDot = false;
+    const recScanSig = (ch, wordPart = false, dotBefore = false) => {
+      sPrevSig = sLastSig;
+      sLastSig = ch;
+      if (!wordPart) { sLastWord = ''; sWordDot = false; }
+      else sWordDot = dotBefore;
+    };
+    i++;
+    while (i < tagBody.length && stack.length > 0) {
+      const top = stack[stack.length - 1];
+      const c = tagBody[i];
+      if (top === '"' || top === "'") {
+        if (c === '\\') { i += 2; continue; }
+        if (c === top) {
+          stack.pop();
+          recScanSig(c);
+        }
+        i++;
+        continue;
+      }
+      if (top === '`') {
+        if (c === '\\') { i += 2; continue; }
+        if (c === '`') { stack.pop(); recScanSig('`'); i++; continue; }
+        if (c === '$' && tagBody[i + 1] === '{') { stack.push('${'); recScanSig('{'); i += 2; continue; }
+        i++;
+        continue;
+      }
+      if (c === '/' && tagBody[i + 1] === '*') {
+        const end = tagBody.indexOf('*/', i + 2);
+        i = end >= 0 ? end + 2 : tagBody.length;
+        continue;
+      }
+      if (c === '/' && tagBody[i + 1] === '/') {
+        const nl = tagBody.indexOf('\n', i + 2);
+        i = nl >= 0 ? nl + 1 : tagBody.length;
+        continue;
+      }
+      if (c === '/' && tagBody[i + 1] !== '>' && canPrecedeJsRegexLiteral(sLastSig, sPrevSig, sLastWord, sWordDot)) {
+        const rxEnd = tryScanJsRegexLiteral(tagBody, i);
+        if (rxEnd > i) { recScanSig('/'); i = rxEnd; continue; }
+      }
+      if (c === '"' || c === "'" || c === '`') { stack.push(c); i++; continue; }
+      if (c === openCh) { stack.push(openCh); recScanSig(openCh); i++; continue; }
+      if (c === closeCh) {
+        stack.pop();
+        recScanSig(closeCh);
+        if (stack.length === 0) {
+          const inner = tagBody.slice(start, i);
+          i++;
+          return inner;
+        }
+        i++;
+        continue;
+      }
+      if (!/\s/.test(c)) {
+        if (/[A-Za-z0-9_$]/.test(c)) {
+          const startNewWord = !sLastWord && /[A-Za-z_$]/.test(c);
+          const dotBefore = startNewWord ? sLastSig === '.' : sWordDot;
+          sLastWord = /[A-Za-z0-9_$]/.test(sLastSig) && sLastWord ? sLastWord + c : (/[A-Za-z_$]/.test(c) ? c : '');
+          recScanSig(c, Boolean(sLastWord), dotBefore);
+        } else {
+          recScanSig(c);
+        }
+      }
+      i++;
+    }
+    return tagBody.slice(start, i);
+  };
+  while (i < tagBody.length) {
+    skipWs();
+    if (i >= tagBody.length) break;
+    if (tagBody[i] === '{') {
+      scanBalanced('{', '}');
+      continue;
+    }
+    const nameMatch = /^[A-Za-z_$][A-Za-z0-9_$-]*/.exec(tagBody.slice(i));
+    if (!nameMatch) { i++; continue; }
+    const name = nameMatch[0];
+    i += name.length;
+    skipWs();
+    if (tagBody[i] !== '=') {
+      attrs.push({ name, raw: 'true', quoted: false, isBooleanShorthand: true });
+      continue;
+    }
+    i++;
+    skipWs();
+    if (tagBody[i] === '"' || tagBody[i] === "'") {
+      const q = tagBody[i];
+      const start = i + 1;
+      i++;
+      while (i < tagBody.length) {
+        if (tagBody[i] === '\\') { i += 2; continue; }
+        if (tagBody[i] === q) break;
+        i++;
+      }
+      attrs.push({ name, raw: tagBody.slice(start, i), quoted: true, isBooleanShorthand: false });
+      if (tagBody[i] === q) i++;
+    } else if (tagBody[i] === '{') {
+      const raw = scanBalanced('{', '}').trim();
+      attrs.push({ name, raw, quoted: false, isBooleanShorthand: false });
+    } else {
+      const valMatch = /^[^\s/>]+/.exec(tagBody.slice(i));
+      const raw = valMatch ? valMatch[0] : '';
+      i += raw.length;
+      attrs.push({ name, raw, quoted: false, isBooleanShorthand: false });
+    }
+  }
+  return attrs;
+}
+
+function parseRootCompositionSpecs(projectDir, timeline, entryRel = null, hasExplicitEntry = false) {
   const defaultFps = timeline?.fps || 30;
   const specs = {
     MainComposition: { width: timeline?.width || 1920, height: timeline?.height || 1080, fps: defaultFps, durationInFrames: undefined, hasCalculateMetadata: false },
@@ -720,13 +2299,28 @@ function parseRootCompositionSpecs(projectDir, timeline, entryRel = null) {
     'MainComposition-Vertical': { width: 1080, height: 1920, fps: defaultFps, durationInFrames: undefined, hasCalculateMetadata: false },
     'MainComposition-Square': { width: 1080, height: 1080, fps: defaultFps, durationInFrames: undefined, hasCalculateMetadata: false },
   };
-  const candRelPaths = [
-    'src/Root.tsx',
-    'src/Root.ts',
-    'src/index.tsx',
-    'src/index.ts',
-    ...(typeof entryRel === 'string' && entryRel.trim().length > 0 ? [entryRel.trim()] : []),
-  ];
+  const declaredIds = new Set();
+  let hasDynamicRegistration = false;
+  const resProj = path.resolve(projectDir);
+  const seedAbsList = [];
+  let extraSeedRoots = [];
+  if (typeof entryRel === 'string' && entryRel.trim().length > 0) {
+    const entryAbs = path.resolve(resProj, entryRel.trim());
+    if (fs.statSync(entryAbs, { throwIfNoEntry: false })?.isFile()) {
+      seedAbsList.push(entryAbs);
+      extraSeedRoots = getExtraRootsForFile(resProj, entryAbs);
+    }
+  }
+  const seedFiles = seedAbsList.length > 0
+    ? collectLocalImportedFiles(resProj, seedAbsList, { maxFiles: 300, extraAllowedRoots: extraSeedRoots }).filter((fp) => /\.[cm]?[jt]sx?$/i.test(fp))
+    : [];
+  const fallbackRootFiles = ['src/Root.tsx', 'src/Root.ts', 'src/index.tsx', 'src/index.ts']
+    .map((rel) => path.resolve(resProj, rel))
+    .filter((fp) => fs.statSync(fp, { throwIfNoEntry: false })?.isFile());
+  const fallbackFiles = fallbackRootFiles.length > 0
+    ? collectLocalImportedFiles(resProj, fallbackRootFiles, { maxFiles: 300 }).filter((fp) => /\.[cm]?[jt]sx?$/i.test(fp))
+    : [];
+
   const seenFiles = new Set();
   const evalNumExpr = (expr, fallback) => {
     if (expr === undefined || expr === null) return fallback;
@@ -751,39 +2345,64 @@ function parseRootCompositionSpecs(projectDir, timeline, entryRel = null) {
       return fallback;
     }
   };
-  for (const rel of candRelPaths) {
-    const candPath = path.resolve(projectDir, rel);
-    const normKey = normalizeFsPathCompare(candPath);
-    if (seenFiles.has(normKey) || !fs.statSync(candPath, { throwIfNoEntry: false })?.isFile()) continue;
-    seenFiles.add(normKey);
-    const src = stripJsComments(fs.readFileSync(candPath, 'utf8'));
-    const compRe = /<Composition\b([\s\S]*?)\/>/g;
-    let m;
-    while ((m = compRe.exec(src)) !== null) {
-      const body = m[1];
-      const idM = body.match(/\bid\s*=\s*["']([^"']+)["']/);
-      if (!idM) continue;
-      const wM = body.match(/\bwidth\s*=\s*(?:\{([^}]+)\}|["']([^"']+)["'])/);
-      const hM = body.match(/\bheight\s*=\s*(?:\{([^}]+)\}|["']([^"']+)["'])/);
-      const fpsM = body.match(/\bfps\s*=\s*(?:\{([^}]+)\}|["']([^"']+)["'])/);
-      const durM = body.match(/\bdurationInFrames\s*=\s*(?:\{([^}]+)\}|["']([^"']+)["'])/);
-      const hasCalculateMetadata = /\bcalculateMetadata\s*=/.test(body);
-      const prev = specs[idM[1]] || {
-        width: timeline?.width || 1920,
-        height: timeline?.height || 1080,
-        fps: defaultFps,
-        durationInFrames: undefined,
-        hasCalculateMetadata: false,
-      };
-      specs[idM[1]] = {
-        width: evalNumExpr(wM?.[1] ?? wM?.[2], prev.width),
-        height: evalNumExpr(hM?.[1] ?? hM?.[2], prev.height),
-        fps: evalNumExpr(fpsM?.[1] ?? fpsM?.[2], prev.fps),
-        durationInFrames: evalNumExpr(durM?.[1] ?? durM?.[2], prev.durationInFrames),
-        hasCalculateMetadata,
-      };
+  const scanFilesForCompositions = (filesList) => {
+    for (const candPath of filesList) {
+      const normKey = normalizeFsPathCompare(candPath);
+      if (seenFiles.has(normKey) || !fs.statSync(candPath, { throwIfNoEntry: false })?.isFile()) continue;
+      seenFiles.add(normKey);
+      const src = stripJsComments(fs.readFileSync(candPath, 'utf8'));
+      if (/\b(?:createElement|jsxs?)\s*\(\s*Composition\b/.test(src)) {
+        hasDynamicRegistration = true;
+      }
+      for (const body of extractJsxCompositionTags(src)) {
+        const attrs = readJsxAttributeList(body);
+        const byName = new Map(attrs.map((a) => [a.name, a]));
+        const idAttr = byName.get('id');
+        let compName = null;
+        if (idAttr && !idAttr.isBooleanShorthand) {
+          if (idAttr.quoted) {
+            compName = idAttr.raw;
+          } else {
+            const litM = /^(?:["']([^"']+)["']|`([^`${}]+)`)$/.exec(idAttr.raw);
+            if (litM) compName = litM[1] ?? litM[2];
+            else hasDynamicRegistration = true;
+          }
+        } else if (idAttr) {
+          hasDynamicRegistration = true;
+        }
+        if (!compName) continue;
+        declaredIds.add(compName);
+        const wAttr = byName.get('width');
+        const hAttr = byName.get('height');
+        const fpsAttr = byName.get('fps');
+        const durAttr = byName.get('durationInFrames');
+        const hasCalculateMetadata = byName.has('calculateMetadata');
+        const prev = specs[compName] || {
+          width: timeline?.width || 1920,
+          height: timeline?.height || 1080,
+          fps: defaultFps,
+          durationInFrames: undefined,
+          hasCalculateMetadata: false,
+        };
+        specs[compName] = {
+          width: evalNumExpr(wAttr && !wAttr.isBooleanShorthand ? wAttr.raw : undefined, prev.width),
+          height: evalNumExpr(hAttr && !hAttr.isBooleanShorthand ? hAttr.raw : undefined, prev.height),
+          fps: evalNumExpr(fpsAttr && !fpsAttr.isBooleanShorthand ? fpsAttr.raw : undefined, prev.fps),
+          durationInFrames: evalNumExpr(durAttr && !durAttr.isBooleanShorthand ? durAttr.raw : undefined, prev.durationInFrames),
+          hasCalculateMetadata,
+        };
+      }
     }
+  };
+  scanFilesForCompositions(seedFiles);
+  if (declaredIds.size === 0 && !hasDynamicRegistration && !(hasExplicitEntry && seedFiles.length > 0)) {
+    scanFilesForCompositions(fallbackFiles);
   }
+  Object.defineProperty(specs, '__meta', {
+    value: { declaredIds, hasDynamicRegistration },
+    enumerable: false,
+    configurable: true,
+  });
   return specs;
 }
 
@@ -885,7 +2504,7 @@ function loadProjectChoices(projectDir) {
   if (!file) return null;
   let state;
   try {
-    state = JSON.parse(file.bytes.toString('utf8'));
+    state = JSON.parse(file.bytes.toString('utf8').replace(/^\uFEFF/, ''));
   } catch (err) {
     throw new ProjectChoicesError(`Invalid project choices JSON in '${cp}'. Repair or restore the file before retrying (${err.message}).`);
   }
@@ -1054,12 +2673,14 @@ function parseTimecodeToSecNode(input) {
   }
   const parts = raw.replace(',', '.').split(':');
   if (parts.length === 2) {
+    if (!/^\d+$/.test(parts[0]) || !/^\d+(?:\.\d+)?$/.test(parts[1])) return null;
     const m = Number(parts[0]);
     const s = Number(parts[1]);
     if (!Number.isFinite(m) || !Number.isFinite(s) || m < 0 || s < 0 || s >= 60) return null;
     return m * 60 + s;
   }
   if (parts.length === 3) {
+    if (!/^\d+$/.test(parts[0]) || !/^\d+$/.test(parts[1]) || !/^\d+(?:\.\d+)?$/.test(parts[2])) return null;
     const h = Number(parts[0]);
     const m = Number(parts[1]);
     const s = Number(parts[2]);
@@ -1161,8 +2782,13 @@ function validateSceneOverridePropNode(target, sid, prop, rawVal, errors) {
     errors.push(`Unknown scene override property '${sid}.${prop}'`);
     return;
   }
+  const strVal = typeof rawVal === 'string' ? unquoteChoiceValNode(rawVal) : String(rawVal ?? '').trim();
   if (prop === 'variant') {
-    const uv = String(rawVal ?? '').trim().toUpperCase();
+    if (typeof rawVal !== 'string') {
+      errors.push(`Invalid variant '${String(rawVal)}' for '${sid}.variant' (expected string)`);
+      return;
+    }
+    const uv = strVal.toUpperCase();
     if (!VALID_CHOICE_VARIANTS_NODE.has(uv)) {
       errors.push(`Invalid variant '${String(rawVal)}' for '${sid}.variant'`);
       return;
@@ -1171,33 +2797,34 @@ function validateSceneOverridePropNode(target, sid, prop, rawVal, errors) {
     return;
   }
   if (prop === 'fidelity') {
-    const fid = typeof rawVal === 'string' ? unquoteChoiceValNode(rawVal) : String(rawVal ?? '').trim();
-    if (!VALID_CHOICE_FIDELITY_NODE.has(fid)) {
+    if (typeof rawVal !== 'string' || !VALID_CHOICE_FIDELITY_NODE.has(strVal)) {
       errors.push(`Invalid fidelity '${String(rawVal)}' for '${sid}.fidelity'`);
       return;
     }
-    target.fidelity = fid;
+    target.fidelity = strVal;
     return;
   }
   if (prop === 'fontPreset') {
-    const fp = String(rawVal ?? '').trim();
-    if (!VALID_CHOICE_FONT_PRESETS_NODE.has(fp)) {
-      errors.push(`Invalid fontPreset '${fp}' for '${sid}.fontPreset'`);
+    if (typeof rawVal !== 'string' || !VALID_CHOICE_FONT_PRESETS_NODE.has(strVal)) {
+      errors.push(`Invalid fontPreset '${String(rawVal)}' for '${sid}.fontPreset'`);
       return;
     }
-    target.fontPreset = fp;
+    target.fontPreset = strVal;
     return;
   }
   if (prop === 'accentColor' || prop === 'secondaryColor') {
-    const col = typeof rawVal === 'string' ? unquoteChoiceValNode(rawVal) : String(rawVal ?? '').trim();
-    if (!col) {
-      errors.push(`Empty color for '${sid}.${prop}'`);
+    if (typeof rawVal !== 'string' || !strVal) {
+      errors.push(`Invalid color '${String(rawVal)}' for '${sid}.${prop}' (expected non-empty string)`);
       return;
     }
-    target[prop] = col;
+    target[prop] = strVal;
     return;
   }
-  const n = typeof rawVal === 'number' ? rawVal : Number(String(rawVal ?? '').trim());
+  if (typeof rawVal !== 'number' && strVal.length === 0) {
+    errors.push(`Empty numeric value for '${sid}.${prop}'`);
+    return;
+  }
+  const n = typeof rawVal === 'number' ? rawVal : Number(strVal);
   if (prop === 'subtitleBottomPx') {
     if (!Number.isFinite(n) || n < 0) {
       errors.push(`Invalid subtitleBottomPx '${String(rawVal)}' for '${sid}.subtitleBottomPx'`);
@@ -1225,7 +2852,7 @@ function parseChoiceShorthandNode(input, sceneIds) {
   if (raw.startsWith('{')) {
     let obj;
     try {
-      obj = JSON.parse(raw);
+      obj = JSON.parse(raw.replace(/^\uFEFF/, ''));
     } catch (err) {
       out.errors.push(`Invalid JSON: ${err?.message || err}`);
       return out;
@@ -1369,7 +2996,7 @@ function parseChoiceShorthandNode(input, sceneIds) {
       else if (/^(false|0|off|no)$/i.test(val)) out.showCredit = false;
       else out.errors.push(`Invalid showCredit boolean '${val}'`);
     } else if (key === 'sub' || key === 'subtitleBottomPx') {
-      const n = Number(val);
+      const n = val.length > 0 ? Number(val) : NaN;
       if (!Number.isFinite(n) || n < 0) out.errors.push(`Invalid subtitleBottomPx '${val}'`);
       else out.subtitleBottomPx = n;
     } else if (key.includes('.')) {
@@ -1384,8 +3011,11 @@ function parseChoiceShorthandNode(input, sceneIds) {
         out.errors.push(`Unknown scene '${sid}' in '${key}'`);
         continue;
       }
-      out.sceneOverrides[sid] = out.sceneOverrides[sid] || {};
-      validateSceneOverridePropNode(out.sceneOverrides[sid], sid, prop, rawVal, out.errors);
+      const stagedPatch = {};
+      validateSceneOverridePropNode(stagedPatch, sid, prop, rawVal, out.errors);
+      if (Object.keys(stagedPatch).length > 0) {
+        out.sceneOverrides[sid] = { ...(out.sceneOverrides[sid] || {}), ...stagedPatch };
+      }
     } else if (knownScenes.size > 0 ? knownScenes.has(key) : /^[A-Za-z0-9_-]+$/.test(key)) {
       const uv = val.toUpperCase();
       if (!VALID_CHOICE_VARIANTS_NODE.has(uv)) out.errors.push(`Invalid variant '${val}' for scene '${key}'`);
@@ -1453,7 +3083,15 @@ function resolveRenderManifest(projectDir, compId = 'MainComposition', flags = {
       : false;
   effectiveProps.showCredit = showCredit;
 
-  const rootSpecs = parseRootCompositionSpecs(projectDir, timeline, typeof flags.entry === 'string' ? flags.entry : null);
+  const hasExplicitEntry = typeof flags?.entry === 'string' && flags.entry.trim().length > 0;
+  const entryInfo = resolveProjectEntryInfo(projectDir, flags);
+  const rootSpecs = parseRootCompositionSpecs(projectDir, timeline, entryInfo.entryRel, hasExplicitEntry);
+  const rootMeta = rootSpecs.__meta;
+  if (rootMeta && rootMeta.declaredIds.size > 0 && !rootMeta.hasDynamicRegistration && !rootMeta.declaredIds.has(compId)) {
+    throw new ProjectChoicesError(
+      `Unknown composition '${compId}': not registered in ${entryInfo.entryRel}. Registered compositions: ${[...rootMeta.declaredIds].join(', ')}`
+    );
+  }
   const dimSpec = rootSpecs[compId] || rootSpecs.MainComposition || { width: timeline.width, height: timeline.height, fps: timeline.fps };
   const baseFps = dimSpec.fps ?? timeline.fps;
   const fps = flags.fps !== undefined ? Number(flags.fps) : baseFps;
@@ -1479,20 +3117,36 @@ function resolveRenderManifest(projectDir, compId = 'MainComposition', flags = {
     totalDurationSec = contentDurationSec;
   }
 
-  const effCues = (timeline.cues || []).map((c) => {
-    const startSec = remapSec(Number(c.startSec) || 0);
-    const endSec = Math.max(startSec + 0.05, remapSec(Number(c.endSec) || startSec));
-    return { ...c, startSec, endSec };
-  });
+  const finalScenes = [];
+  for (const s of effScenes) {
+    const st = Math.max(0, Number(s.startSec) || 0);
+    const en = Number(s.endSec) || 0;
+    if (st >= contentDurationSec - 1e-6) continue;
+    const clampedEn = Math.min(en, contentDurationSec);
+    if (clampedEn <= st + 1e-6) continue;
+    finalScenes.push({ ...s, startSec: st, endSec: Number(clampedEn.toFixed(4)) });
+  }
+
+  const effCues = [];
+  for (const c of (timeline.cues || [])) {
+    const rawStart = remapSec(Number(c.startSec) || 0);
+    const rawEnd = Math.max(rawStart + 0.05, remapSec(Number(c.endSec) || rawStart));
+    const startSec = Math.max(0, rawStart);
+    const endSec = Math.min(contentDurationSec, rawEnd);
+    if (startSec >= contentDurationSec - 1e-6 || endSec <= startSec + 1e-4) continue;
+    effCues.push({ ...c, startSec, endSec });
+  }
 
   const lastFrame = Math.max(0, durationInFrames - 1);
   const propsHash = crypto.createHash('sha256').update(JSON.stringify(effectiveProps)).digest('hex').slice(0, 16);
-  const assetHash = computeProjectAssetHash(projectDir);
+  const assetHash = computeProjectAssetHash(projectDir, entryInfo.entryRel);
 
   return {
-    version: '3.16.1',
+    version: resolveRuntimePluginVersion(),
     projectDir,
     projectName: path.basename(projectDir),
+    entry: entryInfo.entryRel,
+    entryHash: entryInfo.entryHash,
     compId,
     width: dimSpec.width,
     height: dimSpec.height,
@@ -1510,7 +3164,7 @@ function resolveRenderManifest(projectDir, compId = 'MainComposition', flags = {
     propsHash,
     assetHash,
     effectiveProps,
-    scenes: effScenes,
+    scenes: finalScenes,
     cues: effCues,
   };
 }
@@ -1584,16 +3238,45 @@ function resolveRationalFrameRateNode(fps) {
 function toFcpxmlMediaSrcNode(filePath) {
   const raw = String(filePath ?? '').trim();
   if (!raw) return '';
-  if (/^(?:file|https?):/i.test(raw)) return raw;
+  if (/^https?:/i.test(raw)) return raw;
+  const encodeUriSeg = (seg) => {
+    if (seg === '' || seg === '.' || seg === '..' || /^[A-Za-z]:$/.test(seg)) return seg;
+    let decoded = seg;
+    try {
+      decoded = decodeURIComponent(seg);
+    } catch {
+      decoded = seg;
+    }
+    return encodeURIComponent(decoded);
+  };
+  if (/^file:/i.test(raw)) {
+    const rest = raw.slice(5).replace(/\\/g, '/');
+    if (rest.startsWith('///')) {
+      return `file://${rest.slice(2).split('/').map(encodeUriSeg).join('/')}`;
+    }
+    if (rest.startsWith('//')) {
+      const afterSlashes = rest.slice(2);
+      const firstSlash = afterSlashes.indexOf('/');
+      if (firstSlash < 0) return `file://${afterSlashes}`;
+      const authority = afterSlashes.slice(0, firstSlash);
+      const pathPart = afterSlashes.slice(firstSlash);
+      return `file://${authority}${pathPart.split('/').map(encodeUriSeg).join('/')}`;
+    }
+    return `file:${rest.split('/').map(encodeUriSeg).join('/')}`;
+  }
   if (path.isAbsolute(raw)) return pathToFileURL(raw).href;
-  return encodeURI(raw.replace(/\\/g, '/'));
+  return raw
+    .replace(/\\/g, '/')
+    .split('/')
+    .map((seg) => (seg === '' || seg === '.' || seg === '..' ? seg : encodeURIComponent(seg)))
+    .join('/');
 }
 
 function checkRemotionCliMinVersionForFpsOverride(projectDir, cmdLabel) {
   const localRemotionCli = resolveRemotionCli(projectDir);
   const cliPackage = localRemotionCli ? path.join(path.dirname(localRemotionCli), 'package.json') : null;
   if (cliPackage && fs.existsSync(cliPackage)) {
-    const { version } = JSON.parse(fs.readFileSync(cliPackage, 'utf8'));
+    const { version } = JSON.parse(fs.readFileSync(cliPackage, 'utf8').replace(/^\uFEFF/, ''));
     const match = /^(\d+)\.(\d+)\.(\d+)/.exec(version);
     if (match && (Number(match[1]) < 4 || (match[1] === '4' && match[2] === '0' && Number(match[3]) < 424))) {
       console.error(`[FAIL] ${cmdLabel} --fps requires Remotion CLI 4.0.424 or newer (found ${version}).`);
@@ -1637,6 +3320,8 @@ function parseStrictSrtToken(tok) {
 function parseSrtFileStrict(raw, relPath, subErrors) {
   const normalized = raw.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   const cues = [];
+  const errCountBefore = subErrors.length;
+  let sawContentBlock = false;
   const blocks = normalized.split(/\n[ \t]*\n+/);
   for (let b = 0; b < blocks.length; b++) {
     const blk = blocks[b].trim();
@@ -1644,12 +3329,16 @@ function parseSrtFileStrict(raw, relPath, subErrors) {
     const lines = blk.split('\n').map((l) => l.trim()).filter(Boolean);
     if (lines.length === 0) continue;
     if (/^(?:WEBVTT(?:\s|$)|NOTE(?:\s|$)|STYLE(?:\s|$)|REGION(?:\s|$))/i.test(lines[0])) continue;
+    sawContentBlock = true;
 
     const arrowIndices = [];
     for (let li = 0; li < lines.length; li++) {
       if (lines[li].includes('-->')) arrowIndices.push(li);
     }
-    if (arrowIndices.length === 0) continue;
+    if (arrowIndices.length === 0) {
+      subErrors.push(`${relPath}#block${b + 1} missing '-->' timing line ('${lines[0].slice(0, 60)}')`);
+      continue;
+    }
     if (arrowIndices.length > 1) {
       subErrors.push(`${relPath}#block${b + 1} contains ${arrowIndices.length} '-->' timing lines without blank-line separator`);
     }
@@ -1671,11 +3360,19 @@ function parseSrtFileStrict(raw, relPath, subErrors) {
       cues.push({ startSec: s, endSec: e, text });
     }
   }
+  if (sawContentBlock && cues.length === 0 && subErrors.length === errCountBefore) {
+    subErrors.push(`${relPath}: non-empty subtitle file produced 0 valid cues (check '-->' timestamp syntax)`);
+  }
   return cues;
 }
 
 function runGate1(projectDir, flags) {
-  const srcRel = typeof flags.src === 'string' ? flags.src : 'src';
+  const srcChk = validateNonEmptyStringFlag(flags, 'src');
+  if (!srcChk.ok) {
+    console.error(`[FAIL] ${srcChk.error}`);
+    return 1;
+  }
+  const srcRel = srcChk.value ?? 'src';
   const srcDir = path.join(projectDir, srcRel);
   let ok = true;
 
@@ -1714,11 +3411,10 @@ function runGate1(projectDir, flags) {
   const randomCallRe = new RegExp(`\\b${['Math', 'random'].join('\\.')}\\s*\\(`);
   const randomHits = [];
   for (const fp of codeFiles) {
-    const stripped = stripJsComments(fs.readFileSync(fp, 'utf8'));
+    const stripped = stripCommentsPreservingStrings(fs.readFileSync(fp, 'utf8'), { blankStringLiterals: true });
     const lines = stripped.split(/\r?\n/);
     lines.forEach((line, idx) => {
-      const noStrings = line.replace(/(["'`])(?:\\.|(?!\1)[^\\])*\1/g, '""');
-      if (randomCallRe.test(noStrings)) {
+      if (randomCallRe.test(line)) {
         randomHits.push(`${path.relative(projectDir, fp)}:${idx + 1}`);
       }
     });
@@ -1730,16 +3426,25 @@ function runGate1(projectDir, flags) {
     console.error(`  [FAIL] Non-deterministic Math.random() detected (${randomHits.length}): ${randomHits.slice(0, 8).join(', ')}`);
   }
 
+  const publicDir = path.join(projectDir, 'public');
+  const publicTextTargets = walkFiles(
+    publicDir,
+    new Set(['.json', '.txt', '.srt', '.vtt', '.svg', '.obj', '.mtl', '.gltf', '.csv', '.tsv', '.xml', '.md'])
+  );
+  const publicGlbTargets = walkFiles(publicDir, new Set(['.glb']));
   const scanTargets = [
     ...codeFiles,
     ...walkFiles(path.join(projectDir, 'docs'), new Set(['.md', '.txt', '.json'])),
+    ...publicTextTargets,
   ];
   const readmePath = path.join(projectDir, 'README.md');
   if (fs.existsSync(readmePath)) scanTargets.push(readmePath);
 
-  const leakPattern = /(?:[A-Za-z]:\\Users\\(?!<)[^\s\\/"'<>]+|\/Users\/(?!<)[^\s/"'<>]+\/|\/home\/(?!<)[^\s/"'<>]+\/)/;
+  const leakPattern = /(?:[A-Za-z]:[\\/]+Users[\\/]+(?!<)[^\s\\/"'`<>]+|(?:^|[\s"'`(=,:]|file:\/\/)\/(?:Users|home)\/(?!<)[^\s\\/"'`<>]+|(?:^|[\s"'`(=,:]|file:\/\/)\/mnt\/[a-z]\/Users\/(?!<)[^\s\\/"'`<>]+)/;
   const leakHits = [];
   for (const fp of scanTargets) {
+    const st = fs.statSync(fp, { throwIfNoEntry: false });
+    if (!st?.isFile() || st.size > 32 * 1024 * 1024) continue;
     const lines = fs.readFileSync(fp, 'utf8').split(/\r?\n/);
     lines.forEach((line, idx) => {
       if (leakPattern.test(line)) {
@@ -1747,8 +3452,57 @@ function runGate1(projectDir, flags) {
       }
     });
   }
+  for (const fp of publicGlbTargets) {
+    const st = fs.statSync(fp, { throwIfNoEntry: false });
+    if (!st?.isFile() || st.size < 20) continue;
+    let fd;
+    try {
+      fd = fs.openSync(fp, 'r');
+      const hdr = Buffer.allocUnsafe(20);
+      if (fs.readSync(fd, hdr, 0, 20, 0) !== 20) continue;
+      if (hdr.readUInt32LE(0) !== 0x46546c67 || hdr.readUInt32LE(4) !== 2) continue;
+      const totalLen = hdr.readUInt32LE(8);
+      const chunkLen = hdr.readUInt32LE(12);
+      const chunkType = hdr.readUInt32LE(16);
+      if (chunkType !== 0x4e4f534a || chunkLen === 0 || 20 + chunkLen > Math.min(st.size, totalLen) || chunkLen > 12 * 1024 * 1024) continue;
+      const jBuf = Buffer.allocUnsafe(chunkLen);
+      if (fs.readSync(fd, jBuf, 0, chunkLen, 20) !== chunkLen) continue;
+      const rawJson = jBuf.toString('utf8').replace(/\0+$/, '');
+      let leaked = leakPattern.test(rawJson);
+      if (!leaked) {
+        try {
+          const parsedGlb = JSON.parse(rawJson.replace(/^\uFEFF/, ''));
+          const walkGlbStrings = (node) => {
+            if (leaked) return;
+            if (typeof node === 'string') {
+              if (leakPattern.test(node)) leaked = true;
+              return;
+            }
+            if (Array.isArray(node)) {
+              for (const item of node) walkGlbStrings(item);
+              return;
+            }
+            if (node && typeof node === 'object') {
+              for (const v of Object.values(node)) walkGlbStrings(v);
+            }
+          };
+          walkGlbStrings(parsedGlb);
+        } catch {
+          // rawJson already scanned above
+        }
+      }
+      if (leaked) {
+        leakHits.push(`${path.relative(projectDir, fp)}:glb-json`);
+      }
+    } catch {
+      // ignore unreadable binary
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
+    }
+  }
+  const totalPrivacyScanned = scanTargets.length + publicGlbTargets.length;
   if (leakHits.length === 0) {
-    console.log(`  [PASS] Privacy Paths: 0 local home-directory leaks across ${scanTargets.length} files`);
+    console.log(`  [PASS] Privacy Paths: 0 local home-directory leaks across ${totalPrivacyScanned} files`);
   } else {
     ok = false;
     console.error(`  [FAIL] Local absolute path leak detected (${leakHits.length}): ${leakHits.slice(0, 8).join(', ')}`);
@@ -1763,29 +3517,1046 @@ function runGate1(projectDir, flags) {
     const unguardedHighRisk = [];
     const unguardedWarn = [];
     const reversedSmoothsteps = [];
-    const smoothConstRe = /\bsmoothstep\s*\(\s*([-+]?(?:\d+(?:\.\d+)?|\.\d+))\s*,\s*([-+]?(?:\d+(?:\.\d+)?|\.\d+))\s*,/g;
 
-    for (const fp of glslFiles) {
-      const raw = fs.readFileSync(fp, 'utf8');
-      const stripped = stripJsComments(raw);
-      const hasZeroGuard = /#define\s+ZERO\b|min\s*\(\s*int\s*\(/.test(raw);
-      const hasHeavy3DNoise = /\bfbm3\s*\(/.test(raw);
-      const loopMatches = [...raw.matchAll(/for\s*\(\s*int\s+\w+\s*=\s*([^;]+);\s*\w+\s*<\s*(\d+)\s*;/g)];
-      for (const m of loopMatches) {
-        const initExpr = m[1].trim();
-        const bound = Number(m[2]);
-        if (bound >= 20 && !hasZeroGuard && !/ZERO/.test(initExpr)) {
-          const item = `${path.relative(projectDir, fp)} (bound=${bound})`;
-          if (hasHeavy3DNoise || strictAngle) unguardedHighRisk.push(item);
-          else unguardedWarn.push(item);
+    const splitGlslShaders = (sourceText) => {
+      const slices = [];
+      let pos = 0;
+      while (true) {
+        const idx = sourceText.indexOf(glslHeaderToken, pos);
+        if (idx < 0) break;
+        const nextHeader = sourceText.indexOf(glslHeaderToken, idx + glslHeaderToken.length);
+        const rawEnd = nextHeader >= 0 ? nextHeader : sourceText.length;
+        const nextBacktick = sourceText.indexOf('`', idx + glslHeaderToken.length);
+        const segEnd = nextBacktick >= 0 && nextBacktick < rawEnd ? nextBacktick : rawEnd;
+        slices.push(sourceText.slice(idx, segEnd));
+        pos = idx + glslHeaderToken.length;
+      }
+      return slices;
+    };
+
+    const GLSL_NON_RUNTIME_TOKENS = new Set([
+      'int', 'uint', 'float', 'bool', 'true', 'false', 'const', 'ZERO',
+      'lowp', 'mediump', 'highp', 'precision',
+      'min', 'max', 'abs', 'clamp', 'floor', 'ceil', 'round', 'trunc', 'sign',
+      'mod', 'fract', 'sin', 'cos', 'tan', 'asin', 'acos', 'atan', 'sqrt',
+      'inversesqrt', 'pow', 'exp', 'exp2', 'log', 'log2', 'mix', 'step',
+      'smoothstep', 'length', 'distance', 'dot', 'cross', 'normalize',
+      'vec2', 'vec3', 'vec4', 'ivec2', 'ivec3', 'ivec4', 'uvec2', 'uvec3', 'uvec4',
+    ]);
+    const stripOuterBalancedParens = (expr) => {
+      let cur = String(expr || '').trim();
+      while (cur.startsWith('(') && cur.endsWith(')')) {
+        let d = 0;
+        let closesAll = true;
+        for (let i = 0; i < cur.length; i++) {
+          if (cur[i] === '(') d++;
+          else if (cur[i] === ')') {
+            d--;
+            if (d === 0 && i < cur.length - 1) {
+              closesAll = false;
+              break;
+            }
+          }
+        }
+        if (!closesAll || d !== 0) break;
+        cur = cur.slice(1, -1).trim();
+      }
+      return cur;
+    };
+    const coerceStaticScalar = (value, { isFloat = false, isUint = false, isBool = false } = {}) => {
+      if (!Number.isFinite(value)) return null;
+      if (isBool) return { value: value !== 0 ? 1 : 0, isFloat: false, isUint: false, isBool: true, unknown: false };
+      if (isFloat) return { value: Math.fround(value), isFloat: true, isUint: false, isBool: false, unknown: false };
+      if (isUint) return { value: Math.trunc(value) >>> 0, isFloat: false, isUint: true, isBool: false, unknown: false };
+      return { value: Math.trunc(value) | 0, isFloat: false, isUint: false, isBool: false, unknown: false };
+    };
+    const tokenizeStaticExpr = (expr, opts = {}) => {
+      const tokens = [];
+      let idx = 0;
+      const isPreproc = Boolean(opts.isPreprocessorIf);
+      while (idx < expr.length) {
+        const ch = expr[idx];
+        if (/\s/.test(ch)) { idx++; continue; }
+        const slice = expr.slice(idx);
+        const hexM = slice.match(/^0[xX][0-9a-fA-F]+[uU]?/);
+        if (hexM) {
+          const isUint = /[uU]$/.test(hexM[0]);
+          const rawHex = Number.parseInt(hexM[0].replace(/[uU]$/, ''), 16);
+          if (!Number.isFinite(rawHex)) return null;
+          tokens.push({
+            kind: 'num',
+            value: isUint ? (rawHex >>> 0) : (isPreproc ? Math.trunc(rawHex) : (rawHex | 0)),
+            isFloat: false,
+            isUint,
+          });
+          idx += hexM[0].length;
+          continue;
+        }
+        const octM = slice.match(/^0[0-7]+[uU]?(?![.\deE89])/);
+        if (octM) {
+          const isUint = /[uU]$/.test(octM[0]);
+          const rawOct = Number.parseInt(octM[0].replace(/[uU]$/, ''), 8);
+          if (!Number.isFinite(rawOct)) return null;
+          tokens.push({
+            kind: 'num',
+            value: isUint ? (rawOct >>> 0) : (isPreproc ? Math.trunc(rawOct) : (rawOct | 0)),
+            isFloat: false,
+            isUint,
+          });
+          idx += octM[0].length;
+          continue;
+        }
+        const numM = slice.match(/^(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?[fFuU]?/);
+        if (numM) {
+          const rawNum = numM[0];
+          const isFloat = /[.]|[eE]|[fF]$/.test(rawNum);
+          const isUint = !isFloat && /[uU]$/.test(rawNum);
+          const parsed = Number(rawNum.replace(/[fFuU]$/, ''));
+          if (!Number.isFinite(parsed)) return null;
+          const val = isFloat
+            ? Math.fround(parsed)
+            : isUint
+              ? (Math.trunc(parsed) >>> 0)
+              : (isPreproc ? Math.trunc(parsed) : (Math.trunc(parsed) | 0));
+          tokens.push({ kind: 'num', value: val, isFloat, isUint });
+          idx += rawNum.length;
+          continue;
+        }
+        const idM = slice.match(/^[A-Za-z_][A-Za-z0-9_]*/);
+        if (idM) {
+          tokens.push({ kind: 'id', value: idM[0] });
+          idx += idM[0].length;
+          continue;
+        }
+        const twoChar = slice.slice(0, 2);
+        if (['<<', '>>', '<=', '>=', '==', '!=', '&&', '||'].includes(twoChar)) {
+          tokens.push({ kind: 'op', value: twoChar });
+          idx += 2;
+          continue;
+        }
+        if ('+-*/%<>!&|^~?:(),'.includes(ch)) {
+          tokens.push({ kind: 'op', value: ch });
+          idx++;
+          continue;
+        }
+        return null;
+      }
+      return tokens;
+    };
+    const evalStaticTyped = (expr, constEnv = new Map(), opts = {}) => {
+      if (typeof expr !== 'string' || !expr.trim()) return null;
+      const tokens = tokenizeStaticExpr(expr, opts);
+      if (!tokens || tokens.length === 0) return null;
+      const isPreprocessorIf = Boolean(opts.isPreprocessorIf);
+      const allowUnknown = Boolean(opts.allowUnknown);
+      const definedMacros = opts.definedMacros || new Map();
+      let pos = 0;
+      const peek = () => tokens[pos] || null;
+      const consume = () => tokens[pos++];
+      const makeInt = (val, isUint = false) => isPreprocessorIf
+        ? { value: Math.trunc(val), isFloat: false, isUint, isBool: false, unknown: false }
+        : coerceStaticScalar(val, { isUint });
+      const evalBuiltin = (fnName, args) => {
+        if (args.some((a) => !a)) return null;
+        if (args.some((a) => a.unknown)) return allowUnknown ? { unknown: true } : null;
+        if (args.some((a) => !Number.isFinite(a.value))) return null;
+        const anyFloat = args.some((a) => a.isFloat);
+        const anyUint = !anyFloat && args.some((a) => a.isUint);
+        if ((fnName === 'int' || fnName === 'trunc') && args.length === 1) return coerceStaticScalar(Math.trunc(args[0].value), {});
+        if (fnName === 'uint' && args.length === 1) return coerceStaticScalar(Math.trunc(args[0].value), { isUint: true });
+        if (fnName === 'float' && args.length === 1) return coerceStaticScalar(args[0].value, { isFloat: true });
+        if (fnName === 'bool' && args.length === 1) return coerceStaticScalar(args[0].value !== 0 ? 1 : 0, { isBool: true });
+        if (fnName === 'abs' && args.length === 1) return coerceStaticScalar(Math.abs(args[0].value), { isFloat: args[0].isFloat, isUint: args[0].isUint });
+        if (fnName === 'floor' && args.length === 1) return coerceStaticScalar(Math.floor(args[0].value), { isFloat: true });
+        if (fnName === 'ceil' && args.length === 1) return coerceStaticScalar(Math.ceil(args[0].value), { isFloat: true });
+        if (fnName === 'round' && args.length === 1) return coerceStaticScalar(Math.round(args[0].value), { isFloat: true });
+        if (fnName === 'min' && args.length >= 2) return coerceStaticScalar(Math.min(...args.map((a) => a.value)), { isFloat: anyFloat, isUint: anyUint });
+        if (fnName === 'max' && args.length >= 2) return coerceStaticScalar(Math.max(...args.map((a) => a.value)), { isFloat: anyFloat, isUint: anyUint });
+        if (fnName === 'clamp' && args.length === 3) {
+          return coerceStaticScalar(Math.min(Math.max(args[0].value, args[1].value), args[2].value), { isFloat: anyFloat, isUint: anyUint });
+        }
+        if (fnName === 'sqrt' && args.length === 1 && args[0].value >= 0) return coerceStaticScalar(Math.sqrt(args[0].value), { isFloat: true });
+        if (fnName === 'inversesqrt' && args.length === 1 && args[0].value > 0) return coerceStaticScalar(1 / Math.sqrt(args[0].value), { isFloat: true });
+        if (fnName === 'pow' && args.length === 2) {
+          const r = Math.pow(args[0].value, args[1].value);
+          return Number.isFinite(r) ? coerceStaticScalar(r, { isFloat: true }) : null;
+        }
+        if (fnName === 'exp' && args.length === 1) {
+          const r = Math.exp(args[0].value);
+          return Number.isFinite(r) ? coerceStaticScalar(r, { isFloat: true }) : null;
+        }
+        if (fnName === 'exp2' && args.length === 1) {
+          const r = Math.pow(2, args[0].value);
+          return Number.isFinite(r) ? coerceStaticScalar(r, { isFloat: true }) : null;
+        }
+        if (fnName === 'log' && args.length === 1 && args[0].value > 0) return coerceStaticScalar(Math.log(args[0].value), { isFloat: true });
+        if (fnName === 'log2' && args.length === 1 && args[0].value > 0) return coerceStaticScalar(Math.log2(args[0].value), { isFloat: true });
+        if (fnName === 'sin' && args.length === 1) return coerceStaticScalar(Math.sin(args[0].value), { isFloat: true });
+        if (fnName === 'cos' && args.length === 1) return coerceStaticScalar(Math.cos(args[0].value), { isFloat: true });
+        if (fnName === 'tan' && args.length === 1) {
+          const r = Math.tan(args[0].value);
+          return Number.isFinite(r) ? coerceStaticScalar(r, { isFloat: true }) : null;
+        }
+        if (fnName === 'asin' && args.length === 1 && args[0].value >= -1 && args[0].value <= 1) return coerceStaticScalar(Math.asin(args[0].value), { isFloat: true });
+        if (fnName === 'acos' && args.length === 1 && args[0].value >= -1 && args[0].value <= 1) return coerceStaticScalar(Math.acos(args[0].value), { isFloat: true });
+        if (fnName === 'atan' && args.length === 1) return coerceStaticScalar(Math.atan(args[0].value), { isFloat: true });
+        if (fnName === 'atan' && args.length === 2) return coerceStaticScalar(Math.atan2(args[0].value, args[1].value), { isFloat: true });
+        if (fnName === 'sign' && args.length === 1) return coerceStaticScalar(Math.sign(args[0].value), { isFloat: args[0].isFloat, isUint: args[0].isUint });
+        if (fnName === 'fract' && args.length === 1) return coerceStaticScalar(args[0].value - Math.floor(args[0].value), { isFloat: true });
+        if (fnName === 'mod' && args.length === 2 && args[1].value !== 0) {
+          return coerceStaticScalar(args[0].value - args[1].value * Math.floor(args[0].value / args[1].value), { isFloat: true });
+        }
+        if (fnName === 'mix' && args.length === 3) {
+          return coerceStaticScalar(args[0].value * (1 - args[2].value) + args[1].value * args[2].value, { isFloat: true });
+        }
+        if (fnName === 'step' && args.length === 2) {
+          return coerceStaticScalar(args[1].value < args[0].value ? 0 : 1, { isFloat: true });
+        }
+        if (fnName === 'smoothstep' && args.length === 3 && args[1].value > args[0].value) {
+          const t = Math.min(Math.max((args[2].value - args[0].value) / (args[1].value - args[0].value), 0), 1);
+          return coerceStaticScalar(t * t * (3 - 2 * t), { isFloat: true });
+        }
+        return allowUnknown ? { unknown: true } : null;
+      };
+      const parseTernary = () => {
+        const cond = parseLogicalOr();
+        if (!cond) return null;
+        if (peek()?.kind === 'op' && peek().value === '?') {
+          consume();
+          const tBranch = parseTernary();
+          if (!tBranch || peek()?.kind !== 'op' || peek().value !== ':') return null;
+          consume();
+          const fBranch = parseTernary();
+          if (!fBranch) return null;
+          if (cond.unknown) return allowUnknown ? { unknown: true } : null;
+          return cond.value !== 0 ? tBranch : fBranch;
+        }
+        return cond;
+      };
+      const parseLogicalOr = () => {
+        let left = parseLogicalAnd();
+        if (!left) return null;
+        while (peek()?.kind === 'op' && peek().value === '||') {
+          consume();
+          const right = parseLogicalAnd();
+          if (!right) return null;
+          if ((!left.unknown && left.value !== 0) || (!right.unknown && right.value !== 0)) {
+            left = coerceStaticScalar(1, { isBool: true });
+          } else if (left.unknown || right.unknown) {
+            left = allowUnknown ? { unknown: true, isBool: true } : null;
+            if (!left) return null;
+          } else {
+            left = coerceStaticScalar(0, { isBool: true });
+          }
+        }
+        return left;
+      };
+      const parseLogicalAnd = () => {
+        let left = parseBitOr();
+        if (!left) return null;
+        while (peek()?.kind === 'op' && peek().value === '&&') {
+          consume();
+          const right = parseBitOr();
+          if (!right) return null;
+          if ((!left.unknown && left.value === 0) || (!right.unknown && right.value === 0)) {
+            left = coerceStaticScalar(0, { isBool: true });
+          } else if (left.unknown || right.unknown) {
+            left = allowUnknown ? { unknown: true, isBool: true } : null;
+            if (!left) return null;
+          } else {
+            left = coerceStaticScalar(1, { isBool: true });
+          }
+        }
+        return left;
+      };
+      const parseBitOr = () => {
+        let left = parseBitXor();
+        if (!left) return null;
+        while (peek()?.kind === 'op' && peek().value === '|') {
+          consume();
+          const right = parseBitXor();
+          if (!right) return null;
+          if (left.unknown || right.unknown) {
+            if (!allowUnknown) return null;
+            left = { unknown: true };
+            continue;
+          }
+          if (left.isFloat || right.isFloat) return null;
+          left = makeInt(Math.trunc(left.value) | Math.trunc(right.value), Boolean(left.isUint || right.isUint));
+        }
+        return left;
+      };
+      const parseBitXor = () => {
+        let left = parseBitAnd();
+        if (!left) return null;
+        while (peek()?.kind === 'op' && peek().value === '^') {
+          consume();
+          const right = parseBitAnd();
+          if (!right) return null;
+          if (left.unknown || right.unknown) {
+            if (!allowUnknown) return null;
+            left = { unknown: true };
+            continue;
+          }
+          if (left.isFloat || right.isFloat) return null;
+          left = makeInt(Math.trunc(left.value) ^ Math.trunc(right.value), Boolean(left.isUint || right.isUint));
+        }
+        return left;
+      };
+      const parseBitAnd = () => {
+        let left = parseEq();
+        if (!left) return null;
+        while (peek()?.kind === 'op' && peek().value === '&') {
+          consume();
+          const right = parseEq();
+          if (!right) return null;
+          if (left.unknown || right.unknown) {
+            if (!allowUnknown) return null;
+            left = { unknown: true };
+            continue;
+          }
+          if (left.isFloat || right.isFloat) return null;
+          left = makeInt(Math.trunc(left.value) & Math.trunc(right.value), Boolean(left.isUint || right.isUint));
+        }
+        return left;
+      };
+      const parseEq = () => {
+        let left = parseRel();
+        if (!left) return null;
+        while (peek()?.kind === 'op' && (peek().value === '==' || peek().value === '!=')) {
+          const op = consume().value;
+          const right = parseRel();
+          if (!right) return null;
+          if (left.unknown || right.unknown) {
+            if (!allowUnknown) return null;
+            left = { unknown: true, isBool: true };
+            continue;
+          }
+          left = coerceStaticScalar((op === '==' ? left.value === right.value : left.value !== right.value) ? 1 : 0, { isBool: true });
+        }
+        return left;
+      };
+      const parseRel = () => {
+        let left = parseShift();
+        if (!left) return null;
+        while (peek()?.kind === 'op' && ['<', '<=', '>', '>='].includes(peek().value)) {
+          const op = consume().value;
+          const right = parseShift();
+          if (!right) return null;
+          if (left.unknown || right.unknown) {
+            if (!allowUnknown) return null;
+            left = { unknown: true, isBool: true };
+            continue;
+          }
+          const okRel = op === '<' ? left.value < right.value
+            : op === '<=' ? left.value <= right.value
+              : op === '>' ? left.value > right.value
+                : left.value >= right.value;
+          left = coerceStaticScalar(okRel ? 1 : 0, { isBool: true });
+        }
+        return left;
+      };
+      const parseShift = () => {
+        let left = parseAdd();
+        if (!left) return null;
+        while (peek()?.kind === 'op' && (peek().value === '<<' || peek().value === '>>')) {
+          const op = consume().value;
+          const right = parseAdd();
+          if (!right) return null;
+          if (left.unknown || right.unknown) {
+            if (!allowUnknown) return null;
+            left = { unknown: true };
+            continue;
+          }
+          if (left.isFloat || right.isFloat) return null;
+          const rInt = right.isUint ? (Math.trunc(right.value) >>> 0) : Math.trunc(right.value);
+          if (rInt < 0 || rInt >= 32) return null;
+          if (left.isUint) {
+            const uLeft = Math.trunc(left.value) >>> 0;
+            left = makeInt(op === '<<' ? (uLeft << rInt) : (uLeft >>> rInt), true);
+          } else {
+            const sLeft = Math.trunc(left.value) | 0;
+            left = makeInt(op === '<<' ? (sLeft << rInt) : (sLeft >> rInt), false);
+          }
+        }
+        return left;
+      };
+      const parseAdd = () => {
+        let left = parseMul();
+        if (!left) return null;
+        while (peek()?.kind === 'op' && (peek().value === '+' || peek().value === '-')) {
+          const op = consume().value;
+          const right = parseMul();
+          if (!right) return null;
+          if (left.unknown || right.unknown) {
+            if (!allowUnknown) return null;
+            left = { unknown: true };
+            continue;
+          }
+          const resFloat = Boolean(left.isFloat || right.isFloat);
+          const resUint = !resFloat && Boolean(left.isUint || right.isUint);
+          const val = op === '+' ? left.value + right.value : left.value - right.value;
+          left = resFloat ? coerceStaticScalar(val, { isFloat: true }) : makeInt(val, resUint);
+        }
+        return left;
+      };
+      const parseMul = () => {
+        let left = parseUnary();
+        if (!left) return null;
+        while (peek()?.kind === 'op' && ['*', '/', '%'].includes(peek().value)) {
+          const op = consume().value;
+          const right = parseUnary();
+          if (!right) return null;
+          if (left.unknown || right.unknown) {
+            if (!allowUnknown) return null;
+            left = { unknown: true };
+            continue;
+          }
+          const resFloat = Boolean(left.isFloat || right.isFloat);
+          const resUint = !resFloat && Boolean(left.isUint || right.isUint);
+          if (op === '*') {
+            const val = left.value * right.value;
+            left = resFloat ? coerceStaticScalar(val, { isFloat: true }) : makeInt(val, resUint);
+          } else if (op === '/') {
+            if (right.value === 0) return null;
+            if (!resFloat) {
+              left = makeInt(Math.trunc(left.value / right.value), resUint);
+            } else {
+              left = coerceStaticScalar(left.value / right.value, { isFloat: true });
+            }
+          } else {
+            if (resFloat || right.value === 0) return null;
+            left = makeInt(Math.trunc(left.value) % Math.trunc(right.value), resUint);
+          }
+        }
+        return left;
+      };
+      const parseUnary = () => {
+        if (peek()?.kind === 'op' && ['+', '-', '!', '~'].includes(peek().value)) {
+          const op = consume().value;
+          const v = parseUnary();
+          if (!v) return null;
+          if (v.unknown) return allowUnknown ? { unknown: true } : null;
+          if (op === '-') return v.isFloat ? coerceStaticScalar(-v.value, { isFloat: true }) : makeInt(-v.value, v.isUint);
+          if (op === '+') return v;
+          if (op === '!') return coerceStaticScalar(v.value === 0 ? 1 : 0, { isBool: true });
+          if (v.isFloat) return null;
+          return makeInt(~Math.trunc(v.value), v.isUint);
+        }
+        return parsePrimary();
+      };
+      const parsePrimary = () => {
+        const tok = peek();
+        if (!tok) return null;
+        if (tok.kind === 'num') { consume(); return { value: tok.value, isFloat: tok.isFloat, isUint: Boolean(tok.isUint), isBool: false, unknown: false }; }
+        if (tok.kind === 'op' && tok.value === '(') {
+          consume();
+          const v = parseTernary();
+          if (!v || peek()?.kind !== 'op' || peek().value !== ')') return null;
+          consume();
+          return v;
+        }
+        if (tok.kind === 'id') {
+          consume();
+          if (isPreprocessorIf && tok.value === 'defined') {
+            if (peek()?.kind === 'op' && peek().value === '(') {
+              consume();
+              const nt = peek();
+              if (!nt || nt.kind !== 'id') return null;
+              consume();
+              if (peek()?.kind !== 'op' || peek().value !== ')') return null;
+              consume();
+              return coerceStaticScalar(definedMacros.has(nt.value) ? 1 : 0, { isBool: true });
+            }
+            const nt = peek();
+            if (!nt || nt.kind !== 'id') return null;
+            consume();
+            return coerceStaticScalar(definedMacros.has(nt.value) ? 1 : 0, { isBool: true });
+          }
+          if (peek()?.kind === 'op' && peek().value === '(') {
+            consume();
+            const args = [];
+            if (!(peek()?.kind === 'op' && peek().value === ')')) {
+              while (true) {
+                const av = parseTernary();
+                if (!av) return null;
+                args.push(av);
+                if (peek()?.kind === 'op' && peek().value === ',') { consume(); continue; }
+                break;
+              }
+            }
+            if (peek()?.kind !== 'op' || peek().value !== ')') return null;
+            consume();
+            return evalBuiltin(tok.value, args);
+          }
+          if (tok.value === 'true') return coerceStaticScalar(1, { isBool: true });
+          if (tok.value === 'false') return coerceStaticScalar(0, { isBool: true });
+          if (constEnv.has(tok.value)) {
+            const sym = constEnv.get(tok.value);
+            return sym ? { ...sym, unknown: false } : (allowUnknown ? { unknown: true } : null);
+          }
+          if (isPreprocessorIf) return coerceStaticScalar(0, {});
+          return allowUnknown ? { unknown: true } : null;
+        }
+        return null;
+      };
+      const result = parseTernary();
+      if (!result || pos !== tokens.length) return null;
+      if (result.unknown) return allowUnknown ? result : null;
+      if (!Number.isFinite(result.value)) return null;
+      return result;
+    };
+    const expandMacrosText = (text, activeMacros, funcMacros = new Map()) => {
+      if (typeof text !== 'string') return text;
+      const hasObj = activeMacros && activeMacros.size > 0;
+      const hasFunc = funcMacros && funcMacros.size > 0;
+      if (!hasObj && !hasFunc) return text;
+      const splitTopMacroArgs = (argStr) => {
+        const trimmed = argStr.trim();
+        if (!trimmed) return [];
+        const args = [];
+        let start = 0;
+        let d = 0;
+        for (let k = 0; k < argStr.length; k++) {
+          const ch = argStr[k];
+          if (ch === '(') d++;
+          else if (ch === ')') d = Math.max(0, d - 1);
+          else if (ch === ',' && d === 0) {
+            args.push(argStr.slice(start, k).trim());
+            start = k + 1;
+          }
+        }
+        args.push(argStr.slice(start).trim());
+        return args;
+      };
+      let cur = text;
+      for (let round = 0; round < 16; round++) {
+        let changed = false;
+        if (hasFunc) {
+          let rebuilt = '';
+          let idx = 0;
+          const callRe = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
+          let cm;
+          while ((cm = callRe.exec(cur)) !== null) {
+            const name = cm[1];
+            if (!funcMacros.has(name)) continue;
+            if (cm.index > 0 && cur[cm.index - 1] === '.') continue;
+            const macro = funcMacros.get(name);
+            let depth = 1;
+            let k = cm.index + cm[0].length;
+            while (k < cur.length && depth > 0) {
+              if (cur[k] === '(') depth++;
+              else if (cur[k] === ')') depth--;
+              k++;
+            }
+            if (depth !== 0) continue;
+            const inner = cur.slice(cm.index + cm[0].length, k - 1);
+            const args = splitTopMacroArgs(inner);
+            if (args.length !== macro.params.length) continue;
+            const pMap = new Map();
+            for (let pi = 0; pi < macro.params.length; pi++) pMap.set(macro.params[pi], args[pi]);
+            const expandedBody = macro.body.replace(/\b([A-Za-z_][A-Za-z0-9_]*)\b/g, (m, p, off, str) => {
+              if (off > 0 && str[off - 1] === '.') return m;
+              return pMap.has(p) ? pMap.get(p) : m;
+            });
+            rebuilt += cur.slice(idx, cm.index) + expandedBody;
+            idx = k;
+            callRe.lastIndex = k;
+            changed = true;
+          }
+          if (idx > 0) cur = rebuilt + cur.slice(idx);
+        }
+        if (hasObj) {
+          const next = cur.replace(/\b([A-Za-z_][A-Za-z0-9_]*)\b/g, (full, id, offset, fullStr) => {
+            if (!activeMacros.has(id)) return full;
+            if (offset > 0 && fullStr[offset - 1] === '.') return full;
+            const rhs = activeMacros.get(id);
+            if (typeof rhs !== 'string') return full;
+            changed = true;
+            return rhs;
+          });
+          cur = next;
+        }
+        if (!changed) break;
+      }
+      return cur;
+    };
+    const evalPreprocessorIf = (condText, activeMacros, funcMacros = new Map()) => {
+      let cur = String(condText || '');
+      const isMacroDefined = (name) => activeMacros.has(name) || funcMacros.has(name);
+      cur = cur.replace(/\bdefined\s*\(\s*([A-Za-z_]\w*)\s*\)/g, (_, name) => (isMacroDefined(name) ? ' 1 ' : ' 0 '));
+      cur = cur.replace(/\bdefined\s+([A-Za-z_]\w*)\b/g, (_, name) => (isMacroDefined(name) ? ' 1 ' : ' 0 '));
+      const expanded = expandMacrosText(cur, activeMacros, funcMacros);
+      const definedUnion = new Map(activeMacros);
+      for (const k of funcMacros.keys()) {
+        if (!definedUnion.has(k)) definedUnion.set(k, '1');
+      }
+      const res = evalStaticTyped(expanded, new Map(), { isPreprocessorIf: true, definedMacros: definedUnion });
+      return res !== null ? res.value !== 0 : false;
+    };
+    const preprocessActiveGlsl = (shaderSrc) => {
+      const lines = String(shaderSrc || '').replace(/\\\r?\n/g, ' ').split(/\r?\n/);
+      const activeMacros = new Map([['GL_ES', '1'], ['__VERSION__', '300'], ['GL_FRAGMENT_PRECISION_HIGH', '1']]);
+      const funcMacros = new Map();
+      const condStack = [];
+      const isLineActive = () => condStack.length === 0 || condStack[condStack.length - 1].active;
+      const outLines = [];
+      for (const line of lines) {
+        const pm = line.match(/^\s*#\s*([A-Za-z_]\w*)(.*)$/);
+        if (pm) {
+          const dir = pm[1];
+          const rest = (pm[2] || '').trim();
+          if (dir === 'version') {
+            if (isLineActive()) {
+              const vm = rest.match(/^(\d+)/);
+              if (vm) activeMacros.set('__VERSION__', vm[1]);
+            }
+            continue;
+          }
+          if (dir === 'ifdef' || dir === 'ifndef') {
+            const nm = rest.match(/^([A-Za-z_]\w*)/)?.[1] || '';
+            const parentActive = isLineActive();
+            const isDef = activeMacros.has(nm) || funcMacros.has(nm);
+            const hit = dir === 'ifdef' ? isDef : !isDef;
+            const active = parentActive && hit;
+            condStack.push({ parentActive, branchTaken: active, active });
+            continue;
+          }
+          if (dir === 'if') {
+            const parentActive = isLineActive();
+            const hit = parentActive ? evalPreprocessorIf(rest, activeMacros, funcMacros) : false;
+            const active = parentActive && hit;
+            condStack.push({ parentActive, branchTaken: active, active });
+            continue;
+          }
+          if (dir === 'elif') {
+            if (condStack.length > 0) {
+              const top = condStack[condStack.length - 1];
+              const hit = (top.parentActive && !top.branchTaken) ? evalPreprocessorIf(rest, activeMacros, funcMacros) : false;
+              top.active = hit;
+              if (hit) top.branchTaken = true;
+            }
+            continue;
+          }
+          if (dir === 'else') {
+            if (condStack.length > 0) {
+              const top = condStack[condStack.length - 1];
+              top.active = top.parentActive && !top.branchTaken;
+              if (top.active) top.branchTaken = true;
+            }
+            continue;
+          }
+          if (dir === 'endif') {
+            if (condStack.length > 0) condStack.pop();
+            continue;
+          }
+          if (!isLineActive()) continue;
+          if (dir === 'define') {
+            const fnDef = line.match(/^\s*#\s*define\s+([A-Za-z_]\w*)\(([^)]*)\)(?:\s+(.*))?$/);
+            if (fnDef) {
+              activeMacros.delete(fnDef[1]);
+              const params = fnDef[2].split(',').map((p) => p.trim()).filter(Boolean);
+              funcMacros.set(fnDef[1], { params, body: (fnDef[3] || '').trim() });
+              continue;
+            }
+            const objDef = line.match(/^\s*#\s*define\s+([A-Za-z_]\w*)(?:\s+(.*))?$/);
+            if (objDef) {
+              funcMacros.delete(objDef[1]);
+              const rhs = (objDef[2] || '').trim();
+              activeMacros.set(objDef[1], rhs);
+            }
+            continue;
+          }
+          if (dir === 'undef') {
+            const um = rest.match(/^([A-Za-z_]\w*)/);
+            if (um) {
+              activeMacros.delete(um[1]);
+              funcMacros.delete(um[1]);
+            }
+            continue;
+          }
+          continue;
+        }
+        if (!isLineActive()) continue;
+        outLines.push(expandMacrosText(line, activeMacros, funcMacros));
+      }
+      return outLines.join('\n');
+    };
+    const isDynamicAngleMinExpr = (expr, constEnv) => {
+      if (evalStaticTyped(expr, constEnv) !== null) return false;
+      const minRe = /\bmin\s*\(/g;
+      let mm;
+      while ((mm = minRe.exec(expr)) !== null) {
+        let depth = 1;
+        let i = mm.index + mm[0].length;
+        while (i < expr.length && depth > 0) {
+          if (expr[i] === '(') depth++;
+          else if (expr[i] === ')') depth--;
+          i++;
+        }
+        if (depth !== 0) continue;
+        const inner = expr.slice(mm.index + mm[0].length, i - 1);
+        if (evalStaticTyped(`min(${inner})`, constEnv) !== null) continue;
+        const ids = inner.match(/\b[A-Za-z_][A-Za-z0-9_]*/g) || [];
+        const hasRuntimeId = ids.some((id) => {
+          if (GLSL_NON_RUNTIME_TOKENS.has(id)) return false;
+          if (constEnv.has(id)) return constEnv.get(id) === null;
+          return true;
+        });
+        if (hasRuntimeId) return true;
+      }
+      return false;
+    };
+    const collectTopAndClauses = (expr) => {
+      const stripped = stripOuterBalancedParens(expr);
+      const clauses = [];
+      let pStart = 0;
+      let d = 0;
+      let foundTopAnd = false;
+      for (let k = 0; k < stripped.length; k++) {
+        const ch = stripped[k];
+        if (ch === '(') d++;
+        else if (ch === ')') d = Math.max(0, d - 1);
+        else if (d === 0 && stripped.slice(k, k + 2) === '&&') {
+          foundTopAnd = true;
+          clauses.push(stripped.slice(pStart, k));
+          pStart = k + 2;
+          k++;
         }
       }
-      let sm;
-      while ((sm = smoothConstRe.exec(stripped)) !== null) {
-        const edge0 = Number(sm[1]);
-        const edge1 = Number(sm[2]);
-        if (Number.isFinite(edge0) && Number.isFinite(edge1) && edge0 >= edge1) {
-          reversedSmoothsteps.push(`${path.relative(projectDir, fp)} (${sm[1]} >= ${sm[2]})`);
+      if (!foundTopAnd) return [stripped];
+      clauses.push(stripped.slice(pStart));
+      return clauses.flatMap((c) => collectTopAndClauses(c));
+    };
+    const parseForLoopHeaderParts = ({ initClause, condClause, updateClause }, visibleConsts) => {
+      const initClean = stripOuterBalancedParens(initClause);
+      const initM = initClean.match(/^(?:(?:(?:lowp|mediump|highp)\s+)*(?:(int|uint|float)\s+)(?:(?:lowp|mediump|highp)\s+)?)?([A-Za-z_]\w*)\s*=\s*(.+)$/);
+      if (!initM) return null;
+      if (/^(?:lowp|mediump|highp|int|uint|float|bool|vec[234]|mat[234])$/.test(initM[2])) return null;
+      const declVarKind = initM[1] || null;
+      const varName = initM[2];
+      const initExpr = initM[3].trim();
+      const startTypedRaw = evalStaticTyped(initExpr, visibleConsts);
+      const effVarKind = declVarKind || (startTypedRaw?.isFloat ? 'float' : startTypedRaw?.isUint ? 'uint' : 'int');
+      const oneLit = effVarKind === 'uint' ? '1u' : effVarKind === 'float' ? '1.0' : '1';
+
+      const upd = stripOuterBalancedParens(updateClause);
+      let stepExpr = null;
+      const prefixM = upd.match(/^(\+\+|--)\s*(.+)$/);
+      const postfixM = upd.match(/^(.+?)\s*(\+\+|--)$/);
+      if (prefixM && stripOuterBalancedParens(prefixM[2]) === varName) {
+        stepExpr = `(${varName}) ${prefixM[1][0]} ${oneLit}`;
+      } else if (postfixM && stripOuterBalancedParens(postfixM[1]) === varName) {
+        stepExpr = `(${varName}) ${postfixM[2][0]} ${oneLit}`;
+      } else {
+        let depth = 0;
+        let assignOp = null;
+        let opIdx = -1;
+        for (let k = 0; k < upd.length; k++) {
+          const ch = upd[k];
+          if (ch === '(') depth++;
+          else if (ch === ')') depth = Math.max(0, depth - 1);
+          else if (depth === 0) {
+            const two = upd.slice(k, k + 2);
+            if (['+=', '-=', '*=', '/='].includes(two)) {
+              assignOp = two;
+              opIdx = k;
+              break;
+            }
+            if (ch === '=' && upd[k - 1] !== '!' && upd[k - 1] !== '<' && upd[k - 1] !== '>' && upd[k - 1] !== '=' && upd[k + 1] !== '=') {
+              assignOp = '=';
+              opIdx = k;
+              break;
+            }
+          }
+        }
+        if (assignOp && opIdx > 0) {
+          const lhs = stripOuterBalancedParens(upd.slice(0, opIdx));
+          const rhs = upd.slice(opIdx + assignOp.length).trim();
+          if (lhs === varName && rhs.length > 0) {
+            stepExpr = assignOp === '='
+              ? rhs
+              : `(${varName}) ${assignOp[0]} (${rhs})`;
+          }
+        }
+      }
+
+      const condPieces = collectTopAndClauses(condClause);
+      const flipOp = { '<': '>', '<=': '>=', '>': '<', '>=': '<=', '!=': '!=' };
+      const varCheckReL = /^(.+?)\s*(<=|<|>=|>|!=)\s*(.+)$/;
+      const constraints = [];
+      for (const rawPiece of condPieces) {
+        const piece = stripOuterBalancedParens(rawPiece);
+        const m = piece.match(varCheckReL);
+        if (!m) continue;
+        const lhsClean = stripOuterBalancedParens(m[1]);
+        const rhsClean = stripOuterBalancedParens(m[3]);
+        if (lhsClean === varName) {
+          constraints.push({ op: m[2], boundExpr: rhsClean });
+        } else if (rhsClean === varName) {
+          constraints.push({ op: flipOp[m[2]], boundExpr: lhsClean });
+        }
+      }
+      return { varName, varKind: effVarKind, initExpr, condClause, stepExpr, constraints };
+    };
+    const scanExpandedShaderLoops = (expandedSrc) => {
+      const scopeStack = [new Map()];
+      const snapshotConsts = () => {
+        const snap = new Map();
+        for (const sc of scopeStack) {
+          for (const [k, v] of sc.entries()) snap.set(k, v);
+        }
+        return snap;
+      };
+      const foundLoops = [];
+      const foundSmoothsteps = [];
+      let pos = 0;
+      const len = expandedSrc.length;
+      const constDeclPrefixRe = /^(?:(?:lowp|mediump|highp)\s+)*const\s+(?:(?:lowp|mediump|highp)\s+)*(?:int|uint|float|bool)\s+/;
+      while (pos < len) {
+        const ch = expandedSrc[pos];
+        if (ch === '{') {
+          scopeStack.push(new Map());
+          pos++;
+          continue;
+        }
+        if (ch === '}') {
+          if (scopeStack.length > 1) scopeStack.pop();
+          pos++;
+          continue;
+        }
+        const atWordStart = pos === 0 || !/[A-Za-z0-9_]/.test(expandedSrc[pos - 1]);
+        if (atWordStart) {
+          const sub = expandedSrc.slice(pos);
+          const constM = sub.match(constDeclPrefixRe);
+          if (constM) {
+            let scan = pos + constM[0].length;
+            let pDepth = 0;
+            let semiIdx = -1;
+            let aborted = false;
+            while (scan < len) {
+              const sc = expandedSrc[scan];
+              if (sc === '(') pDepth++;
+              else if (sc === ')') {
+                if (pDepth === 0) { aborted = true; break; }
+                pDepth--;
+              } else if (sc === '{' || sc === '}') {
+                aborted = true;
+                break;
+              } else if (sc === ';' && pDepth === 0) {
+                semiIdx = scan;
+                break;
+              }
+              scan++;
+            }
+            if (!aborted && semiIdx > pos) {
+              const declTypeM = constM[0].match(/\b(int|uint|float|bool)\b/);
+              const declType = declTypeM ? declTypeM[1] : null;
+              const declListStr = expandedSrc.slice(pos + constM[0].length, semiIdx);
+              const declarators = [];
+              let ds = 0;
+              let dp = 0;
+              for (let k = 0; k < declListStr.length; k++) {
+                if (declListStr[k] === '(') dp++;
+                else if (declListStr[k] === ')') dp = Math.max(0, dp - 1);
+                else if (declListStr[k] === ',' && dp === 0) {
+                  declarators.push(declListStr.slice(ds, k));
+                  ds = k + 1;
+                }
+              }
+              declarators.push(declListStr.slice(ds));
+              const curSnap = snapshotConsts();
+              for (const dItem of declarators) {
+                const dm = dItem.trim().match(/^([A-Za-z_]\w*)\s*=\s*(.+)$/);
+                if (dm) {
+                  const rawVal = evalStaticTyped(dm[2].trim(), curSnap);
+                  const valObj = rawVal && declType
+                    ? coerceStaticScalar(rawVal.value, {
+                        isFloat: declType === 'float',
+                        isUint: declType === 'uint',
+                        isBool: declType === 'bool',
+                      })
+                    : rawVal;
+                  scopeStack[scopeStack.length - 1].set(dm[1], valObj);
+                  curSnap.set(dm[1], valObj);
+                }
+              }
+              pos = semiIdx + 1;
+              continue;
+            }
+          }
+          const forM = sub.match(/^for\s*\(/);
+          if (forM) {
+            let depth = 1;
+            let k = pos + forM[0].length;
+            while (k < len && depth > 0) {
+              if (expandedSrc[k] === '(') depth++;
+              else if (expandedSrc[k] === ')') depth--;
+              k++;
+            }
+            if (depth === 0) {
+              const headerRaw = expandedSrc.slice(pos + forM[0].length, k - 1);
+              const parts = [];
+              let pStart = 0;
+              let pDepth = 0;
+              for (let m = 0; m < headerRaw.length; m++) {
+                const c = headerRaw[m];
+                if (c === '(') pDepth++;
+                else if (c === ')') pDepth = Math.max(0, pDepth - 1);
+                else if (c === ';' && pDepth === 0) {
+                  parts.push(headerRaw.slice(pStart, m));
+                  pStart = m + 1;
+                }
+              }
+              parts.push(headerRaw.slice(pStart));
+              if (parts.length === 3) {
+                foundLoops.push({
+                  header: { initClause: parts[0].trim(), condClause: parts[1].trim(), updateClause: parts[2].trim() },
+                  visibleConsts: snapshotConsts(),
+                });
+              }
+              pos = k;
+              continue;
+            }
+          }
+          const smoothM = sub.match(/^smoothstep\s*\(/);
+          if (smoothM) {
+            let depth = 1;
+            let k = pos + smoothM[0].length;
+            while (k < len && depth > 0) {
+              if (expandedSrc[k] === '(') depth++;
+              else if (expandedSrc[k] === ')') depth--;
+              k++;
+            }
+            if (depth === 0) {
+              const inner = expandedSrc.slice(pos + smoothM[0].length, k - 1);
+              const smArgs = [];
+              let aStart = 0;
+              let aDepth = 0;
+              for (let m = 0; m < inner.length; m++) {
+                const c = inner[m];
+                if (c === '(') aDepth++;
+                else if (c === ')') aDepth = Math.max(0, aDepth - 1);
+                else if (c === ',' && aDepth === 0) {
+                  smArgs.push(inner.slice(aStart, m).trim());
+                  aStart = m + 1;
+                }
+              }
+              smArgs.push(inner.slice(aStart).trim());
+              if (smArgs.length === 3) {
+                foundSmoothsteps.push({
+                  arg0: smArgs[0],
+                  arg1: smArgs[1],
+                  visibleConsts: snapshotConsts(),
+                });
+              }
+              pos += smoothM[0].length;
+              continue;
+            }
+          }
+        }
+        pos++;
+      }
+      return { loops: foundLoops, smoothsteps: foundSmoothsteps };
+    };
+
+    const MAX_ANGLE_SIM_STEPS = 10000;
+    for (const fp of glslFiles) {
+      const raw = fs.readFileSync(fp, 'utf8');
+      const stripped = stripCommentsPreservingStrings(raw, { stripInsideStrings: true });
+      const shaders = splitGlslShaders(stripped);
+      if (shaders.length === 0) continue;
+      for (let sIdx = 0; sIdx < shaders.length; sIdx++) {
+        const shaderSrc = shaders[sIdx];
+        const expandedSrc = preprocessActiveGlsl(shaderSrc);
+        const hasHeavy3DNoise = /\bfbm3\s*\(/.test(expandedSrc);
+        const { loops: loopEntries, smoothsteps: smoothEntries } = scanExpandedShaderLoops(expandedSrc);
+        for (const { header, visibleConsts } of loopEntries) {
+          const parsedLoop = parseForLoopHeaderParts(header, visibleConsts);
+          if (!parsedLoop) continue;
+          const { varName, varKind, initExpr, condClause, stepExpr, constraints } = parsedLoop;
+          if (isDynamicAngleMinExpr(initExpr, visibleConsts)) continue;
+          const startTypedRaw = evalStaticTyped(initExpr, visibleConsts);
+          const startTyped = startTypedRaw
+            ? coerceStaticScalar(startTypedRaw.value, { isFloat: varKind === 'float', isUint: varKind === 'uint' })
+            : null;
+
+          let knownMinIter = null;
+          const indeterminateBounds = [];
+          if (startTyped && stepExpr) {
+            const simEnv = new Map(visibleConsts);
+            let cur = startTyped;
+            let iters = 0;
+            let sawUnknown = false;
+            let terminated = false;
+            let failedStep = false;
+            while (iters < MAX_ANGLE_SIM_STEPS) {
+              simEnv.set(varName, cur);
+              const condRes = evalStaticTyped(condClause, simEnv, { allowUnknown: true });
+              if (!condRes) {
+                failedStep = true;
+                break;
+              }
+              if (condRes.unknown) {
+                sawUnknown = true;
+              } else if (condRes.value === 0) {
+                terminated = true;
+                break;
+              }
+              iters++;
+              const nextVal = evalStaticTyped(stepExpr, simEnv);
+              if (!nextVal) {
+                failedStep = true;
+                break;
+              }
+              const coercedNext = coerceStaticScalar(nextVal.value, { isFloat: varKind === 'float', isUint: varKind === 'uint' });
+              if (!coercedNext || coercedNext.value === cur.value) {
+                if (!sawUnknown) {
+                  iters = MAX_ANGLE_SIM_STEPS;
+                  terminated = true;
+                } else {
+                  failedStep = true;
+                }
+                break;
+              }
+              cur = coercedNext;
+            }
+            if (!failedStep && (terminated || !sawUnknown)) {
+              knownMinIter = iters;
+            }
+          }
+
+          if (knownMinIter === null) {
+            for (const { op, boundExpr } of constraints) {
+              const bt = evalStaticTyped(boundExpr, visibleConsts);
+              const bVal = bt ? bt.value : null;
+              if (bVal === null) continue;
+              const effMag = (op === '<=' || op === '>=') ? Math.abs(bVal) + 1 : Math.abs(bVal);
+              indeterminateBounds.push({ op, boundExpr, effMag });
+            }
+          }
+
+          const violates =
+            (knownMinIter !== null && knownMinIter >= 20) ||
+            (knownMinIter === null && indeterminateBounds.some((b) => b.effMag >= 20));
+          if (violates) {
+            const tag = shaders.length > 1 ? `#${sIdx + 1}, ` : '';
+            const firstInd = indeterminateBounds.find((b) => b.effMag >= 20);
+            const countDesc = knownMinIter !== null
+              ? `iters=${knownMinIter}`
+              : `bound=${firstInd.op}${firstInd.boundExpr}, iter=indeterminate`;
+            const item = `${path.relative(projectDir, fp)} (${tag}${countDesc})`;
+            if (hasHeavy3DNoise || strictAngle) unguardedHighRisk.push(item);
+            else unguardedWarn.push(item);
+          }
+        }
+        for (const { arg0, arg1, visibleConsts } of smoothEntries) {
+          const e0 = evalStaticTyped(arg0, visibleConsts);
+          const e1 = evalStaticTyped(arg1, visibleConsts);
+          if (e0 && e1 && Number.isFinite(e0.value) && Number.isFinite(e1.value) && e0.value >= e1.value) {
+            const tag = shaders.length > 1 ? `#${sIdx + 1}, ` : '';
+            reversedSmoothsteps.push(`${path.relative(projectDir, fp)} (${tag}${arg0} [${e0.value}] >= ${arg1} [${e1.value}])`);
+          }
         }
       }
     }
@@ -1808,10 +4579,19 @@ function runGate1(projectDir, flags) {
   const missingLocalFonts = [];
   let hasAtFontFace = false;
   let hasDocFontsWait = false;
+  const isPluginRepoScan =
+    srcRel === 'skills' &&
+    (fs.existsSync(path.join(projectDir, 'plugin.json')) ||
+      fs.existsSync(path.join(projectDir, '.zcode-plugin', 'plugin.json')));
   const checkFontFileExists = (relPath, srcFile) => {
     const cleanRel = relPath.replace(/^\/+/, '');
     const fullFontPath = path.join(projectDir, 'public', cleanRel);
-    if (!fs.existsSync(fullFontPath) || fs.statSync(fullFontPath).size <= 0) {
+    const hasPublicFont = fs.existsSync(fullFontPath) && fs.statSync(fullFontPath).size > 0;
+    const pluginAssetPath = isPluginRepoScan
+      ? path.join(projectDir, 'skills', 'remotion-cinema-pipeline', 'resources', cleanRel)
+      : null;
+    const hasPluginAssetFont = Boolean(pluginAssetPath && fs.existsSync(pluginAssetPath) && fs.statSync(pluginAssetPath).size > 0);
+    if (!hasPublicFont && !hasPluginAssetFont) {
       missingLocalFonts.push(`${cleanRel} (ref in ${path.relative(projectDir, srcFile)})`);
     }
   };
@@ -1824,10 +4604,10 @@ function runGate1(projectDir, flags) {
       if (remoteFontCdnRe.test(line)) {
         remoteFontHits.push(`${path.relative(projectDir, fp)}:${idx + 1}`);
       }
-      for (const m of line.matchAll(/staticFile\s*\(\s*['"`](fonts\/[^'"`$]+)['"`]\s*\)/g)) {
+      for (const m of line.matchAll(/staticFile\s*\(\s*['"`](\/?fonts\/[^'"`$]+)['"`]\s*\)/g)) {
         checkFontFileExists(m[1], fp);
       }
-      for (const m of line.matchAll(/publicPath\s*:\s*['"`](fonts\/[^'"`$]+)['"`]/g)) {
+      for (const m of line.matchAll(/publicPath\s*:\s*['"`](\/?fonts\/[^'"`$]+)['"`]/g)) {
         checkFontFileExists(m[1], fp);
       }
     });
@@ -1848,7 +4628,13 @@ function runGate1(projectDir, flags) {
   let gateManifest = null;
   if (srcRel === 'src') {
     try {
-      gateManifest = resolveRenderManifest(projectDir, 'MainComposition', {});
+      const gateHasExplicitEntry = typeof flags?.entry === 'string' && flags.entry.trim().length > 0;
+      const gateSpecs = parseRootCompositionSpecs(projectDir, null, resolveProjectEntryInfo(projectDir, flags).entryRel, gateHasExplicitEntry);
+      const gateIds = gateSpecs.__meta?.declaredIds;
+      const gateComp = gateIds && gateIds.size > 0 && !gateSpecs.__meta?.hasDynamicRegistration && !gateIds.has('MainComposition')
+        ? [...gateIds][0]
+        : 'MainComposition';
+      gateManifest = resolveRenderManifest(projectDir, gateComp, flags);
     } catch {
       gateManifest = null;
     }
@@ -1915,7 +4701,7 @@ function runGate1(projectDir, flags) {
   const dataDirPath = path.join(srcDir, 'data');
   for (const df of walkFiles(dataDirPath, new Set(['.json']))) {
     try {
-      const jsonDoc = JSON.parse(fs.readFileSync(df, 'utf8'));
+      const jsonDoc = JSON.parse(fs.readFileSync(df, 'utf8').replace(/^\uFEFF/, ''));
       const walkJson = (v) => {
         if (typeof v === 'string') collectCjkChars(v, cjkCharsToCheck);
         else if (Array.isArray(v)) v.forEach(walkJson);
@@ -1926,32 +4712,233 @@ function runGate1(projectDir, flags) {
       // ignore invalid JSON data file here
     }
   }
+  const skipQuotedOrTemplate = (code, pos) => {
+    const q = code[pos];
+    if (q === '\'' || q === '"') {
+      let k = pos + 1;
+      while (k < code.length) {
+        if (code[k] === '\\') { k += 2; continue; }
+        if (code[k] === q) return k + 1;
+        k++;
+      }
+      return code.length;
+    }
+    if (q === '`') {
+      let k = pos + 1;
+      while (k < code.length) {
+        if (code[k] === '\\') { k += 2; continue; }
+        if (code[k] === '`') return k + 1;
+        if (code[k] === '$' && code[k + 1] === '{') {
+          let braceDepth = 1;
+          k += 2;
+          while (k < code.length && braceDepth > 0) {
+            const c = code[k];
+            if (c === '\'' || c === '"' || c === '`') { k = skipQuotedOrTemplate(code, k); continue; }
+            if (c === '{') braceDepth++;
+            else if (c === '}') braceDepth--;
+            k++;
+          }
+          continue;
+        }
+        k++;
+      }
+      return code.length;
+    }
+    return pos + 1;
+  };
+  const extractBalancedBracketSlice = (code, openIdx) => {
+    if (code[openIdx] !== '[') return null;
+    let depth = 0;
+    let i = openIdx;
+    while (i < code.length) {
+      const ch = code[i];
+      if (ch === '\'' || ch === '"' || ch === '`') {
+        i = skipQuotedOrTemplate(code, i);
+        continue;
+      }
+      if (ch === '[') depth++;
+      else if (ch === ']') {
+        depth--;
+        if (depth === 0) return { inner: code.slice(openIdx + 1, i), endIdx: i + 1 };
+      }
+      i++;
+    }
+    return null;
+  };
+  const extractTopLevelObjectLiterals = (inner) => {
+    const objs = [];
+    let i = 0;
+    while (i < inner.length) {
+      const ch = inner[i];
+      if (ch === '\'' || ch === '"' || ch === '`') {
+        i = skipQuotedOrTemplate(inner, i);
+        continue;
+      }
+      if (ch === '{') {
+        const start = i;
+        let depth = 0;
+        while (i < inner.length) {
+          const c = inner[i];
+          if (c === '\'' || c === '"' || c === '`') {
+            i = skipQuotedOrTemplate(inner, i);
+            continue;
+          }
+          if (c === '{') depth++;
+          else if (c === '}') {
+            depth--;
+            if (depth === 0) {
+              objs.push(inner.slice(start, i + 1));
+              i++;
+              break;
+            }
+          }
+          i++;
+        }
+        continue;
+      }
+      i++;
+    }
+    return objs;
+  };
+  const stripNestedBlocksFromObjectLiteral = (objLiteral) => {
+    if (typeof objLiteral !== 'string' || objLiteral.length < 2) return '';
+    let out = '{';
+    let braceDepth = 1;
+    let bracketDepth = 0;
+    let i = 1;
+    while (i < objLiteral.length) {
+      const ch = objLiteral[i];
+      if (ch === '\'' || ch === '"' || ch === '`') {
+        const end = skipQuotedOrTemplate(objLiteral, i);
+        if (braceDepth === 1 && bracketDepth === 0) out += objLiteral.slice(i, end);
+        i = end;
+        continue;
+      }
+      if (ch === '{') {
+        braceDepth++;
+        out += ' ';
+        i++;
+        continue;
+      }
+      if (ch === '}') {
+        braceDepth--;
+        if (braceDepth === 0) {
+          out += '}';
+          break;
+        }
+        out += ' ';
+        i++;
+        continue;
+      }
+      if (ch === '[') {
+        bracketDepth++;
+        out += ' ';
+        i++;
+        continue;
+      }
+      if (ch === ']') {
+        if (bracketDepth > 0) bracketDepth--;
+        out += ' ';
+        i++;
+        continue;
+      }
+      out += (braceDepth === 1 && bracketDepth === 0) ? ch : ' ';
+      i++;
+    }
+    return out;
+  };
+  const findNamedArrayLiteralStarts = (text, nameRe) => {
+    const starts = [];
+    const re = new RegExp(nameRe.source, nameRe.flags.includes('g') ? nameRe.flags : `${nameRe.flags}g`);
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      let j = m.index + m[0].length;
+      while (j < text.length && /\s/.test(text[j])) j++;
+      if (text[j] === ':') {
+        j++;
+        let pDepth = 0;
+        let bDepth = 0;
+        let kDepth = 0;
+        let aDepth = 0;
+        let strQ = null;
+        let eqIdx = -1;
+        const scanLimit = Math.min(text.length, j + 800);
+        while (j < scanLimit) {
+          const c = text[j];
+          if (strQ) {
+            if (c === '\\') {
+              j += 2;
+              continue;
+            }
+            if (c === strQ) strQ = null;
+            j++;
+            continue;
+          }
+          if (c === "'" || c === '"' || c === '`') {
+            strQ = c;
+            j++;
+            continue;
+          }
+          if (c === '=' && text[j + 1] === '>') {
+            j += 2;
+            continue;
+          }
+          if (c === '(') pDepth++;
+          else if (c === ')') pDepth = Math.max(0, pDepth - 1);
+          else if (c === '{') bDepth++;
+          else if (c === '}') bDepth = Math.max(0, bDepth - 1);
+          else if (c === '[') kDepth++;
+          else if (c === ']') kDepth = Math.max(0, kDepth - 1);
+          else if (c === '<') aDepth++;
+          else if (c === '>') aDepth = Math.max(0, aDepth - 1);
+          else if (c === ';' && pDepth === 0 && bDepth === 0 && kDepth === 0 && aDepth === 0) break;
+          else if (c === '=' && pDepth === 0 && bDepth === 0 && kDepth === 0 && aDepth === 0) {
+            eqIdx = j;
+            break;
+          }
+          j++;
+        }
+        if (eqIdx < 0) continue;
+        j = eqIdx + 1;
+        while (j < text.length && /\s/.test(text[j])) j++;
+      } else if (text[j] === '=') {
+        j++;
+        while (j < text.length && /\s/.test(text[j])) j++;
+      } else {
+        continue;
+      }
+      if (text[j] === '[') {
+        starts.push(j);
+        re.lastIndex = j + 1;
+      }
+    }
+    return starts;
+  };
   for (const fp of codeFiles) {
     const stripped = stripJsComments(fs.readFileSync(fp, 'utf8'));
     const relToSrc = path.relative(srcDir, fp).replace(/\\/g, '/');
     if (relToSrc.startsWith('data/') || relToSrc === 'MainComposition.tsx' || relToSrc === 'Root.tsx') {
       collectStringsAndJsxCjk(stripped, relToSrc.endsWith('.tsx'));
     } else {
-      const textArrRe = /\b(?:SCENES|SUBTITLE_CUES|CREDIT_LINES|CUES)\b(?::[^=\n]{0,80})?\s*=\s*\[([\s\S]*?)\](?:\s+as\s+const)?\s*;/g;
-      let tm;
-      while ((tm = textArrRe.exec(stripped)) !== null) {
-        collectStringsAndJsxCjk(tm[1], false);
+      for (const bracketIdx of findNamedArrayLiteralStarts(stripped, /\b(?:SCENES|SUBTITLE_CUES|CREDIT_LINES|CUES)\b/g)) {
+        const sliced = extractBalancedBracketSlice(stripped, bracketIdx);
+        if (sliced) {
+          collectStringsAndJsxCjk(sliced.inner, false);
+        }
       }
     }
     if (!/\bstartSec\b/.test(stripped) || !/\bendSec\b/.test(stripped)) continue;
-    const arrRe = /\b(?:SUBTITLE_CUES|CUES|cues)\b(?::[^=\n]{0,80})?\s*=\s*\[([\s\S]*?)\](?:\s+as\s+const)?\s*;/g;
-    let am;
-    while ((am = arrRe.exec(stripped)) !== null) {
+    for (const bracketIdx of findNamedArrayLiteralStarts(stripped, /\b(?:SUBTITLE_CUES|CUES|cues)\b/g)) {
+      const sliced = extractBalancedBracketSlice(stripped, bracketIdx);
+      if (!sliced) continue;
       const cues = [];
-      const objRe = /\{[^{}]*\}/g;
-      let om;
-      while ((om = objRe.exec(am[1])) !== null) {
-        const block = om[0];
-        const sm = block.match(/\bstartSec\s*:\s*(-?\d+(?:\.\d+)?)/);
-        const em = block.match(/\bendSec\s*:\s*(-?\d+(?:\.\d+)?)/);
+      for (const block of extractTopLevelObjectLiterals(sliced.inner)) {
+        const topLevelBlock = stripNestedBlocksFromObjectLiteral(block);
+        const sm = topLevelBlock.match(/\bstartSec\s*:\s*(-?\d+(?:\.\d+)?)/);
+        const em = topLevelBlock.match(/\bendSec\s*:\s*(-?\d+(?:\.\d+)?)/);
         if (!sm || !em) continue;
-        const tm = block.match(/\btext\s*:\s*(['"`])((?:\\.|(?!\1)[^\\])*)\1/);
-        const stm = block.match(/\bsecondaryText\s*:\s*(['"`])((?:\\.|(?!\1)[^\\])*)\1/);
+        const tm = topLevelBlock.match(/\btext\s*:\s*(['"`])((?:\\.|(?!\1)[^\\])*)\1/);
+        const stm = topLevelBlock.match(/\bsecondaryText\s*:\s*(['"`])((?:\\.|(?!\1)[^\\])*)\1/);
         cues.push({
           startSec: Number(sm[1]),
           endSec: Number(em[1]),
@@ -2010,7 +4997,7 @@ function runGate1(projectDir, flags) {
       for (const objM of stripped.matchAll(/\{[^{}]{0,300}\}/g)) {
         const blk = objM[0];
         const famM = blk.match(/\bfamily\s*:\s*(['"])([^'"]+)\1/);
-        const pubM = blk.match(/\b(?:publicPath|src)\s*:\s*(['"])(fonts\/[^'"]+)\1/);
+        const pubM = blk.match(/\b(?:publicPath|src)\s*:\s*(['"])\/?(fonts\/[^'"]+)\1/);
         if (famM && pubM) registerFamFont(famM[2], pubM[2]);
       }
       for (const ffM of stripped.matchAll(/@font-face\s*\{([^}]*)\}/g)) {
@@ -2022,14 +5009,14 @@ function runGate1(projectDir, flags) {
     }
 
     const presetFamiliesMap = {
-      'epic-serif': ['SourceHanHeavy', 'NotoSerifSC', 'ZCOOLXiaoWei', 'NotoSansSC'],
+      'epic-serif': ['ZCOOLXiaoWei', 'SourceHanHeavy', 'NotoSerifSC', 'NotoSansSC'],
       'brush-monument': ['MaShanZheng', 'ZhiMangXing', 'ZCOOLXiaoWei', 'NotoSerifSC', 'NotoSansSC'],
-      'calligraphy-kaiti': ['LXGWWenKai', 'ZCOOLXiaoWei', 'MaShanZheng', 'STKaitiLocal', 'NotoSerifSC', 'NotoSansSC'],
+      'calligraphy-kaiti': ['MaShanZheng', 'ZCOOLXiaoWei', 'LXGWWenKai', 'STKaitiLocal', 'NotoSerifSC', 'NotoSansSC'],
       'flowing-xingkai': ['ZhiMangXing', 'LongCang', 'MaShanZheng', 'LXGWWenKai', 'STXingkaiLocal', 'ZCOOLXiaoWei', 'NotoSerifSC', 'NotoSansSC'],
       'wild-cursive': ['LiuJianMaoCao', 'LongCang', 'ZhiMangXing', 'MaShanZheng', 'ZCOOLXiaoWei', 'NotoSerifSC', 'NotoSansSC'],
       'editorial-light-serif': ['ZCOOLXiaoWei', 'NotoSerifSC', 'NotoSansSC'],
       'creative-poster': ['ZCOOLQingKeHuangYou', 'NotoSansSC'],
-      'modern-geometric-sans': ['NotoSansSC', 'ZCOOLQingKeHuangYou', 'Inter'],
+      'modern-geometric-sans': ['ZCOOLQingKeHuangYou', 'NotoSansSC', 'Inter'],
     };
     const typoFile = codeFiles.find((fp) => path.basename(fp) === 'CinemaTypography.tsx');
     if (typoFile) {
@@ -2083,8 +5070,24 @@ function runGate1(projectDir, flags) {
     }
 
     const activeFontKeys = new Set();
+    const primaryFontChecks = [];
     for (const preset of activePresets) {
-      for (const fam of presetFamiliesMap[preset] || []) {
+      const fams = presetFamiliesMap[preset] || [];
+      if (fams.length > 0) {
+        const primaryFam = fams[0];
+        const primaryKeys = familyToFontKeys.get(primaryFam.toLowerCase());
+        if (!primaryKeys || primaryKeys.size === 0) {
+          console.warn(
+            `  [WARN] Font Preset Fallback: active preset '${preset}' primary font '${primaryFam}' is not bundled in public/fonts/; cross-machine glyphs may vary.`
+          );
+        } else {
+          const primaryFonts = parsedFonts.filter((pf) => primaryKeys.has(pf.relKey));
+          if (primaryFonts.length > 0) {
+            primaryFontChecks.push({ preset, primaryFam, primaryFonts });
+          }
+        }
+      }
+      for (const fam of fams) {
         const keys = familyToFontKeys.get(fam.toLowerCase());
         if (keys) {
           for (const k of keys) activeFontKeys.add(k);
@@ -2095,7 +5098,7 @@ function runGate1(projectDir, flags) {
       const relToSrc = path.relative(srcDir, fp).replace(/\\/g, '/');
       if (relToSrc.startsWith('engine/') || relToSrc === 'components/FontLoader.tsx') continue;
       const stripped = stripJsComments(fs.readFileSync(fp, 'utf8'));
-      for (const sm of stripped.matchAll(/staticFile\s*\(\s*['"`](fonts\/[^'"`$]+)['"`]\s*\)/g)) {
+      for (const sm of stripped.matchAll(/staticFile\s*\(\s*['"`]\/?(fonts\/[^'"`$]+)['"`]\s*\)/g)) {
         activeFontKeys.add(sm[1].replace(/^\/+/, '').toLowerCase());
       }
       for (const fm of stripped.matchAll(/\b(?:fontFamily|subFontFamily|subtitleFontFamily)\s*:\s*(['"`])([^'"`$]+)\1/g)) {
@@ -2152,6 +5155,17 @@ function runGate1(projectDir, flags) {
       if (missingFromSubset.length > 0) {
         console.warn(`  [WARN] Font Glyph Cmap subset notice (${missingFromSubset.length} chars absent in some active font weights/styles): ${missingFromSubset.slice(0, 6).join(', ')}`);
       }
+      for (const pChk of primaryFontChecks) {
+        const primaryMissing = allChars.filter((ch) => {
+          const cp = ch.codePointAt(0);
+          return !pChk.primaryFonts.some((pf) => pf.cps.has(cp));
+        });
+        if (primaryMissing.length > 0) {
+          console.warn(
+            `  [WARN] Font Preset Primary Glyph Fallback: preset '${pChk.preset}' primary font '${pChk.primaryFam}' lacks ${primaryMissing.length} CJK char(s) (${primaryMissing.slice(0, 10).join('')}); fallback font will be used.`
+          );
+        }
+      }
     }
   }
 
@@ -2169,6 +5183,77 @@ function parseFraction(str) {
   return Number(str);
 }
 
+function resolveStreamStartSec(stream) {
+  if (!stream || typeof stream !== 'object') return 0;
+  if (stream.start_time !== undefined && stream.start_time !== null && String(stream.start_time).toUpperCase() !== 'N/A') {
+    const t = Number(stream.start_time);
+    if (Number.isFinite(t)) return t;
+  }
+  if (stream.start_pts !== undefined && stream.start_pts !== null && stream.time_base) {
+    const pts = Number(stream.start_pts);
+    const tb = parseFraction(stream.time_base);
+    if (Number.isFinite(pts) && Number.isFinite(tb) && tb > 0) {
+      return pts * tb;
+    }
+  }
+  return 0;
+}
+
+function parsePositiveBitrate(val) {
+  if (val === undefined || val === null) return null;
+  const s = String(val).trim();
+  if (!s || s.toUpperCase() === 'N/A') return null;
+  const n = Number(s);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function probeVideoPacketBitrate(ffprobe, absVideo, durationSec, videoStreamIndex = null) {
+  if (!ffprobe || !absVideo || !Number.isFinite(durationSec) || durationSec <= 0) return null;
+  const selectSpec = Number.isInteger(videoStreamIndex) && videoStreamIndex >= 0 ? String(videoStreamIndex) : 'v:0';
+  const pktRes = spawnSync(
+    ffprobe,
+    ['-v', 'error', '-select_streams', selectSpec, '-show_entries', 'packet=size', '-of', 'csv=p=0', absVideo],
+    { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }
+  );
+  if (pktRes.error || pktRes.status !== 0) return null;
+  let totalBytes = 0;
+  let pktCount = 0;
+  for (const line of String(pktRes.stdout || '').split(/\r?\n/)) {
+    const trimmed = line.trim().replace(/,+$/, '');
+    if (!trimmed) continue;
+    const sz = Number(trimmed);
+    if (Number.isFinite(sz) && sz >= 0) {
+      totalBytes += sz;
+      pktCount++;
+    }
+  }
+  if (pktCount === 0 || totalBytes <= 0) return null;
+  return (totalBytes * 8) / durationSec;
+}
+
+function resolveVideoRawBitrate(probe, vStream) {
+  const direct = parsePositiveBitrate(vStream?.bit_rate);
+  if (direct !== null) return direct;
+  const packetComputed = parsePositiveBitrate(probe?._computedVideoBitrate);
+  if (packetComputed !== null) return packetComputed;
+  const tagBps = parsePositiveBitrate(vStream?.tags?.BPS ?? vStream?.tags?.bps);
+  if (tagBps !== null) return tagBps;
+  const streams = Array.isArray(probe?.streams) ? probe.streams : [];
+  const hasOtherStreams = streams.some((st) => st && st !== vStream);
+  if (!hasOtherStreams) {
+    return parsePositiveBitrate(probe?.format?.bit_rate);
+  }
+  return null;
+}
+
+function parseStrictFiniteFlag(val) {
+  if (val === undefined || val === null || typeof val === 'boolean') return NaN;
+  const trimmed = String(val).trim();
+  if (!trimmed) return NaN;
+  const num = Number(trimmed);
+  return Number.isFinite(num) ? num : NaN;
+}
+
 function evaluateBitrateCheck(rawBitrate, minBitrateMbps) {
   if (minBitrateMbps === undefined || minBitrateMbps === null || minBitrateMbps === false) {
     const val = rawBitrate !== undefined && rawBitrate !== null && String(rawBitrate).toUpperCase() !== 'N/A'
@@ -2176,7 +5261,7 @@ function evaluateBitrateCheck(rawBitrate, minBitrateMbps) {
       : NaN;
     return { ok: true, mbps: val };
   }
-  const minReq = Number(minBitrateMbps);
+  const minReq = parseStrictFiniteFlag(minBitrateMbps);
   if (!Number.isFinite(minReq) || minReq < 0) {
     return { ok: false, mbps: NaN, reason: `invalid --min-bitrate-mbps '${minBitrateMbps}'` };
   }
@@ -2234,11 +5319,18 @@ function parseAudioAnalysisOutput(tool, status, outputText) {
   return null;
 }
 
-function evaluateAudioMetricsDecision(lnMetrics, vdMetrics, flags = {}) {
+function formatAudioDbMetric(val) {
+  if (Number.isFinite(val)) return val.toFixed(2);
+  if (val === Infinity) return '+inf';
+  if (val === -Infinity) return '-inf';
+  return 'NaN';
+}
+
+function evaluateAudioMetricsDecision(lnMetrics, vdMetrics, flags = {}, audioDurSec = null) {
   let maxTruePeakDbtp = -1.0;
   if (flags['max-true-peak-dbtp'] !== undefined) {
-    const parsedTp = Number(flags['max-true-peak-dbtp']);
-    if (flags['max-true-peak-dbtp'] === true || !Number.isFinite(parsedTp)) {
+    const parsedTp = parseStrictFiniteFlag(flags['max-true-peak-dbtp']);
+    if (!Number.isFinite(parsedTp)) {
       return {
         ok: false,
         unverified: false,
@@ -2274,14 +5366,30 @@ function evaluateAudioMetricsDecision(lnMetrics, vdMetrics, flags = {}) {
   }
 
   const silentThresh = -70.0;
-  const meanStr = Number.isFinite(lnMetrics.meanDb) ? lnMetrics.meanDb.toFixed(2) : '-inf';
-  const tpStr = Number.isFinite(lnMetrics.peakDb) ? lnMetrics.peakDb.toFixed(2) : '-inf';
+  const meanStr = formatAudioDbMetric(lnMetrics.meanDb);
+  const tpStr = formatAudioDbMetric(lnMetrics.peakDb);
   const failures = [];
-  if (!flags['allow-hot-audio'] && Number.isFinite(lnMetrics.peakDb) && lnMetrics.peakDb > maxTruePeakDbtp) {
-    failures.push(`Audio True-Peak clipping risk (loudnorm input_tp=${tpStr} dBTP > ${maxTruePeakDbtp} dBTP; pass --allow-hot-audio or --max-true-peak-dbtp to override)`);
+  if (!flags['allow-hot-audio']) {
+    if (lnMetrics.peakDb === Infinity) {
+      failures.push(`Audio True-Peak overflow/clipping (loudnorm input_tp=+inf dBTP > ${maxTruePeakDbtp} dBTP; pass --allow-hot-audio or --max-true-peak-dbtp to override)`);
+    } else if (Number.isFinite(lnMetrics.peakDb) && lnMetrics.peakDb > maxTruePeakDbtp) {
+      failures.push(`Audio True-Peak clipping risk (loudnorm input_tp=${tpStr} dBTP > ${maxTruePeakDbtp} dBTP; pass --allow-hot-audio or --max-true-peak-dbtp to override)`);
+    }
   }
-  if (!flags['allow-silent'] && (!Number.isFinite(lnMetrics.meanDb) || lnMetrics.meanDb < silentThresh)) {
-    failures.push(`Audio stream appears silent (loudnorm input_i=${meanStr} LUFS < ${silentThresh}; pass --allow-silent to override)`);
+  if (lnMetrics.meanDb === Infinity) {
+    failures.push('Audio loudness overflow/non-finite (loudnorm input_i=+inf LUFS)');
+  } else {
+    const shortClipNonSilentFallback =
+      lnMetrics.meanDb === -Infinity &&
+      Number.isFinite(audioDurSec) &&
+      audioDurSec > 0 &&
+      audioDurSec < 0.5 &&
+      vdMetrics &&
+      Number.isFinite(vdMetrics.meanDb) &&
+      vdMetrics.meanDb >= silentThresh;
+    if (!flags['allow-silent'] && !shortClipNonSilentFallback && (!Number.isFinite(lnMetrics.meanDb) || lnMetrics.meanDb < silentThresh)) {
+      failures.push(`Audio stream appears silent (loudnorm input_i=${meanStr} LUFS < ${silentThresh}; pass --allow-silent to override)`);
+    }
   }
   return {
     ok: failures.length === 0,
@@ -2358,10 +5466,15 @@ function detectFrameLumaAnomalies(yavgs, fps = 30) {
   };
 }
 
-function runGate4FrameGlitchAudit(absVideo, ffmpeg, fps) {
+function runGate4FrameGlitchAudit(absVideo, ffmpeg, fps, videoMap = null) {
+  const ffArgs = ['-hide_banner', '-v', 'error', '-xerror', '-i', absVideo];
+  if (typeof videoMap === 'string' && videoMap.trim().length > 0) {
+    ffArgs.push('-map', videoMap.trim());
+  }
+  ffArgs.push('-vf', 'scale=160:90,signalstats,metadata=print:file=-', '-an', '-f', 'null', '-');
   const scan = spawnSync(
     ffmpeg,
-    ['-hide_banner', '-v', 'error', '-i', absVideo, '-vf', 'scale=160:90,signalstats,metadata=print:file=-', '-an', '-f', 'null', '-'],
+    ffArgs,
     { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }
   );
   const raw = `${scan.stdout || ''}\n${scan.stderr || ''}`;
@@ -2371,70 +5484,370 @@ function runGate4FrameGlitchAudit(absVideo, ffmpeg, fps) {
   while ((m = re.exec(raw)) !== null) {
     yavgs.push(Number(m[1]));
   }
-  if (scan.error || scan.status !== 0 || yavgs.length === 0) {
-    const errMsg = scan.error ? scan.error.message : `exit=${scan.status}, frames=${yavgs.length}`;
+  const stderrErrorLines = String(scan.stderr || '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith('frame:') && !line.includes('lavfi.signalstats.'));
+  const hasStderrErrors = stderrErrorLines.length > 0;
+  if (scan.error || scan.status !== 0 || hasStderrErrors || yavgs.length === 0) {
+    const errMsg = scan.error
+      ? scan.error.message
+      : hasStderrErrors
+        ? `${stderrErrorLines[0]} (exit=${scan.status}, frames=${yavgs.length})`
+        : `exit=${scan.status}, frames=${yavgs.length}`;
+    const decodeError = Boolean(scan.error || scan.status !== 0 || hasStderrErrors);
     return {
       scannedFrames: yavgs.length,
       whiteFlashes: [],
       blackDrops: [],
       pass: false,
       unverified: true,
+      decodeError,
       reason: `Frame signalstats scan failed (${errMsg})`,
     };
   }
-  return { ...detectFrameLumaAnomalies(yavgs, fps), unverified: false, reason: null };
+  return { ...detectFrameLumaAnomalies(yavgs, fps), unverified: false, decodeError: false, reason: null };
+}
+
+function resolveCanonicalPathForCompare(p) {
+  const abs = path.resolve(p);
+  try {
+    return (fs.realpathSync.native || fs.realpathSync)(abs);
+  } catch {
+    const tail = [];
+    let cur = abs;
+    while (cur && cur !== path.dirname(cur)) {
+      try {
+        const realCur = (fs.realpathSync.native || fs.realpathSync)(cur);
+        return tail.length > 0 ? path.join(realCur, ...tail.reverse()) : realCur;
+      } catch {
+        tail.push(path.basename(cur));
+        cur = path.dirname(cur);
+      }
+    }
+    return abs;
+  }
+}
+
+function isSameTargetFilePath(pathA, pathB) {
+  if (typeof pathA !== 'string' || typeof pathB !== 'string' || !pathA.trim() || !pathB.trim()) return false;
+  if (normalizeFsPathCompare(pathA) === normalizeFsPathCompare(pathB)) return true;
+  if (normalizeFsPathCompare(resolveCanonicalPathForCompare(pathA)) === normalizeFsPathCompare(resolveCanonicalPathForCompare(pathB))) {
+    return true;
+  }
+  try {
+    const stA = fs.statSync(pathA, { throwIfNoEntry: false });
+    const stB = fs.statSync(pathB, { throwIfNoEntry: false });
+    if (stA && stB && stA.dev && stA.ino && stA.dev === stB.dev && stA.ino === stB.ino) return true;
+  } catch {
+    // ignore stat failure
+  }
+  return false;
+}
+
+function parseStreamDurationMeta(st) {
+  const direct = Number(st?.duration);
+  if (Number.isFinite(direct) && direct > 0) return direct;
+  const tagRaw = st?.tags?.DURATION ?? st?.tags?.duration;
+  if (typeof tagRaw === 'string' && tagRaw.trim().length > 0) {
+    const sec = parseTimecodeToSecNode(tagRaw.trim());
+    if (sec !== null && Number.isFinite(sec) && sec > 0) return sec;
+  }
+  return NaN;
+}
+
+function probeAudioStreamDecodedTiming(ffprobe, absFile, streamObj, audioPosIdx = 0) {
+  if (!ffprobe || !absFile || !fs.statSync(absFile, { throwIfNoEntry: false })?.isFile()) {
+    return { ok: false, unverified: true, error: 'ffprobe unavailable for audio frame timing check' };
+  }
+  const selectSpec = Number.isInteger(streamObj?.index) && streamObj.index >= 0
+    ? String(streamObj.index)
+    : `a:${audioPosIdx}`;
+  const res = spawnSync(
+    ffprobe,
+    [
+      '-v', 'error',
+      '-select_streams', selectSpec,
+      '-show_frames',
+      '-show_entries', 'frame=best_effort_timestamp_time,pts_time,pkt_pts_time,pkt_dts_time,duration_time,nb_samples,sample_rate',
+      '-of', 'compact=p=0',
+      absFile,
+    ],
+    { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }
+  );
+  if (res.error || res.status !== 0) {
+    const errMsg = res.error ? res.error.message : (String(res.stderr || '').trim() || `ffprobe exit ${res.status}`);
+    return { ok: false, unverified: false, error: `audio frame decode failed (${errMsg.split(/\r?\n/)[0]})` };
+  }
+  const stderrErr = String(res.stderr || '').trim();
+  if (stderrErr) {
+    return { ok: false, unverified: false, error: `audio frame decode error (${stderrErr.split(/\r?\n/)[0]})` };
+  }
+  const streamSr = Number(streamObj?.sample_rate);
+  let totalSamples = 0;
+  let fallbackDurSum = 0;
+  const timedFrames = [];
+  let frameCount = 0;
+  for (const rawLine of String(res.stdout || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const kv = {};
+    for (const part of line.split('|')) {
+      const eq = part.indexOf('=');
+      if (eq > 0) kv[part.slice(0, eq)] = part.slice(eq + 1);
+    }
+    frameCount++;
+    const nbSamples = Number(kv.nb_samples);
+    const frameSr = Number(kv.sample_rate);
+    const effSr = Number.isFinite(frameSr) && frameSr > 0 ? frameSr : (Number.isFinite(streamSr) && streamSr > 0 ? streamSr : 0);
+    const rawDur = Number(kv.duration_time);
+    const sampleDur = (effSr > 0 && Number.isFinite(nbSamples) && nbSamples > 0)
+      ? nbSamples / effSr
+      : (Number.isFinite(rawDur) && rawDur > 0 ? rawDur : 0);
+    if (Number.isFinite(nbSamples) && nbSamples > 0) totalSamples += nbSamples;
+    if (sampleDur > 0) fallbackDurSum += sampleDur;
+    let ts = NaN;
+    for (const key of ['best_effort_timestamp_time', 'pts_time', 'pkt_pts_time', 'pkt_dts_time']) {
+      const n = Number(kv[key]);
+      if (Number.isFinite(n)) {
+        ts = n;
+        break;
+      }
+    }
+    if (Number.isFinite(ts)) {
+      timedFrames.push({ ts, dur: sampleDur });
+    }
+  }
+  if (frameCount === 0) {
+    return { ok: false, unverified: false, error: 'audio stream decoded 0 frames' };
+  }
+  const decodedDurSec = (Number.isFinite(streamSr) && streamSr > 0 && totalSamples > 0)
+    ? totalSamples / streamSr
+    : fallbackDurSum;
+  if (!Number.isFinite(decodedDurSec) || decodedDurSec <= 0) {
+    return { ok: false, unverified: false, error: 'audio stream decoded 0 samples' };
+  }
+  timedFrames.sort((a, b) => a.ts - b.ts);
+  let firstPtsSec = null;
+  let lastEndSec = null;
+  let maxGapSec = 0;
+  if (timedFrames.length > 0) {
+    firstPtsSec = timedFrames[0].ts;
+    let curEnd = timedFrames[0].ts + timedFrames[0].dur;
+    lastEndSec = curEnd;
+    for (let i = 1; i < timedFrames.length; i++) {
+      const f = timedFrames[i];
+      const gap = f.ts - curEnd;
+      if (gap > maxGapSec) maxGapSec = gap;
+      const end = f.ts + f.dur;
+      if (end > curEnd) curEnd = end;
+      if (end > lastEndSec) lastEndSec = end;
+    }
+  }
+  return {
+    ok: true,
+    unverified: false,
+    frameCount,
+    totalSamples,
+    decodedDurSec,
+    firstPtsSec,
+    lastEndSec,
+    maxGapSec,
+    error: null,
+  };
+}
+
+function writeGate4FailureReport(absVideo, projectDir, flags, reason, extra = {}) {
+  if (typeof flags.report !== 'string' || flags.report.trim().length === 0) return false;
+  const repPath = path.resolve(flags.report.trim());
+  const safeRepChk = assertSafeProjectOutputPath(projectDir, repPath, 'gate4 --report');
+  if (!safeRepChk.ok) {
+    console.error(`[FAIL] ${safeRepChk.error}`);
+    return false;
+  }
+  if (fs.statSync(repPath, { throwIfNoEntry: false })?.isDirectory()) return false;
+  if (absVideo && isSameTargetFilePath(repPath, absVideo)) {
+    console.error(`[FAIL] Refusing to overwrite input media file with --report: ${repPath}`);
+    return false;
+  }
+  const safeVideoPath = toSafeReportPath(absVideo, projectDir);
+  const scratchExists = fs.existsSync(path.join(projectDir, 'scratch'));
+  try {
+    fs.mkdirSync(path.dirname(repPath), { recursive: true });
+    fs.writeFileSync(
+      repPath,
+      JSON.stringify(
+        {
+          version: resolveRuntimePluginVersion(),
+          pass: false,
+          error: reason,
+          videoPath: safeVideoPath,
+          videoSha256: extra.videoSha256 ?? null,
+          sizeMiB: extra.sizeMiB ?? null,
+          video: null,
+          audio: { present: false, analyzer: 'none' },
+          frameGlitchAudit: null,
+          scratchClean: !scratchExists,
+          auditedAtIso: new Date().toISOString(),
+        },
+        null,
+        2
+      ) + '\n',
+      'utf8'
+    );
+    console.log(`GATE4_REPORT_WRITTEN=${toSafeReportPath(repPath, projectDir)}`);
+    return true;
+  } catch (wErr) {
+    console.error(`[WARN] Failed to write Gate 4 failure report: ${wErr?.message || wErr}`);
+    return false;
+  }
 }
 
 function analyzeGate4Probe(absVideo, sizeMiB, probe, projectDir, flags) {
   const streams = probe.streams || [];
-  const vStream = streams.find((stream) => stream.codec_type === 'video');
+  const vStream = selectPrimaryVideoStream(streams);
   const { audio: aStream, audioStreamIndex: streamIndex, audioMap } = selectDefaultAudioStream(streams);
   const videoSha256 = fs.existsSync(absVideo) && fs.statSync(absVideo).isFile() ? sha256File(absVideo) : null;
+
+  if (typeof flags.report === 'string' && flags.report.trim().length > 0 && isSameTargetFilePath(flags.report.trim(), absVideo)) {
+    console.error(`[FAIL] Refusing to overwrite input media file with --report: ${path.resolve(flags.report.trim())}`);
+    console.log('GATE4_DELIVERY_PASS=0');
+    return 1;
+  }
 
   let ok = true;
   console.log(`[Gate 4] Delivery Audit: ${path.basename(absVideo)} (${sizeMiB} MiB, sha256=${(videoSha256 || '').slice(0, 12)})`);
 
   if (!vStream) {
-    console.error('  [FAIL] Missing video stream!');
+    const errMsg = 'Missing video stream';
+    console.error(`  [FAIL] ${errMsg}!`);
+    writeGate4FailureReport(absVideo, projectDir, flags, errMsg, { videoSha256, sizeMiB: Number(sizeMiB) });
     console.log('GATE4_DELIVERY_PASS=0');
     return 1;
   }
 
   const fps = parseFraction(vStream.r_frame_rate || vStream.avg_frame_rate);
-  const dur = Number(probe.format?.duration ?? vStream.duration ?? NaN);
-  const frames = vStream.nb_frames !== undefined && vStream.nb_frames !== null ? Number(vStream.nb_frames) : Math.round(dur * fps);
-  const rawBitrate = vStream.bit_rate ?? probe.format?.bit_rate;
+  const avgFps = parseFraction(vStream.avg_frame_rate);
+  const vStreamDur = parseStreamDurationMeta(vStream);
+  const fmtDur = Number(probe.format?.duration);
+  const dur = Number.isFinite(vStreamDur) && vStreamDur > 0 ? vStreamDur : fmtDur;
+  const rawContainerFrames = vStream.nb_frames !== undefined && vStream.nb_frames !== null ? Number(vStream.nb_frames) : NaN;
+  const hasRawDecodedFrames = vStream.nb_read_frames !== undefined && vStream.nb_read_frames !== null;
+  const decodedFrames = hasRawDecodedFrames
+    ? Number(vStream.nb_read_frames)
+    : (probe._countFramesRan ? 0 : null);
+  const frames = Number.isFinite(rawContainerFrames) && rawContainerFrames > 0
+    ? rawContainerFrames
+    : (decodedFrames !== null && Number.isFinite(decodedFrames) && decodedFrames > 0 ? decodedFrames : Math.round(dur * fps));
+  const disp = resolveDisplayDimensions(vStream);
+  const rotNote = disp.rotationDeg !== 0 ? ` (coded ${disp.codedWidth}x${disp.codedHeight}, rotate=${disp.rotationDeg}°)` : '';
+  const rawBitrate = resolveVideoRawBitrate(probe, vStream);
   const brCheck = evaluateBitrateCheck(rawBitrate, flags['min-bitrate-mbps']);
   const brText = Number.isFinite(brCheck.mbps) ? `${brCheck.mbps.toFixed(2)} Mbps` : 'N/A';
+  const hasExpectedFrames = flags['expected-frames'] !== undefined;
+  const expFramesVal = hasExpectedFrames ? parseStrictFiniteFlag(flags['expected-frames']) : NaN;
+  const validExpectedFrames = Number.isInteger(expFramesVal) && expFramesVal > 0;
 
   console.log(
-    `  Video: ${vStream.codec_name} | ${vStream.width}x${vStream.height} | ${Number.isFinite(fps) ? fps.toFixed(2) : 'NaN'} fps | ${Number.isFinite(frames) ? frames : 'NaN'} frames (${Number.isFinite(dur) ? dur.toFixed(2) : 'NaN'}s) | ${brText} | ${vStream.pix_fmt || 'unknown'}`
+    `  Video: ${vStream.codec_name} | ${disp.width}x${disp.height}${rotNote} | ${Number.isFinite(fps) ? fps.toFixed(2) : 'NaN'} fps | ${Number.isFinite(frames) ? frames : 'NaN'} frames${decodedFrames !== null ? ` (decoded=${Number.isFinite(decodedFrames) ? decodedFrames : 'NaN'})` : ''} (${Number.isFinite(dur) ? dur.toFixed(2) : 'NaN'}s) | ${brText} | ${vStream.pix_fmt || 'unknown'}`
   );
 
-  if (!Number.isFinite(fps) || fps <= 0 || !Number.isFinite(dur) || dur <= 0 || !Number.isFinite(frames) || frames <= 0) {
+  if (!(disp.width > 0) || !(disp.height > 0) || !Number.isFinite(fps) || fps <= 0 || !Number.isFinite(dur) || dur <= 0 || !Number.isFinite(frames) || frames <= 0) {
     ok = false;
-    console.error(`  [FAIL] Invalid/non-finite video stream metadata (fps=${fps}, dur=${dur}, frames=${frames})`);
+    console.error(`  [FAIL] Invalid/non-finite video stream metadata (dims=${disp.width}x${disp.height}, fps=${fps}, dur=${dur}, frames=${frames})`);
   } else {
-    console.log(`  [PASS] Video Metadata: ${vStream.width}x${vStream.height} @ ${fps.toFixed(2)} fps, ${frames} frames`);
+    console.log(`  [PASS] Video Metadata: ${disp.width}x${disp.height}${rotNote} @ ${fps.toFixed(2)} fps, ${frames} frames`);
   }
 
-  if (flags['expected-width'] && vStream.width !== Number(flags['expected-width'])) {
+  if (probe._ffprobeDecodeError) {
     ok = false;
-    console.error(`  [FAIL] Width ${vStream.width} != expected ${flags['expected-width']}`);
+    console.error(`  [FAIL] Video bitstream decode error detected by ffprobe: ${probe._ffprobeDecodeError}`);
   }
-  if (flags['expected-height'] && vStream.height !== Number(flags['expected-height'])) {
+
+  let vfrCheck = { measured: false, isVfr: null, maxDriftSec: null, maxDriftIdx: null, tolSec: null, timestampSpanSec: null };
+  const vStreamIdx = Number.isInteger(vStream.index) && vStream.index >= 0 ? vStream.index : null;
+  const ffprobeChk = validateNonEmptyStringFlag(flags, 'ffprobe-bin');
+  const ffmpegChk = validateNonEmptyStringFlag(flags, 'ffmpeg-bin');
+  const ffprobe = ffprobeChk.ok ? resolveFfprobeBin(projectDir, flags) : null;
+  const ffmpeg = ffmpegChk.ok ? resolveFfmpegBin(projectDir, flags) : null;
+  if (!ffprobeChk.ok) {
     ok = false;
-    console.error(`  [FAIL] Height ${vStream.height} != expected ${flags['expected-height']}`);
+    console.error(`  [FAIL] ${ffprobeChk.error}`);
   }
-  if (flags['expected-fps'] && (!Number.isFinite(fps) || Math.abs(fps - Number(flags['expected-fps'])) > 0.05)) {
+  if (!ffmpegChk.ok) {
     ok = false;
-    console.error(`  [FAIL] FPS ${Number.isFinite(fps) ? fps.toFixed(2) : 'NaN'} != expected ${flags['expected-fps']}`);
+    console.error(`  [FAIL] ${ffmpegChk.error}`);
   }
-  if (flags['expected-frames'] && frames !== Number(flags['expected-frames'])) {
+  if (ffprobe && fs.existsSync(absVideo) && fs.statSync(absVideo).isFile() && Number.isFinite(decodedFrames) && decodedFrames >= 2) {
+    const vfrRefFps = (Number.isFinite(avgFps) && avgFps > 0 ? avgFps : fps);
+    vfrCheck = detectVideoVfrDrift(ffprobe, absVideo, vfrRefFps, decodedFrames, vStreamIdx);
+  }
+
+  if (decodedFrames !== null) {
+    if (!Number.isFinite(decodedFrames) || decodedFrames <= 0) {
+      ok = false;
+      console.error(`  [FAIL] Decoded video frame count invalid (${decodedFrames})`);
+    } else if (Number.isFinite(rawContainerFrames) && rawContainerFrames > 0 && decodedFrames !== rawContainerFrames) {
+      ok = false;
+      console.error(
+        `  [FAIL] Decoded video frames (${decodedFrames}) != container nb_frames (${rawContainerFrames}) — video stream truncated/corrupted`
+      );
+    } else if (validExpectedFrames && decodedFrames !== expFramesVal) {
+      ok = false;
+      console.error(`  [FAIL] Decoded frames ${decodedFrames} != expected ${flags['expected-frames']}`);
+    } else if (Number.isFinite(fps) && fps > 0 && Number.isFinite(dur) && dur > 0) {
+      let decodedDur = decodedFrames / fps;
+      let effDurFps = fps;
+      if (vfrCheck.measured && (vfrCheck.isVfr || flags['allow-vfr'])) {
+        if (Number.isFinite(vfrCheck.timestampSpanSec) && vfrCheck.timestampSpanSec > 0) {
+          decodedDur = vfrCheck.timestampSpanSec;
+        } else if (Number.isFinite(avgFps) && avgFps > 0) {
+          decodedDur = decodedFrames / avgFps;
+        }
+        if (Number.isFinite(avgFps) && avgFps > 0) effDurFps = avgFps;
+      } else if (Number.isFinite(avgFps) && avgFps > 0 && Math.abs(avgFps - fps) > 0.01 && Number.isFinite(vfrCheck.timestampSpanSec) && vfrCheck.timestampSpanSec > 0) {
+        decodedDur = vfrCheck.timestampSpanSec;
+        effDurFps = avgFps;
+      }
+      const durDiffTol = Math.max(0.15, 3 / Math.min(fps, effDurFps));
+      if (Math.abs(decodedDur - dur) > durDiffTol) {
+        ok = false;
+        console.error(
+          `  [FAIL] Decoded video duration mismatch (${decodedDur.toFixed(3)}s from ${decodedFrames} frames vs stream/container ${dur.toFixed(3)}s)`
+        );
+      }
+    }
+  }
+
+  if (flags['expected-width'] !== undefined) {
+    const expW = parseStrictFiniteFlag(flags['expected-width']);
+    if (!Number.isInteger(expW) || expW <= 0 || disp.width !== expW) {
+      ok = false;
+      console.error(`  [FAIL] Width ${disp.width}${rotNote} != expected ${flags['expected-width']}`);
+    }
+  }
+  if (flags['expected-height'] !== undefined) {
+    const expH = parseStrictFiniteFlag(flags['expected-height']);
+    if (!Number.isInteger(expH) || expH <= 0 || disp.height !== expH) {
+      ok = false;
+      console.error(`  [FAIL] Height ${disp.height}${rotNote} != expected ${flags['expected-height']}`);
+    }
+  }
+  if (flags['expected-fps'] !== undefined) {
+    const expFps = parseStrictFiniteFlag(flags['expected-fps']);
+    if (!Number.isFinite(expFps) || expFps <= 0 || !Number.isFinite(fps) || Math.abs(fps - expFps) > 0.01) {
+      ok = false;
+      console.error(`  [FAIL] FPS ${Number.isFinite(fps) ? fps.toFixed(2) : 'NaN'} != expected ${flags['expected-fps']}`);
+    }
+  }
+  if (hasExpectedFrames && !validExpectedFrames) {
+    ok = false;
+    console.error(`  [FAIL] Invalid --expected-frames '${flags['expected-frames']}' (expected positive integer)`);
+  } else if (validExpectedFrames && frames !== expFramesVal) {
     ok = false;
     console.error(`  [FAIL] Frames ${frames} != expected ${flags['expected-frames']}`);
   }
-  if (flags['min-bitrate-mbps']) {
+  if (flags['min-bitrate-mbps'] !== undefined && flags['min-bitrate-mbps'] !== false) {
     if (!brCheck.ok) {
       ok = false;
       console.error(`  [FAIL] Video bitrate check failed: ${brCheck.reason}`);
@@ -2443,11 +5856,22 @@ function analyzeGate4Probe(absVideo, sizeMiB, probe, projectDir, flags) {
     }
   }
 
-  const ffmpeg = flags['ffmpeg-bin'] === 'none'
-    ? null
-    : typeof flags['ffmpeg-bin'] === 'string'
-      ? flags['ffmpeg-bin']
-      : findBin(projectDir, 'ffmpeg');
+  if (vfrCheck.measured) {
+    if (vfrCheck.isVfr) {
+      if (!flags['allow-vfr']) {
+        ok = false;
+        console.error(
+          `  [FAIL] Variable frame rate (VFR) detected at frame #${vfrCheck.maxDriftIdx} (PTS drift ${vfrCheck.maxDriftSec.toFixed(3)}s > ${vfrCheck.tolSec.toFixed(3)}s; transcode to CFR or pass --allow-vfr)`
+        );
+      } else {
+        console.log(
+          `  [PASS] Video Frame Timing: irregular frame pacing permitted via --allow-vfr (frame #${vfrCheck.maxDriftIdx}, maxDrift=${vfrCheck.maxDriftSec.toFixed(4)}s)`
+        );
+      }
+    } else {
+      console.log('  [PASS] Video Frame Timing: constant frame rate (CFR)');
+    }
+  }
 
   let audioAuditSummary = { present: Boolean(aStream), analyzer: null, truePeakDbtp: null, loudnessI_Lufs: null, samplePeakDb: null, durationSec: null };
 
@@ -2487,8 +5911,16 @@ function analyzeGate4Probe(absVideo, sizeMiB, probe, projectDir, flags) {
         { encoding: 'utf8' }
       );
       vdMetrics = parseAudioAnalysisOutput('volumedetect', vd.status, `${vd.stderr || ''}\n${vd.stdout || ''}`);
+      const prelimStreamDur = parseStreamDurationMeta(aStream);
+      const prelimVdDur =
+        vdMetrics && Number.isFinite(vdMetrics.nSamples) && vdMetrics.nSamples > 0 && Number.isFinite(sampleRate) && sampleRate > 0 && channels > 0
+          ? vdMetrics.nSamples / (sampleRate * channels)
+          : NaN;
+      const effAudioDurSec = Number.isFinite(prelimStreamDur) && prelimStreamDur > 0
+        ? prelimStreamDur
+        : (Number.isFinite(prelimVdDur) && prelimVdDur > 0 ? prelimVdDur : dur);
 
-      const decision = evaluateAudioMetricsDecision(lnMetrics, vdMetrics, flags);
+      const decision = evaluateAudioMetricsDecision(lnMetrics, vdMetrics, flags, effAudioDurSec);
       audioAuditSummary = {
         ...audioAuditSummary,
         analyzer: decision.analyzer,
@@ -2503,28 +5935,156 @@ function analyzeGate4Probe(absVideo, sizeMiB, probe, projectDir, flags) {
         console.error(`  ${tag} Audio Levels: ${decision.reason}${vdNote}`);
       } else {
         const m = decision.metrics;
-        const meanStr = Number.isFinite(m.meanDb) ? m.meanDb.toFixed(2) : '-inf';
-        const peakStr = Number.isFinite(m.peakDb) ? m.peakDb.toFixed(2) : '-inf';
+        const meanStr = formatAudioDbMetric(m.meanDb);
+        const peakStr = formatAudioDbMetric(m.peakDb);
         console.log(`  [PASS] Audio Levels (${decision.analyzer}): level=${meanStr} | truePeak=${peakStr} (${m.unit})`);
       }
     }
 
-    const streamAudioDur = Number(aStream.duration);
+    const allAudioStreams = streams.filter((st) => st.codec_type === 'audio');
+    const primaryAudioPos = Math.max(0, allAudioStreams.indexOf(aStream));
+    const primaryTiming = ffprobe && fs.statSync(absVideo, { throwIfNoEntry: false })?.isFile()
+      ? probeAudioStreamDecodedTiming(ffprobe, absVideo, aStream, primaryAudioPos)
+      : null;
+    if (primaryTiming && !primaryTiming.ok && !primaryTiming.unverified) {
+      ok = false;
+      console.error(`  [FAIL] Primary audio stream (${audioMap}) decode timing check failed: ${primaryTiming.error}`);
+    }
+    const streamAudioDur = parseStreamDurationMeta(aStream);
     const vdAudioDur = vdMetrics && Number.isFinite(vdMetrics.nSamples) && vdMetrics.nSamples > 0 && Number.isFinite(sampleRate) && sampleRate > 0 && channels > 0
       ? vdMetrics.nSamples / (sampleRate * channels)
       : NaN;
-    const audioDurCandidates = [streamAudioDur, vdAudioDur].filter((d) => Number.isFinite(d) && d > 0);
-    const audioDur = audioDurCandidates.length > 0 ? Math.min(...audioDurCandidates) : null;
-    audioAuditSummary.durationSec = audioDur !== null ? Number(audioDur.toFixed(4)) : null;
-    if (audioDur !== null && Number.isFinite(dur) && Number.isFinite(fps) && fps > 0 && !flags['allow-short-audio']) {
+    const primaryDecodedDur = primaryTiming?.ok ? primaryTiming.decodedDurSec : NaN;
+    const audioDurCandidates = [streamAudioDur, vdAudioDur, primaryDecodedDur].filter((d) => Number.isFinite(d) && d > 0);
+    const minAudioDur = audioDurCandidates.length > 0 ? Math.min(...audioDurCandidates) : null;
+    const maxAudioDur = audioDurCandidates.length > 0 ? Math.max(...audioDurCandidates) : null;
+    const vStartSec = resolveStreamStartSec(vStream);
+    const aStartSec = resolveStreamStartSec(aStream);
+    const startOffsetSec = aStartSec - vStartSec;
+    audioAuditSummary.durationSec = minAudioDur !== null ? Number(minAudioDur.toFixed(4)) : null;
+    audioAuditSummary.videoStartTimeSec = Number(vStartSec.toFixed(4));
+    audioAuditSummary.startTimeSec = Number(aStartSec.toFixed(4));
+    audioAuditSummary.startOffsetSec = Number(startOffsetSec.toFixed(4));
+    if (Number.isFinite(dur) && Number.isFinite(fps) && fps > 0) {
       const shortTol = Math.max(0.08, 2 / fps);
-      if (dur - audioDur > shortTol) {
+      const longTol = Math.max(0.15, 3 / fps);
+      const startTol = Math.max(0.08, 2 / fps);
+      const allowAudioOffset = Boolean(flags['allow-audio-offset']);
+      const vEndSec = vStartSec + dur;
+      let extraAudioMismatch = false;
+      for (let aIdx = 0; aIdx < allAudioStreams.length; aIdx++) {
+        const st = allAudioStreams[aIdx];
+        if (st === aStream) continue;
+        const trackTag = st.index !== undefined ? `#${st.index}` : `audio:${aIdx}`;
+        const stStartSec = resolveStreamStartSec(st);
+        const stOffsetSec = stStartSec - vStartSec;
+        if (!allowAudioOffset && Math.abs(stOffsetSec) > startTol) {
+          ok = false;
+          extraAudioMismatch = true;
+          console.error(
+            `  [FAIL] Secondary audio stream (${trackTag}) start_time offset (${stStartSec.toFixed(3)}s vs video ${vStartSec.toFixed(3)}s, offset=${stOffsetSec >= 0 ? '+' : ''}${stOffsetSec.toFixed(3)}s > ${startTol.toFixed(3)}s; pass --allow-audio-offset to override)`
+          );
+        }
+        const stMap = Number.isInteger(st.index) && st.index >= 0 ? `0:${st.index}` : `0:a:${aIdx}`;
+        let stVdDur = NaN;
+        if (ffmpeg && fs.statSync(absVideo, { throwIfNoEntry: false })?.isFile()) {
+          const stSr = Number(st.sample_rate);
+          const stCh = Number(st.channels || 0);
+          const stVd = spawnSync(
+            ffmpeg,
+            ['-hide_banner', '-nostats', '-i', absVideo, '-map', stMap, '-vn', '-af', 'volumedetect', '-f', 'null', '-'],
+            { encoding: 'utf8' }
+          );
+          const stVdMetrics = parseAudioAnalysisOutput('volumedetect', stVd.status, `${stVd.stderr || ''}\n${stVd.stdout || ''}`);
+          if (stVdMetrics && Number.isFinite(stVdMetrics.nSamples) && stVdMetrics.nSamples > 0 && Number.isFinite(stSr) && stSr > 0 && stCh > 0) {
+            stVdDur = stVdMetrics.nSamples / (stSr * stCh);
+          }
+        }
+        const stTiming = ffprobe && fs.statSync(absVideo, { throwIfNoEntry: false })?.isFile()
+          ? probeAudioStreamDecodedTiming(ffprobe, absVideo, st, aIdx)
+          : null;
+        if (stTiming && !stTiming.ok && !stTiming.unverified) {
+          ok = false;
+          extraAudioMismatch = true;
+          console.error(`  [FAIL] Secondary audio stream (${trackTag}) decode timing check failed: ${stTiming.error}`);
+        }
+        const stMetaDur = parseStreamDurationMeta(st);
+        const stDurCandidates = [stMetaDur, stVdDur, stTiming?.ok ? stTiming.decodedDurSec : NaN].filter((d) => Number.isFinite(d) && d > 0);
+        if (stDurCandidates.length === 0) {
+          ok = false;
+          extraAudioMismatch = true;
+          console.error(
+            `  [UNVERIFIED] Secondary audio stream (${trackTag}) duration missing/unverified (stream metadata and decoded sample duration unavailable)`
+          );
+          continue;
+        }
+        const stMinDur = Math.min(...stDurCandidates);
+        const stMaxDur = Math.max(...stDurCandidates);
+        const stGap = stTiming?.ok ? stTiming.maxGapSec : 0;
+        if (!flags['allow-short-audio'] && stGap > shortTol) {
+          ok = false;
+          extraAudioMismatch = true;
+          console.error(
+            `  [FAIL] Secondary audio stream (${trackTag}) contains middle gap (${stGap.toFixed(3)}s > ${shortTol.toFixed(3)}s, decoded=${stMinDur.toFixed(3)}s; pass --allow-short-audio to override)`
+          );
+        }
+        const stEndMinSec = stStartSec + stMinDur;
+        const stEndMaxSec = stStartSec + stMaxDur;
+        if (!flags['allow-short-audio'] && (dur - stMinDur > shortTol || (!allowAudioOffset && vEndSec - stEndMinSec > shortTol))) {
+          ok = false;
+          extraAudioMismatch = true;
+          console.error(
+            `  [FAIL] Secondary audio stream (${trackTag}) truncated/ends early vs video (audio=[${stStartSec.toFixed(3)}..${stEndMinSec.toFixed(3)}s] vs video=[${vStartSec.toFixed(3)}..${vEndSec.toFixed(3)}s]; pass --allow-short-audio to override)`
+          );
+        }
+        if (stMaxDur - dur > longTol || (!allowAudioOffset && stEndMaxSec - vEndSec > longTol)) {
+          ok = false;
+          extraAudioMismatch = true;
+          console.error(
+            `  [FAIL] Secondary audio stream (${trackTag}) extends past video end (audio=[${stStartSec.toFixed(3)}..${stEndMaxSec.toFixed(3)}s] vs video=[${vStartSec.toFixed(3)}..${vEndSec.toFixed(3)}s]; video stream may be truncated or audio offset)`
+          );
+        }
+      }
+      const audioStartMisaligned = !allowAudioOffset && Math.abs(startOffsetSec) > startTol;
+      if (audioStartMisaligned) {
         ok = false;
         console.error(
-          `  [FAIL] Audio stream truncated/shorter than video (audio=${audioDur.toFixed(3)}s < video=${dur.toFixed(3)}s, diff=${(dur - audioDur).toFixed(3)}s > ${shortTol.toFixed(3)}s; pass --allow-short-audio to override)`
+          `  [FAIL] Audio/video start_time desync (audio start=${aStartSec.toFixed(3)}s, video start=${vStartSec.toFixed(3)}s, offset=${startOffsetSec >= 0 ? '+' : ''}${startOffsetSec.toFixed(3)}s, |offset| > ${startTol.toFixed(3)}s; pass --allow-audio-offset to override)`
+        );
+      }
+      const primaryGapSec = primaryTiming?.ok ? primaryTiming.maxGapSec : 0;
+      const audioGapDetected = !flags['allow-short-audio'] && primaryGapSec > shortTol;
+      if (audioGapDetected) {
+        ok = false;
+        console.error(
+          `  [FAIL] Audio stream (${audioMap}) contains middle gap (${primaryGapSec.toFixed(3)}s > ${shortTol.toFixed(3)}s, decoded=${minAudioDur !== null ? minAudioDur.toFixed(3) : 'N/A'}s; pass --allow-short-audio to override)`
+        );
+      }
+      if (minAudioDur === null || maxAudioDur === null) {
+        ok = false;
+        console.error(
+          `  [UNVERIFIED] Audio stream (${audioMap}) duration missing/unverified (stream metadata and decoded sample duration unavailable)`
         );
       } else {
-        console.log(`  [PASS] Audio Duration Sync: ${audioDur.toFixed(2)}s vs video ${dur.toFixed(2)}s`);
+        const aEndMinSec = aStartSec + minAudioDur;
+        const aEndMaxSec = aStartSec + maxAudioDur;
+        const audioShort = !flags['allow-short-audio'] && (dur - minAudioDur > shortTol || (!allowAudioOffset && vEndSec - aEndMinSec > shortTol));
+        const audioLong = maxAudioDur - dur > longTol || (!allowAudioOffset && aEndMaxSec - vEndSec > longTol);
+        if (audioShort) {
+          ok = false;
+          console.error(
+            `  [FAIL] Audio stream truncated/ends before video (audio=[${aStartSec.toFixed(3)}..${aEndMinSec.toFixed(3)}s] (${minAudioDur.toFixed(3)}s) vs video=[${vStartSec.toFixed(3)}..${vEndSec.toFixed(3)}s] (${dur.toFixed(3)}s); pass --allow-short-audio to override)`
+          );
+        }
+        if (audioLong) {
+          ok = false;
+          console.error(
+            `  [FAIL] Audio stream extends past video bounds (audio=[${aStartSec.toFixed(3)}..${aEndMaxSec.toFixed(3)}s] (${maxAudioDur.toFixed(3)}s) vs video=[${vStartSec.toFixed(3)}..${vEndSec.toFixed(3)}s] (${dur.toFixed(3)}s); video may be truncated or audio delayed/misaligned)`
+          );
+        }
+        if (!audioStartMisaligned && !audioShort && !audioLong && !audioGapDetected && !extraAudioMismatch) {
+          console.log(`  [PASS] Audio Sync: dur=${minAudioDur.toFixed(2)}s vs video ${dur.toFixed(2)}s (startOffset=${startOffsetSec >= 0 ? '+' : ''}${startOffsetSec.toFixed(3)}s)`);
+        }
       }
     }
   } else if (!flags['allow-silent']) {
@@ -2534,9 +6094,10 @@ function analyzeGate4Probe(absVideo, sizeMiB, probe, projectDir, flags) {
     console.log('  [PASS] Audio: none (--allow-silent enabled)');
   }
 
-  let frameGlitchAudit = { skipped: true, scannedFrames: 0, whiteFlashes: 0, blackDrops: 0, samples: [] };
+  let frameGlitchAudit = { skipped: true, scannedFrames: 0, whiteFlashes: 0, blackDrops: 0, decodeError: false, samples: [] };
   if (!flags['skip-flash-scan'] && ffmpeg) {
-    const glitchRes = runGate4FrameGlitchAudit(absVideo, ffmpeg, Number.isFinite(fps) && fps > 0 ? fps : 30);
+    const vMapArg = vStreamIdx !== null ? `0:${vStreamIdx}` : '0:v:0';
+    const glitchRes = runGate4FrameGlitchAudit(absVideo, ffmpeg, Number.isFinite(fps) && fps > 0 ? fps : 30, vMapArg);
     const sampleList = [
       ...glitchRes.whiteFlashes.slice(0, 3).map((x) => ({ type: 'white-flash', ...x })),
       ...glitchRes.blackDrops.slice(0, 2).map((x) => ({ type: 'webgl-drop', ...x })),
@@ -2546,15 +6107,30 @@ function analyzeGate4Probe(absVideo, sizeMiB, probe, projectDir, flags) {
       scannedFrames: glitchRes.scannedFrames,
       whiteFlashes: glitchRes.whiteFlashes.length,
       blackDrops: glitchRes.blackDrops.length,
+      decodeError: Boolean(glitchRes.decodeError),
       samples: sampleList,
     };
-    if (glitchRes.unverified) {
+    const expectedScanTargets = [];
+    if (Number.isFinite(rawContainerFrames) && rawContainerFrames > 0) expectedScanTargets.push(rawContainerFrames);
+    if (decodedFrames !== null && Number.isFinite(decodedFrames) && decodedFrames > 0) expectedScanTargets.push(decodedFrames);
+    if (validExpectedFrames) expectedScanTargets.push(expFramesVal);
+    const scanCountMismatch = expectedScanTargets.some((exp) => Number.isFinite(exp) && glitchRes.scannedFrames !== exp);
+
+    if (glitchRes.decodeError) {
+      ok = false;
+      console.error(`  [FAIL] Video decode error during frame scan: ${glitchRes.reason}`);
+    } else if (glitchRes.unverified) {
       if (!flags['allow-flash-frames']) {
         ok = false;
         console.error(`  [UNVERIFIED] Frame Glitch Audit: ${glitchRes.reason}`);
       } else {
         console.warn(`  [WARN] Frame Glitch Audit (${glitchRes.reason}, bypassed via --allow-flash-frames)`);
       }
+    } else if (scanCountMismatch) {
+      ok = false;
+      console.error(
+        `  [FAIL] Frame scan count mismatch (scanned=${glitchRes.scannedFrames}, container=${Number.isFinite(rawContainerFrames) ? rawContainerFrames : 'N/A'}, decoded=${decodedFrames ?? 'N/A'}, expected=${flags['expected-frames'] ?? 'N/A'})`
+      );
     } else if (!glitchRes.pass && !flags['allow-flash-frames']) {
       ok = false;
       const sampleDesc = sampleList.map((s) => `${s.type}@${s.sec}s(f${s.frame},Y=${s.yavg})`).join(', ');
@@ -2566,6 +6142,16 @@ function analyzeGate4Probe(absVideo, sizeMiB, probe, projectDir, flags) {
         `  [PASS] Frame Glitch Audit: ${glitchRes.whiteFlashes.length} white flashes, ${glitchRes.blackDrops.length} isolated WebGL black drops across ${glitchRes.scannedFrames} frames`
       );
     }
+  } else if (flags['skip-flash-scan']) {
+    console.log('  [SKIP] Frame Glitch Audit: skipped via --skip-flash-scan');
+  } else {
+    frameGlitchAudit.reason = 'ffmpeg unavailable';
+    if (!flags['allow-flash-frames']) {
+      ok = false;
+      console.error('  [UNVERIFIED] Frame Glitch Audit: ffmpeg unavailable (install ffmpeg, pass --ffmpeg-bin <path>, or explicitly pass --skip-flash-scan)');
+    } else {
+      console.warn('  [WARN] Frame Glitch Audit: ffmpeg unavailable (bypassed via --allow-flash-frames)');
+    }
   }
 
   const scratchExists = fs.existsSync(path.join(projectDir, 'scratch'));
@@ -2575,97 +6161,231 @@ function analyzeGate4Probe(absVideo, sizeMiB, probe, projectDir, flags) {
     console.error(`  [FAIL] Dirty scratch/ directory detected (${toSafeReportPath(path.join(projectDir, 'scratch'), projectDir)}); clean up or pass --allow-dirty-scratch`);
   }
   if (typeof flags.report === 'string' && flags.report.trim().length > 0) {
-    const repPath = path.resolve(flags.report);
-    const safeVideoPath = toSafeReportPath(absVideo, projectDir);
-    fs.mkdirSync(path.dirname(repPath), { recursive: true });
-    fs.writeFileSync(
-      repPath,
-      JSON.stringify(
-        {
-          version: '3.25.1',
-          pass: ok,
-          videoPath: safeVideoPath,
-          videoSha256,
-          sizeMiB: Number(sizeMiB),
-          video: { codec: vStream.codec_name, width: vStream.width, height: vStream.height, fps, frames, durationSec: dur, bitrateMbps: Number.isFinite(brCheck.mbps) ? Number(brCheck.mbps.toFixed(3)) : null, pixFmt: vStream.pix_fmt || null },
-          audio: audioAuditSummary,
-          frameGlitchAudit,
-          scratchClean: !scratchExists,
-          auditedAtIso: new Date().toISOString(),
-        },
-        null,
-        2
-      ) + '\n',
-      'utf8'
-    );
-    console.log(`GATE4_REPORT_WRITTEN=${toSafeReportPath(repPath, projectDir)}`);
+    const repPath = path.resolve(flags.report.trim());
+    if (isSameTargetFilePath(repPath, absVideo)) {
+      ok = false;
+      console.error(`[FAIL] Refusing to overwrite input media file with --report: ${repPath}`);
+    } else {
+      const safeVideoPath = toSafeReportPath(absVideo, projectDir);
+      fs.mkdirSync(path.dirname(repPath), { recursive: true });
+      fs.writeFileSync(
+        repPath,
+        JSON.stringify(
+          {
+            version: resolveRuntimePluginVersion(),
+            pass: ok,
+            videoPath: safeVideoPath,
+            videoSha256,
+            sizeMiB: Number(sizeMiB),
+            video: {
+              codec: vStream.codec_name,
+              width: disp.width,
+              height: disp.height,
+              codedWidth: disp.codedWidth,
+              codedHeight: disp.codedHeight,
+              rotationDeg: disp.rotationDeg,
+              fps,
+              frames,
+              decodedFrames,
+              durationSec: dur,
+              bitrateMbps: Number.isFinite(brCheck.mbps) ? Number(brCheck.mbps.toFixed(3)) : null,
+              pixFmt: vStream.pix_fmt || null,
+              isVfr: vfrCheck.measured ? Boolean(vfrCheck.isVfr) : null,
+              vfrMaxDriftSec: vfrCheck.measured ? Number(vfrCheck.maxDriftSec.toFixed(4)) : null,
+              vfrAllowed: Boolean(flags['allow-vfr']),
+            },
+            audio: audioAuditSummary,
+            frameGlitchAudit,
+            scratchClean: !scratchExists,
+            auditedAtIso: new Date().toISOString(),
+          },
+          null,
+          2
+        ) + '\n',
+        'utf8'
+      );
+      console.log(`GATE4_REPORT_WRITTEN=${toSafeReportPath(repPath, projectDir)}`);
+    }
   }
   console.log(`GATE4_DELIVERY_PASS=${ok ? 1 : 0}`);
   return ok ? 0 : 1;
 }
 
 function runGate4(videoPath, projectDir, flags) {
-  if (!videoPath) {
-    console.error('Usage: node qa-gate-runner.mjs gate4 <video.mp4> [--project <dir>] [--expected-frames N] ...');
-    return 1;
-  }
-  const absVideo = path.resolve(videoPath);
-  if (!fs.existsSync(absVideo)) {
-    console.error(`[FAIL] Video file not found: ${absVideo}`);
+  if (
+    Object.prototype.hasOwnProperty.call(flags, 'report') &&
+    flags.report !== undefined &&
+    (typeof flags.report !== 'string' || flags.report.trim().length === 0)
+  ) {
+    console.error('[FAIL] Invalid --report value (expected non-empty output file path)');
     console.log('GATE4_DELIVERY_PASS=0');
     return 1;
   }
-
-  const ffprobe = findBin(projectDir, 'ffprobe');
-  if (!ffprobe) {
-    console.error('[UNVERIFIED] ffprobe not found in node_modules/@remotion/compositor-* or system PATH.');
-    console.log('GATE4_DELIVERY_PASS=0');
-    return 1;
-  }
-
-  const stat = fs.statSync(absVideo);
-  const sizeMiB = (stat.size / (1024 * 1024)).toFixed(2);
-  let probe;
-  try {
-    const rawJson = execFileSync(
-      ffprobe,
-      ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', absVideo],
-      { encoding: 'utf8' }
-    );
-    probe = JSON.parse(rawJson);
-  } catch (err) {
-    console.error(`[FAIL] ffprobe failed on ${absVideo}: ${err.message || err}`);
-    console.log('GATE4_DELIVERY_PASS=0');
-    return 1;
-  }
-  const effectiveFlags = { ...flags };
-  if (flags['from-manifest']) {
-    const mfComp = typeof flags['from-manifest'] === 'string' && flags['from-manifest'].trim().length > 0
-      ? flags['from-manifest'].trim()
-      : 'MainComposition';
-    const mf = resolveRenderManifest(projectDir, mfComp, flags);
-    if (!mf) {
-      console.error(`[FAIL] --from-manifest could not resolve render manifest (comp=${mfComp}) in ${projectDir}`);
+  if (typeof flags.report === 'string') {
+    const safeRep = assertSafeProjectOutputPath(projectDir, path.resolve(flags.report.trim()), 'gate4 --report');
+    if (!safeRep.ok) {
+      console.error(`[FAIL] ${safeRep.error}`);
       console.log('GATE4_DELIVERY_PASS=0');
       return 1;
     }
-    if (effectiveFlags['expected-width'] === undefined) effectiveFlags['expected-width'] = String(mf.width);
-    if (effectiveFlags['expected-height'] === undefined) effectiveFlags['expected-height'] = String(mf.height);
-    if (effectiveFlags['expected-fps'] === undefined) effectiveFlags['expected-fps'] = String(mf.fps);
-    if (effectiveFlags['expected-frames'] === undefined) effectiveFlags['expected-frames'] = String(mf.durationInFrames);
+    if (fs.statSync(path.resolve(flags.report.trim()), { throwIfNoEntry: false })?.isDirectory()) {
+      console.error(`[FAIL] Invalid --report path: '${flags.report}' is an existing directory (expected JSON file path)`);
+      console.log('GATE4_DELIVERY_PASS=0');
+      return 1;
+    }
   }
-  return analyzeGate4Probe(absVideo, sizeMiB, probe, projectDir, effectiveFlags);
+  const knownChk = validateKnownFlagsForCommand('gate4', flags);
+  if (!knownChk.ok) {
+    console.error(`[FAIL] ${knownChk.error}`);
+    writeGate4FailureReport(videoPath ? path.resolve(videoPath) : '', projectDir, flags, knownChk.error);
+    console.log('GATE4_DELIVERY_PASS=0');
+    return 1;
+  }
+  const boolChk = validateBooleanFlags(flags);
+  if (!boolChk.ok) {
+    console.error(`[FAIL] ${boolChk.error}`);
+    writeGate4FailureReport(videoPath ? path.resolve(videoPath) : '', projectDir, flags, boolChk.error);
+    console.log('GATE4_DELIVERY_PASS=0');
+    return 1;
+  }
+  if (!videoPath) {
+    console.error('Usage: node qa-gate-runner.mjs gate4 <video.mp4> [--project <dir>] [--expected-frames N] ...');
+    writeGate4FailureReport('', projectDir, flags, 'Missing video path argument');
+    console.log('GATE4_DELIVERY_PASS=0');
+    return 1;
+  }
+  const absVideo = path.resolve(videoPath);
+  if (typeof flags.report === 'string' && isSameTargetFilePath(flags.report.trim(), absVideo)) {
+    console.error(`[FAIL] Refusing to overwrite input media file with --report: ${path.resolve(flags.report.trim())}`);
+    console.log('GATE4_DELIVERY_PASS=0');
+    return 1;
+  }
+  let reportVideoSha256 = null;
+  let reportSizeMiB = null;
+  try {
+    if (!fs.existsSync(absVideo)) {
+      const errMsg = `Video file not found: ${absVideo}`;
+      console.error(`[FAIL] ${errMsg}`);
+      writeGate4FailureReport(absVideo, projectDir, flags, errMsg);
+      console.log('GATE4_DELIVERY_PASS=0');
+      return 1;
+    }
+
+    for (const toolFlag of ['ffprobe-bin', 'ffmpeg-bin']) {
+      const toolChk = validateNonEmptyStringFlag(flags, toolFlag);
+      if (!toolChk.ok) {
+        console.error(`[FAIL] ${toolChk.error}`);
+        writeGate4FailureReport(absVideo, projectDir, flags, toolChk.error);
+        console.log('GATE4_DELIVERY_PASS=0');
+        return 1;
+      }
+    }
+
+    const ffprobe = resolveFfprobeBin(projectDir, flags);
+    if (!ffprobe) {
+      const errMsg = 'ffprobe not found in node_modules/@remotion/compositor-* or system PATH.';
+      console.error(`[UNVERIFIED] ${errMsg}`);
+      writeGate4FailureReport(absVideo, projectDir, flags, errMsg);
+      console.log('GATE4_DELIVERY_PASS=0');
+      return 1;
+    }
+
+    const stat = fs.statSync(absVideo);
+    const sizeMiB = (stat.size / (1024 * 1024)).toFixed(2);
+    reportSizeMiB = Number(sizeMiB);
+    reportVideoSha256 = stat.isFile() ? sha256File(absVideo) : null;
+    let probe;
+    const probeRes = spawnSync(
+      ffprobe,
+      ['-v', 'error', '-count_frames', '-print_format', 'json', '-show_format', '-show_streams', absVideo],
+      { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }
+    );
+    if (probeRes.error || probeRes.status !== 0) {
+      const errMsg = probeRes.error ? probeRes.error.message : (String(probeRes.stderr || '').trim() || `exit=${probeRes.status}`);
+      console.error(`[FAIL] ffprobe failed on ${absVideo}: ${errMsg}`);
+      writeGate4FailureReport(absVideo, projectDir, flags, `ffprobe failed: ${errMsg}`, { videoSha256: reportVideoSha256, sizeMiB: reportSizeMiB });
+      console.log('GATE4_DELIVERY_PASS=0');
+      return 1;
+    }
+    try {
+      probe = JSON.parse(probeRes.stdout || '{}');
+      probe._countFramesRan = true;
+      const ffprobeErr = String(probeRes.stderr || '').trim();
+      if (ffprobeErr) {
+        probe._ffprobeDecodeError = ffprobeErr.split(/\r?\n/)[0];
+      }
+      const probeVs = selectPrimaryVideoStream(probe.streams);
+      if (probeVs && parsePositiveBitrate(probeVs.bit_rate) === null) {
+        const vDurVal = Number(probeVs.duration);
+        const fDurVal = Number(probe.format?.duration);
+        const refDur = Number.isFinite(vDurVal) && vDurVal > 0 ? vDurVal : fDurVal;
+        const pktBr = probeVideoPacketBitrate(ffprobe, absVideo, refDur, Number.isInteger(probeVs.index) ? probeVs.index : null);
+        if (pktBr !== null) probe._computedVideoBitrate = pktBr;
+      }
+    } catch (err) {
+      const errMsg = `ffprobe failed: ${err.message || err}`;
+      console.error(`[FAIL] ffprobe failed on ${absVideo}: ${err.message || err}`);
+      writeGate4FailureReport(absVideo, projectDir, flags, errMsg, { videoSha256: reportVideoSha256, sizeMiB: reportSizeMiB });
+      console.log('GATE4_DELIVERY_PASS=0');
+      return 1;
+    }
+    const effectiveFlags = { ...flags };
+    if (Object.prototype.hasOwnProperty.call(flags, 'from-manifest') && flags['from-manifest'] !== undefined && flags['from-manifest'] !== false) {
+      if (typeof flags['from-manifest'] === 'string' && flags['from-manifest'].trim().length === 0) {
+        const errMsg = '--from-manifest cannot be empty (omit value for MainComposition or pass a composition ID)';
+        console.error(`[FAIL] ${errMsg}`);
+        writeGate4FailureReport(absVideo, projectDir, flags, errMsg, { videoSha256: reportVideoSha256, sizeMiB: reportSizeMiB });
+        console.log('GATE4_DELIVERY_PASS=0');
+        return 1;
+      }
+      const mfComp = flags['from-manifest'] === true
+        ? 'MainComposition'
+        : String(flags['from-manifest']).trim();
+      const mf = resolveRenderManifest(projectDir, mfComp, flags);
+      if (!mf) {
+        const errMsg = `--from-manifest could not resolve render manifest (comp=${mfComp}) in ${projectDir}`;
+        console.error(`[FAIL] ${errMsg}`);
+        writeGate4FailureReport(absVideo, projectDir, flags, errMsg, { videoSha256: reportVideoSha256, sizeMiB: reportSizeMiB });
+        console.log('GATE4_DELIVERY_PASS=0');
+        return 1;
+      }
+      if (effectiveFlags['expected-width'] === undefined) effectiveFlags['expected-width'] = String(mf.width);
+      if (effectiveFlags['expected-height'] === undefined) effectiveFlags['expected-height'] = String(mf.height);
+      if (effectiveFlags['expected-fps'] === undefined) effectiveFlags['expected-fps'] = String(mf.fps);
+      if (effectiveFlags['expected-frames'] === undefined) effectiveFlags['expected-frames'] = String(mf.durationInFrames);
+    }
+    return analyzeGate4Probe(absVideo, sizeMiB, probe, projectDir, effectiveFlags);
+  } catch (err) {
+    const errMsg = err?.message || String(err);
+    console.error(`[FAIL] ${errMsg}`);
+    writeGate4FailureReport(absVideo, projectDir, flags, errMsg, { videoSha256: reportVideoSha256, sizeMiB: reportSizeMiB });
+    console.log('GATE4_DELIVERY_PASS=0');
+    return 1;
+  }
 }
 
 function runManifest(compId, projectDir, flags) {
-  const manifest = resolveRenderManifest(projectDir, compId || 'MainComposition', flags);
+  for (const k of ['comp', 'out']) {
+    const chk = validateNonEmptyStringFlag(flags, k);
+    if (!chk.ok) {
+      console.error(`[FAIL] ${chk.error}`);
+      return 1;
+    }
+  }
+  const resolvedComp = compId && !String(compId).startsWith('--') ? compId : (typeof flags.comp === 'string' ? flags.comp.trim() : 'MainComposition');
+  const manifest = resolveRenderManifest(projectDir, resolvedComp, flags);
   if (!manifest) {
     console.error(`[FAIL] Cannot generate render manifest: missing src/data/timeline.ts in ${projectDir}`);
     return 1;
   }
   const outPath = typeof flags.out === 'string'
-    ? path.resolve(flags.out)
+    ? path.resolve(flags.out.trim())
     : path.join(projectDir, 'out', 'render_manifest.json');
+  const safeManifestOut = assertSafeProjectOutputPath(projectDir, outPath, 'manifest --out');
+  if (!safeManifestOut.ok) {
+    console.error(`[FAIL] ${safeManifestOut.error}`);
+    return 1;
+  }
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
   fs.writeFileSync(outPath, JSON.stringify(sanitizeRenderManifest(manifest), null, 2) + '\n', 'utf8');
   console.log(`[Manifest] ${manifest.compId} | ${manifest.width}x${manifest.height} @ ${manifest.fps}fps | showCredit=${manifest.showCredit} | ${manifest.totalDurationSec}s (${manifest.durationInFrames} frames, lastFrame=${manifest.lastFrame}) -> ${outPath}`);
@@ -2705,6 +6425,8 @@ function prepareSpawnArgsWithTempPropsFile(args) {
           `remotion_props_${process.pid}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.json`
         );
         fs.writeFileSync(tmpPropsFile, rawPayload, 'utf8');
+        installProcessCleanupHandlers();
+        activeTempFiles.add(tmpPropsFile);
         return `--props=${tmpPropsFile}`;
       }
     }
@@ -2714,6 +6436,7 @@ function prepareSpawnArgsWithTempPropsFile(args) {
     spawnArgs,
     cleanup() {
       if (tmpPropsFile) {
+        activeTempFiles.delete(tmpPropsFile);
         try {
           fs.rmSync(tmpPropsFile, { force: true });
         } catch {
@@ -2729,17 +6452,44 @@ function runPreview(compId, rangeArg, projectDir, flags, reviewedManifest = null
     console.error('Usage: node qa-gate-runner.mjs preview <CompId> [<startSec-endSec>] [--scene <sceneId> | --cut <sec>] [--project <dir>]');
     return 1;
   }
+  const glChk = resolveValidatedGlBackend(flags, process.env, process.platform);
+  if (!glChk.ok) {
+    console.error(`[FAIL] ${glChk.error}`);
+    return 1;
+  }
+  for (const k of ['out', 'scene', 'props']) {
+    const chk = validateNonEmptyStringFlag(flags, k);
+    if (!chk.ok) {
+      console.error(`[FAIL] ${chk.error}`);
+      return 1;
+    }
+  }
+  if ((flags.scene !== undefined && flags.scene !== false) && rangeArg) {
+    console.error(`[FAIL] Unexpected positional range '${rangeArg}' alongside --scene`);
+    return 1;
+  }
+  if ((flags.cut !== undefined && flags.cut !== false) && rangeArg) {
+    console.error(`[FAIL] Unexpected positional range '${rangeArg}' alongside --cut`);
+    return 1;
+  }
 
   const manifest = reviewedManifest ?? resolveRenderManifest(projectDir, compId, flags);
-  const fps = manifest ? manifest.fps : (flags.fps !== undefined ? Number(flags.fps) : 30);
-  if (flags.fps === true || !Number.isFinite(fps) || fps <= 0) {
+  if (flags.fps !== undefined) {
+    const rawFlagFps = parseStrictFiniteFlag(flags.fps);
+    if (!Number.isFinite(rawFlagFps) || rawFlagFps <= 0) {
+      console.error(`[FAIL] Invalid --fps '${flags.fps}'`);
+      return 1;
+    }
+  }
+  const fps = manifest ? manifest.fps : (flags.fps !== undefined ? parseStrictFiniteFlag(flags.fps) : 30);
+  if (!Number.isFinite(fps) || fps <= 0) {
     console.error(`[FAIL] Invalid fps '${flags.fps}'`);
     return 1;
   }
 
   let startSec = NaN;
   let endSec = NaN;
-  const pad = flags.pad !== undefined ? Number(flags.pad) : 0.9;
+  const pad = flags.pad !== undefined ? parseStrictFiniteFlag(flags.pad) : 0.9;
   if (!Number.isFinite(pad) || pad < 0) {
     console.error(`[FAIL] Invalid --pad '${flags.pad}'`);
     return 1;
@@ -2764,8 +6514,8 @@ function runPreview(compId, rangeArg, projectDir, flags, reviewedManifest = null
     }
     startSec = Math.max(0, sc.startSec - pad);
     endSec = Math.min(maxTotalDur, sc.endSec + pad);
-  } else if (flags.cut !== undefined && flags.cut !== true) {
-    const cutSec = Number(flags.cut);
+  } else if (flags.cut !== undefined) {
+    const cutSec = parseStrictFiniteFlag(flags.cut);
     if (!Number.isFinite(cutSec) || cutSec < 0) {
       console.error(`[FAIL] Invalid --cut '${flags.cut}'`);
       return 1;
@@ -2791,8 +6541,8 @@ function runPreview(compId, rangeArg, projectDir, flags, reviewedManifest = null
     return 1;
   }
 
-  const scale = flags.scale !== undefined ? Number(flags.scale) : 0.5;
-  const nth = flags['every-nth-frame'] !== undefined ? Number(flags['every-nth-frame']) : 2;
+  const scale = flags.scale !== undefined ? parseStrictFiniteFlag(flags.scale) : 0.5;
+  const nth = flags['every-nth-frame'] !== undefined ? parseStrictFiniteFlag(flags['every-nth-frame']) : 2;
   if (!Number.isFinite(scale) || scale <= 0 || !Number.isFinite(nth) || nth < 1) {
     console.error(`[FAIL] Invalid --scale '${flags.scale}' or --every-nth-frame '${flags['every-nth-frame']}'`);
     return 1;
@@ -2805,25 +6555,22 @@ function runPreview(compId, rangeArg, projectDir, flags, reviewedManifest = null
     return 1;
   }
   const nthInt = Math.max(1, Math.round(nth));
-  const entry = typeof flags.entry === 'string' ? flags.entry : 'src/index.ts';
+  const entryInfo = resolveProjectEntryInfo(projectDir, flags);
+  const entry = manifest?.entry || entryInfo.entryRel;
+  const entryHash = manifest?.entryHash ?? entryInfo.entryHash ?? null;
   const displayStart = Number(startSec.toFixed(4));
   const displayEnd = Number(endSec.toFixed(4));
   const rangeTag = `${displayStart}s_${displayEnd}s`;
   const tag = typeof flags.scene === 'string' ? `${flags.scene}_${rangeTag}` : rangeTag;
-  const previewHash = crypto.createHash('sha256').update(JSON.stringify({
-    entry,
-    compId,
-    startFrame,
-    endFrame,
-    fps,
-    scale,
-    everyNthFrame: nthInt,
-    propsHash: manifest?.propsHash,
-    assetHash: manifest?.assetHash,
-  })).digest('hex').slice(0, 12);
+  const previewHash = computePreviewMediaHash(entry, compId, startFrame, endFrame, fps, scale, nthInt, manifest, entryHash);
   const outPath = typeof flags.out === 'string'
-    ? path.resolve(flags.out)
+    ? path.resolve(flags.out.trim())
     : path.join(projectDir, 'out', '.previews', `preview_${compId}_${tag}_${previewHash}.mp4`);
+  const safePreviewOut = assertSafeProjectOutputPath(projectDir, outPath, 'preview --out', { requireVideoExt: true });
+  if (!safePreviewOut.ok) {
+    console.error(`[FAIL] ${safePreviewOut.error}`);
+    return 1;
+  }
 
   let previewPar;
   let explicitPort = null;
@@ -2837,7 +6584,7 @@ function runPreview(compId, rangeArg, projectDir, flags, reviewedManifest = null
     console.error(`[FAIL] ${err.message || err}`);
     return 1;
   }
-  const autoPreviewConc = flags.concurrency === undefined || flags.concurrency === true || String(flags.concurrency).toLowerCase() === 'auto';
+  const autoPreviewConc = flags.concurrency === undefined || (typeof flags.concurrency === 'string' && flags.concurrency.trim().toLowerCase() === 'auto');
   const previewConcurrency = autoPreviewConc && previewPar.ramInfo.totalGB <= 16.5
     ? Math.min(4, previewPar.concurrency)
     : previewPar.concurrency;
@@ -2866,7 +6613,7 @@ function runPreview(compId, rangeArg, projectDir, flags, reviewedManifest = null
   if (flags.fps !== undefined) {
     const cliPackage = localRemotionCli ? path.join(path.dirname(localRemotionCli), 'package.json') : null;
     if (cliPackage && fs.existsSync(cliPackage)) {
-      const { version } = JSON.parse(fs.readFileSync(cliPackage, 'utf8'));
+      const { version } = JSON.parse(fs.readFileSync(cliPackage, 'utf8').replace(/^\uFEFF/, ''));
       const match = /^(\d+)\.(\d+)\.(\d+)/.exec(version);
       if (match && (Number(match[1]) < 4 || (match[1] === '4' && match[2] === '0' && Number(match[3]) < 424))) {
         console.error(`[FAIL] preview --fps requires Remotion CLI 4.0.424 or newer (found ${version}).`);
@@ -2877,7 +6624,8 @@ function runPreview(compId, rangeArg, projectDir, flags, reviewedManifest = null
     // Keep timeline seconds stable when the override changes the number of frames.
     if (manifest) args.push(`--duration=${manifest.durationInFrames}`);
   }
-  if (process.platform === 'win32') args.push('--gl=angle');
+  const glBackend = glChk.gl;
+  if (glBackend) args.push(`--gl=${glBackend}`);
   const sysBrowser = resolveSystemBrowser(flags);
   if (sysBrowser) {
     args.push(`--browser-executable=${sysBrowser.executable}`, `--chrome-mode=${sysBrowser.chromeMode}`);
@@ -2897,30 +6645,97 @@ function runPreview(compId, rangeArg, projectDir, flags, reviewedManifest = null
   }
 
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  const tmpPreviewPath = path.join(path.dirname(outPath), `.tmp_${path.basename(outPath)}.${process.pid}.mp4`);
+  args[3] = tmpPreviewPath;
   const { spawnArgs, cleanup } = prepareSpawnArgsWithTempPropsFile(args);
-  try {
-    if (localRemotionCli) {
-      execFileSync(process.execPath, [localRemotionCli, ...spawnArgs], { cwd: projectDir, stdio: 'inherit' });
-    } else {
-      const npxBin = process.platform === 'win32' ? 'npx.cmd' : 'npx';
-      execFileSync(npxBin, ['remotion', ...spawnArgs], { cwd: projectDir, stdio: 'inherit', shell: process.platform === 'win32' });
+  const hostTimeoutMs = resolveProcessTimeoutMs(flags, 900_000);
+  installProcessCleanupHandlers();
+  activeTempFiles.add(tmpPreviewPath);
+  return (async () => {
+    try {
+      try {
+        await runRemotionInheritAsync(localRemotionCli, spawnArgs, projectDir, hostTimeoutMs);
+      } finally {
+        cleanup();
+      }
+      const tmpStat = fs.statSync(tmpPreviewPath, { throwIfNoEntry: false });
+      if (!tmpStat || !tmpStat.isFile() || tmpStat.size <= 0) {
+        console.error(`[FAIL] Preview render exited 0 without producing a non-empty output file: ${outPath}`);
+        return 1;
+      }
+      const ffprobe = resolveFfprobeBin(projectDir, flags);
+      if (ffprobe) {
+        let outProbe;
+        try {
+          outProbe = probeSegmentMedia(ffprobe, tmpPreviewPath, true);
+        } catch (err) {
+          console.error(`[FAIL] Preview output ffprobe verification failed: ${err?.message || err}`);
+          return 1;
+        }
+        if (!outProbe.video || !(outProbe.video.width > 0) || !(outProbe.video.height > 0) || outProbe.decodeError || !Number.isFinite(outProbe.frames) || outProbe.frames <= 0) {
+          console.error(`[FAIL] Preview output is not a valid decodable video (frames=${outProbe.frames ?? 0}, decodeError=${outProbe.decodeError || 'none'})`);
+          return 1;
+        }
+      } else {
+        const probeBuf = Buffer.alloc(16);
+        const fd = fs.openSync(tmpPreviewPath, 'r');
+        let nRead = 0;
+        try {
+          nRead = fs.readSync(fd, probeBuf, 0, 16, 0);
+        } finally {
+          fs.closeSync(fd);
+        }
+        if (nRead < 12 || probeBuf.toString('ascii', 4, 8) !== 'ftyp') {
+          console.error(`[FAIL] Preview output does not appear to be a valid MP4 container (missing ftyp box): ${outPath}`);
+          return 1;
+        }
+      }
+      fs.renameSync(tmpPreviewPath, outPath);
+      if (!flags.out && fs.statSync(outPath, { throwIfNoEntry: false })?.isFile()) {
+        const metaPath = `${outPath}.meta.json`;
+        const metaStage = `${metaPath}.${process.pid}.tmp`;
+        try {
+          const metaPayload = {
+            version: 1,
+            compId,
+            entry,
+            entryHash,
+            startSec: displayStart,
+            endSec: displayEnd,
+            startFrame,
+            endFrame,
+            fps,
+            scale,
+            everyNthFrame: nthInt,
+            propsHash: manifest?.propsHash ?? null,
+            assetHash: manifest?.assetHash ?? null,
+            sha256: sha256File(outPath),
+          };
+          fs.writeFileSync(metaStage, JSON.stringify(metaPayload, null, 2) + '\n', 'utf8');
+          fs.renameSync(metaStage, metaPath);
+        } catch {
+          fs.rmSync(metaStage, { force: true });
+        }
+      }
+      console.log('PREVIEW_RENDER_OK=1');
+      return 0;
+    } finally {
+      fs.rmSync(tmpPreviewPath, { force: true });
+      activeTempFiles.delete(tmpPreviewPath);
     }
-  } finally {
-    cleanup();
-  }
-  console.log('PREVIEW_RENDER_OK=1');
-  return 0;
+  })();
 }
 
 function formatSrtTrackNode(cues, track = 'bilingual') {
   const sorted = [...cues].sort((a, b) => a.startSec - b.startSec);
+  const compactField = (v) => String(v || '').replace(/\r\n|\r/g, '\n').replace(/\n[ \t]*\n+/g, '\n').trim();
   const blocks = [];
   for (const c of sorted) {
     const bodyLines = [];
-    const mainText = String(c.text || '').trim();
-    const secText = String(c.secondaryText || '').trim();
-    const speaker = String(c.speaker || '').trim();
-    const soundCue = String(c.soundCue || '').trim();
+    const mainText = compactField(c.text);
+    const secText = compactField(c.secondaryText);
+    const speaker = compactField(c.speaker).replace(/\s+/g, ' ');
+    const soundCue = compactField(c.soundCue).replace(/\s+/g, ' ');
 
     if (track === 'primary') {
       if (mainText) bodyLines.push(mainText);
@@ -2943,18 +6758,30 @@ function formatSrtTrackNode(cues, track = 'bilingual') {
 }
 
 function runDeliverables(projectDir, flags) {
-  const compId = typeof flags.comp === 'string' ? flags.comp : 'MainComposition';
+  for (const k of ['comp', 'out-dir', 'out']) {
+    const chk = validateNonEmptyStringFlag(flags, k);
+    if (!chk.ok) {
+      console.error(`[FAIL] ${chk.error}`);
+      return 1;
+    }
+  }
+  const compId = typeof flags.comp === 'string' ? flags.comp.trim() : 'MainComposition';
   const manifest = resolveRenderManifest(projectDir, compId, flags);
   if (!manifest) {
     console.error(`[FAIL] Cannot export deliverables: missing src/data/timeline.ts in ${projectDir}`);
     return 1;
   }
   const rawOutDir = typeof flags['out-dir'] === 'string'
-    ? flags['out-dir']
+    ? flags['out-dir'].trim()
     : typeof flags.out === 'string'
-      ? flags.out
+      ? flags.out.trim()
       : null;
   const outDir = rawOutDir ? path.resolve(rawOutDir) : path.join(projectDir, 'out', 'deliverables');
+  const safeDelivOut = assertSafeProjectOutputPath(projectDir, outDir, 'deliverables --out-dir');
+  if (!safeDelivOut.ok) {
+    console.error(`[FAIL] ${safeDelivOut.error}`);
+    return 1;
+  }
   fs.mkdirSync(outDir, { recursive: true });
 
   const srtPath = path.join(outDir, 'subtitles.srt');
@@ -2980,7 +6807,7 @@ function runDeliverables(projectDir, flags) {
   const hasCredit = Boolean(manifest.showCredit && manifest.effectiveCreditDurationSec > 0);
   let cursorFrame = manifest.scenes.length > 0 ? Math.max(0, firstFrameAtOrAfter(manifest.scenes[0].startSec, fps)) : 0;
   const sceneRows = manifest.scenes.map((s, idx) => {
-    const startFrame = cursorFrame;
+    const startFrame = Math.min(totalFrames, Math.max(cursorFrame, Math.max(0, firstFrameAtOrAfter(s.startSec, fps))));
     const isFinalOverall = idx === manifest.scenes.length - 1 && !hasCredit && Math.abs(s.endSec - manifest.totalDurationSec) < 1e-4;
     const rawEnd = isFinalOverall ? totalFrames : firstFrameAtOrAfter(s.endSec, fps);
     const endFrame = Math.max(startFrame, Math.min(totalFrames, rawEnd));
@@ -3003,7 +6830,7 @@ function runDeliverables(projectDir, flags) {
   if (hasCredit) {
     const cStart = manifest.contentDurationSec;
     const cEnd = manifest.totalDurationSec;
-    const sf = manifest.scenes.length > 0 ? cursorFrame : Math.max(0, firstFrameAtOrAfter(cStart, fps));
+    const sf = Math.min(totalFrames, Math.max(cursorFrame, Math.max(0, firstFrameAtOrAfter(cStart, fps))));
     const ef = Math.max(
       sf,
       Math.min(
@@ -3026,7 +6853,7 @@ function runDeliverables(projectDir, flags) {
   }
 
   const shotJson = {
-    version: '3.16.0',
+    version: resolveRuntimePluginVersion(),
     compId: manifest.compId,
     fps,
     width: manifest.width,
@@ -3091,10 +6918,57 @@ function parseOnlyScenesFlag(flags) {
   return { ok: true, scenes };
 }
 
+function parseInvalidateTransitionsFlag(flags) {
+  if (!Object.prototype.hasOwnProperty.call(flags || {}, 'invalidate-transitions') || flags['invalidate-transitions'] === undefined) {
+    return { ok: true, times: [] };
+  }
+  const raw = flags['invalidate-transitions'];
+  if (raw === true || typeof raw !== 'string') {
+    return {
+      ok: false,
+      times: [],
+      error: '--invalidate-transitions requires comma-separated non-negative seconds (e.g. --invalidate-transitions 5,10).',
+    };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return {
+      ok: false,
+      times: [],
+      error: '--invalidate-transitions cannot be empty (expected comma-separated non-negative seconds, e.g. --invalidate-transitions 5,10).',
+    };
+  }
+  const times = [];
+  for (const part of trimmed.split(',')) {
+    const tok = part.trim();
+    if (!tok) {
+      return {
+        ok: false,
+        times: [],
+        error: `Invalid empty timestamp in --invalidate-transitions '${raw}' (expected comma-separated non-negative seconds).`,
+      };
+    }
+    const sec = Number(tok);
+    if (!Number.isFinite(sec) || sec < 0) {
+      return {
+        ok: false,
+        times: [],
+        error: `Invalid timestamp '${tok}' in --invalidate-transitions (expected finite non-negative seconds).`,
+      };
+    }
+    times.push(sec);
+  }
+  return { ok: true, times };
+}
+
 function buildSegmentPlan(manifest, flags, renderCacheKey) {
   const parsedOnly = parseOnlyScenesFlag(flags);
   if (!parsedOnly.ok) {
     throw new Error(parsedOnly.error);
+  }
+  const parsedInvTrans = parseInvalidateTransitionsFlag(flags);
+  if (!parsedInvTrans.ok) {
+    throw new Error(parsedInvTrans.error);
   }
   const fps = manifest.fps;
   const segList = [...manifest.scenes];
@@ -3107,14 +6981,10 @@ function buildSegmentPlan(manifest, flags, renderCacheKey) {
     });
   }
   const forceSet = new Set(parsedOnly.scenes);
-  if (typeof flags['invalidate-transitions'] === 'string') {
-    for (const rawT of flags['invalidate-transitions'].split(',')) {
-      const cutSec = Number(rawT.trim());
-      if (!Number.isFinite(cutSec)) continue;
-      for (const s of segList) {
-        if (Math.abs(s.startSec - cutSec) <= 1.0 || Math.abs(s.endSec - cutSec) <= 1.0) {
-          forceSet.add(s.id);
-        }
+  for (const cutSec of parsedInvTrans.times) {
+    for (const s of segList) {
+      if (Math.abs(s.startSec - cutSec) <= 1.0 || Math.abs(s.endSec - cutSec) <= 1.0) {
+        forceSet.add(s.id);
       }
     }
   }
@@ -3166,7 +7036,13 @@ function toSafeReportPath(absTarget, projectDir) {
 
 function isOomOrConnResetError(err) {
   const msg = String(err && err.message ? err.message : err || '');
-  return /got no response|ECONNRESET|ECONNREFUSED|Target closed|Session closed|out of memory|Out of Memory|Protocol error|Navigation timeout|socket hang up|WebGL2?|context lost|GL_|ANGLE|GPU process|Frame Glitch Audit|commitPassiveMountOnFiber|timed out after|cancelRender/i.test(msg);
+  return /got no response|ECONNRESET|ECONNREFUSED|Target closed|Session closed|out of memory|Out of Memory|Protocol error|Navigation timeout|socket hang up|WebGL2?|context lost|GL_|ANGLE|GPU process|Frame Glitch Audit|commitPassiveMountOnFiber|timed out after/i.test(msg);
+}
+
+function isDeterministicCancelRenderError(err) {
+  const msg = String(err && err.message ? err.message : err || '');
+  if (!/\bcancelRender\b/i.test(msg)) return false;
+  return !/context restore|WebGL2? context lost|timed out after/i.test(msg);
 }
 
 function assertSegmentPreCacheClean(seg, stagedSegment, ffmpeg, fps, flags = {}) {
@@ -3175,6 +7051,9 @@ function assertSegmentPreCacheClean(seg, stagedSegment, ffmpeg, fps, flags = {})
   }
   const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 30;
   const segGlitch = runGate4FrameGlitchAudit(stagedSegment, ffmpeg, safeFps);
+  if (segGlitch.decodeError) {
+    throw new Error(`Frame Glitch Audit decode error on segment ${seg.id}: ${segGlitch.reason || 'decode failure'}`);
+  }
   if (!segGlitch.pass) {
     if (segGlitch.unverified) {
       throw new Error(`Frame Glitch Audit failed on segment ${seg.id} (${segGlitch.reason || 'scan error'})`);
@@ -3186,6 +7065,11 @@ function assertSegmentPreCacheClean(seg, stagedSegment, ffmpeg, fps, flags = {})
       : (firstHit ? firstHit.frame : 0);
     throw new Error(
       `Frame Glitch Audit failed on segment ${seg.id}: WebGL2 GPU ${hitKind} detected before cache (segFrame=${firstHit ? firstHit.frame : 0}, global f${globalFrame}, YAVG=${firstHit ? firstHit.yavg : 'N/A'})`
+    );
+  }
+  if (Number.isFinite(Number(seg.frameCount)) && Number(seg.frameCount) > 0 && segGlitch.scannedFrames !== Number(seg.frameCount)) {
+    throw new Error(
+      `Frame Glitch Audit scanned frame count mismatch on segment ${seg.id}: scanned ${segGlitch.scannedFrames}, expected ${seg.frameCount}`
     );
   }
   return segGlitch;
@@ -3238,9 +7122,12 @@ function resolveParallelSegmentOptions(flags, pendingCount, memStats = null) {
   }
 
   const rawWorkers = flags.workers;
+  if (rawWorkers === true || (typeof rawWorkers === 'string' && rawWorkers.trim() === '')) {
+    throw new Error(`Invalid --workers '${rawWorkers}' (expected 'auto' or integer 1..6)`);
+  }
   let workers = 1;
   let ramNote = null;
-  const autoWorkers = rawWorkers === undefined || rawWorkers === true || String(rawWorkers).toLowerCase() === 'auto';
+  const autoWorkers = rawWorkers === undefined || String(rawWorkers).trim().toLowerCase() === 'auto';
   if (pendingCount <= 1) {
     workers = 1;
   } else if (autoWorkers) {
@@ -3252,14 +7139,17 @@ function resolveParallelSegmentOptions(flags, pendingCount, memStats = null) {
       workers = cpuCount >= 8 ? Math.min(2, pendingCount) : 1;
     }
   } else {
-    const parsed = Number(rawWorkers);
+    const parsed = parseStrictFiniteFlag(rawWorkers);
     if (!Number.isInteger(parsed) || parsed < 1 || parsed > 6) {
       throw new Error(`Invalid --workers '${rawWorkers}' (expected 'auto' or integer 1..6)`);
     }
     workers = Math.min(parsed, pendingCount);
   }
 
-  const autoConc = flags.concurrency === undefined || flags.concurrency === true || String(flags.concurrency).toLowerCase() === 'auto';
+  if (flags.concurrency === true || (typeof flags.concurrency === 'string' && flags.concurrency.trim() === '')) {
+    throw new Error(`Invalid --concurrency '${flags.concurrency}' (expected 'auto' or integer 1..16)`);
+  }
+  const autoConc = flags.concurrency === undefined || String(flags.concurrency).trim().toLowerCase() === 'auto';
   let concurrency = workers > 1
     ? Math.max(2, Math.min(4, Math.floor(maxSafePages / workers)))
     : Math.max(2, Math.min(8, maxSafePages));
@@ -3267,7 +7157,7 @@ function resolveParallelSegmentOptions(flags, pendingCount, memStats = null) {
     concurrency = Math.min(concurrency, 2);
   }
   if (!autoConc) {
-    const parsedC = Number(flags.concurrency);
+    const parsedC = parseStrictFiniteFlag(flags.concurrency);
     if (!Number.isInteger(parsedC) || parsedC < 1 || parsedC > 16) {
       throw new Error(`Invalid --concurrency '${flags.concurrency}' (expected 'auto' or integer 1..16)`);
     }
@@ -3282,8 +7172,8 @@ function resolveParallelSegmentOptions(flags, pendingCount, memStats = null) {
     : null;
 
   let basePort = 3110;
-  if (flags['base-port'] !== undefined && flags['base-port'] !== true) {
-    const parsedP = Number(flags['base-port']);
+  if (flags['base-port'] !== undefined) {
+    const parsedP = parseStrictFiniteFlag(flags['base-port']);
     if (!Number.isInteger(parsedP) || parsedP < 1024 || parsedP > 65000) {
       throw new Error(`Invalid --base-port '${flags['base-port']}' (expected integer 1024..65000)`);
     }
@@ -3291,8 +7181,8 @@ function resolveParallelSegmentOptions(flags, pendingCount, memStats = null) {
   }
 
   let staggerMs = 2500;
-  if (flags['stagger-ms'] !== undefined && flags['stagger-ms'] !== true) {
-    const parsedS = Number(flags['stagger-ms']);
+  if (flags['stagger-ms'] !== undefined) {
+    const parsedS = parseStrictFiniteFlag(flags['stagger-ms']);
     if (!Number.isFinite(parsedS) || parsedS < 0 || parsedS > 30000) {
       throw new Error(`Invalid --stagger-ms '${flags['stagger-ms']}' (expected 0..30000)`);
     }
@@ -3300,8 +7190,8 @@ function resolveParallelSegmentOptions(flags, pendingCount, memStats = null) {
   }
 
   let timeoutMs = 180000;
-  if (flags.timeout !== undefined && flags.timeout !== true) {
-    const parsedT = Number(flags.timeout);
+  if (flags.timeout !== undefined) {
+    const parsedT = parseStrictFiniteFlag(flags.timeout);
     if (!Number.isFinite(parsedT) || parsedT < 10000) {
       throw new Error(`Invalid --timeout '${flags.timeout}' (expected >= 10000 ms)`);
     }
@@ -3309,8 +7199,8 @@ function resolveParallelSegmentOptions(flags, pendingCount, memStats = null) {
   }
 
   let retries = 1;
-  if (flags.retries !== undefined && flags.retries !== true) {
-    const parsedR = Number(flags.retries);
+  if (flags.retries !== undefined) {
+    const parsedR = parseStrictFiniteFlag(flags.retries);
     if (!Number.isInteger(parsedR) || parsedR < 0 || parsedR > 3) {
       throw new Error(`Invalid --retries '${flags.retries}' (expected integer 0..3)`);
     }
@@ -3427,7 +7317,107 @@ function createRemotionLogCollector(onProgress = null) {
   return { feed, formatExitError, headErrorLines, tailLines };
 }
 
-function spawnRemotionAsync(localRemotionCli, args, projectDir, envOverrides = {}, onProgress = null) {
+const activeChildProcesses = new Set();
+const activeTempFiles = new Set();
+let cleanupHandlersInstalled = false;
+
+function killChildProcessTree(child) {
+  if (!child || !child.pid || child.killed) return;
+  try {
+    if (process.platform === 'win32') {
+      spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', timeout: 5000 });
+    } else {
+      child.kill('SIGTERM');
+    }
+  } catch {
+    // ignore cleanup kill errors
+  }
+}
+
+function installProcessCleanupHandlers() {
+  if (cleanupHandlersInstalled) return;
+  cleanupHandlersInstalled = true;
+  const handleSignal = (sig) => {
+    for (const ch of Array.from(activeChildProcesses)) {
+      killChildProcessTree(ch);
+    }
+    activeChildProcesses.clear();
+    for (const tmpFile of Array.from(activeTempFiles)) {
+      try {
+        fs.rmSync(tmpFile, { force: true });
+      } catch {
+        // ignore cleanup errors
+      }
+    }
+    activeTempFiles.clear();
+    process.exit(sig === 'SIGINT' ? 130 : 143);
+  };
+  process.on('SIGINT', () => handleSignal('SIGINT'));
+  process.on('SIGTERM', () => handleSignal('SIGTERM'));
+}
+
+function resolveProcessTimeoutMs(flags, defaultMs) {
+  const raw = flags?.['process-timeout'];
+  if (raw === undefined || raw === true || raw === false || String(raw).trim() === '') {
+    return defaultMs;
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 5000) {
+    throw new Error(`Invalid --process-timeout '${raw}' (expected >= 5000 ms)`);
+  }
+  return Math.round(parsed);
+}
+
+function runRemotionInheritAsync(localRemotionCli, args, projectDir, hostTimeoutMs = 2_700_000) {
+  installProcessCleanupHandlers();
+  return new Promise((resolve, reject) => {
+    let child;
+    if (localRemotionCli) {
+      child = spawn(process.execPath, [localRemotionCli, ...args], {
+        cwd: projectDir,
+        env: process.env,
+        stdio: 'inherit',
+      });
+    } else {
+      const npxBin = process.platform === 'win32' ? 'npx.cmd' : 'npx';
+      child = spawn(npxBin, ['remotion', ...args], {
+        cwd: projectDir,
+        env: process.env,
+        shell: process.platform === 'win32',
+        stdio: 'inherit',
+      });
+    }
+    activeChildProcesses.add(child);
+    let settled = false;
+    let timer = null;
+    if (Number.isFinite(hostTimeoutMs) && hostTimeoutMs > 0) {
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        activeChildProcesses.delete(child);
+        killChildProcessTree(child);
+        reject(new Error(`Remotion subprocess timed out after ${hostTimeoutMs}ms`));
+      }, hostTimeoutMs);
+      if (typeof timer.unref === 'function') timer.unref();
+    }
+    const finish = (err) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) clearTimeout(timer);
+      activeChildProcesses.delete(child);
+      if (err) reject(err);
+      else resolve();
+    };
+    child.on('error', (err) => finish(err));
+    child.on('close', (code, signal) => {
+      if (code === 0) finish(null);
+      else finish(new Error(`Remotion exited with ${signal ? `signal ${signal}` : `code ${code}`}`));
+    });
+  });
+}
+
+function spawnRemotionAsync(localRemotionCli, args, projectDir, envOverrides = {}, onProgress = null, hostTimeoutMs = 900_000) {
+  installProcessCleanupHandlers();
   return new Promise((resolve, reject) => {
     const env = { ...process.env, ...envOverrides };
     let child;
@@ -3446,13 +7436,35 @@ function spawnRemotionAsync(localRemotionCli, args, projectDir, envOverrides = {
         stdio: ['ignore', 'pipe', 'pipe'],
       });
     }
+    activeChildProcesses.add(child);
     const logCollector = createRemotionLogCollector(onProgress);
     child.stdout.on('data', logCollector.feed);
     child.stderr.on('data', logCollector.feed);
-    child.on('error', (err) => reject(err));
-    child.on('close', (code) => {
-      if (code === 0) resolve();
-      else reject(new Error(logCollector.formatExitError(code)));
+    let settled = false;
+    let timer = null;
+    if (Number.isFinite(hostTimeoutMs) && hostTimeoutMs > 0) {
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        activeChildProcesses.delete(child);
+        killChildProcessTree(child);
+        reject(new Error(`Remotion subprocess timed out after ${hostTimeoutMs}ms`));
+      }, hostTimeoutMs);
+      if (typeof timer.unref === 'function') timer.unref();
+    }
+    const finish = (err) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) clearTimeout(timer);
+      activeChildProcesses.delete(child);
+      if (err) reject(err);
+      else resolve();
+    };
+    child.on('error', (err) => finish(err));
+    child.on('close', (code, signal) => {
+      if (code === 0) finish(null);
+      else if (signal) finish(new Error(`Remotion terminated by signal ${signal}`));
+      else finish(new Error(logCollector.formatExitError(code)));
     });
   });
 }
@@ -3471,28 +7483,137 @@ function parseFrameRateRational(raw) {
 function probeSegmentMedia(ffprobe, file, countFrames = false) {
   const args = [
     '-v', 'error',
-    '-show_entries', 'stream=index,codec_type,codec_name,profile,pix_fmt,width,height,r_frame_rate,time_base,nb_frames,nb_read_frames,duration:stream_disposition=default:stream_tags=encoder',
+    '-show_entries', 'stream=index,codec_type,codec_name,profile,pix_fmt,width,height,r_frame_rate,time_base,nb_frames,nb_read_frames,duration,start_time,start_pts,sample_rate:stream_disposition=default,attached_pic:stream_tags=encoder,rotate:stream_side_data=side_data_type,rotation:format=duration',
     '-of', 'json',
   ];
   if (countFrames) args.push('-count_frames');
-  const streams = JSON.parse(execFileSync(ffprobe, [...args, file], { encoding: 'utf8' })).streams || [];
-  const video = streams.find((stream) => stream.codec_type === 'video');
+  const res = spawnSync(ffprobe, [...args, file], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  if (res.error || res.status !== 0) {
+    const errMsg = res.error ? res.error.message : (String(res.stderr || '').trim() || `ffprobe exit ${res.status}`);
+    throw new Error(errMsg);
+  }
+  const parsed = JSON.parse(res.stdout || '{}');
+  const streams = parsed.streams || [];
+  const formatDuration = Number(parsed.format?.duration);
+  const video = selectPrimaryVideoStream(streams);
+  const audioStreams = streams.filter((s) => s.codec_type === 'audio');
   const { audio, audioMap } = selectDefaultAudioStream(streams);
-  const rawFrames = Number(video?.[countFrames ? 'nb_read_frames' : 'nb_frames']);
-  const fallbackFrames = Number(video?.nb_frames);
-  const frames = Number.isFinite(rawFrames) && rawFrames > 0 ? rawFrames : fallbackFrames;
+  const containerFrames = video?.nb_frames !== undefined && video?.nb_frames !== null ? Number(video.nb_frames) : NaN;
+  const readFrames = video?.nb_read_frames !== undefined && video?.nb_read_frames !== null ? Number(video.nb_read_frames) : NaN;
+  const frames = countFrames
+    ? (video ? (Number.isFinite(readFrames) ? readFrames : 0) : NaN)
+    : containerFrames;
+  const decodedFrames = countFrames ? frames : null;
+  const decodeError = String(res.stderr || '').trim() || null;
+  const disp = video ? resolveDisplayDimensions(video) : null;
+  const resolveStartSec = (st) => {
+    if (!st || typeof st !== 'object') return 0;
+    const t = Number(st.start_time);
+    if (Number.isFinite(t)) return t;
+    const pts = Number(st.start_pts);
+    const tb = parseFrameRateRational(st.time_base);
+    if (Number.isFinite(pts) && Number.isFinite(tb) && tb > 0) return pts * tb;
+    return 0;
+  };
   const videoMeta = video ? {
+    index: Number.isInteger(video.index) && video.index >= 0 ? video.index : null,
     codecName: video.codec_name || null,
     profile: video.profile || null,
     pixFmt: video.pix_fmt || null,
-    width: Number(video.width) || 0,
-    height: Number(video.height) || 0,
+    width: disp.width,
+    height: disp.height,
+    codedWidth: disp.codedWidth,
+    codedHeight: disp.codedHeight,
+    rotationDeg: disp.rotationDeg,
     fps: parseFrameRateRational(video.r_frame_rate),
     duration: Number(video.duration),
+    startTime: resolveStartSec(video),
     timeBase: video.time_base || null,
     encoder: video.tags?.encoder || null,
   } : null;
-  return { frames, audio, audioMap, video: videoMeta };
+  return { frames, containerFrames, decodedFrames, decodeError, formatDuration, audio, audioStreams, audioMap, video: videoMeta };
+}
+
+function validateMediaAudioStreamsTiming(
+  ffprobe,
+  absFile,
+  probe,
+  { expectedVideoDurSec, fps, allowShortAudio = false, allowAudioOffset = false, label = 'Media' }
+) {
+  const streamsToCheck = Array.isArray(probe?.audioStreams) && probe.audioStreams.length > 0
+    ? probe.audioStreams
+    : (probe?.audio ? [probe.audio] : []);
+  if (streamsToCheck.length === 0) return { ok: true, error: null };
+  const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 30;
+  const durTol = Math.max(0.15, 3 / safeFps);
+  const shortTol = Math.max(0.08, 2 / safeFps);
+  const startTol = Math.max(0.08, 2 / safeFps);
+  const gapTol = 0.08;
+  const vStart = Number.isFinite(probe?.video?.startTime) ? probe.video.startTime : 0;
+  for (let aIdx = 0; aIdx < streamsToCheck.length; aIdx++) {
+    const st = streamsToCheck[aIdx];
+    const trackTag = streamsToCheck.length > 1 ? ` #${st?.index ?? aIdx}` : '';
+    const aStart = Number(st?.start_time);
+    if (!allowAudioOffset && Number.isFinite(aStart) && Math.abs(aStart - vStart) > startTol) {
+      return {
+        ok: false,
+        error: `${label} audio stream${trackTag} start_time (${aStart.toFixed(3)}s) does not match video start (${vStart.toFixed(3)}s)`,
+      };
+    }
+    const headerAudioDur = Number(st?.duration);
+    if (Number.isFinite(headerAudioDur) && headerAudioDur > 0) {
+      if (headerAudioDur - expectedVideoDurSec > durTol) {
+        return {
+          ok: false,
+          error: `${label} audio stream${trackTag} longer than video (${headerAudioDur.toFixed(3)}s > ${expectedVideoDurSec.toFixed(3)}s)`,
+        };
+      }
+      if (!allowShortAudio && expectedVideoDurSec - headerAudioDur > shortTol) {
+        return {
+          ok: false,
+          error: `${label} audio stream${trackTag} shorter than video (${headerAudioDur.toFixed(3)}s < ${expectedVideoDurSec.toFixed(3)}s)`,
+        };
+      }
+    }
+    const timing = probeAudioStreamDecodedTiming(ffprobe, absFile, st, aIdx);
+    if (!timing.ok) {
+      return { ok: false, error: `${label} audio stream${trackTag} timing verification failed: ${timing.error}` };
+    }
+    if (!allowAudioOffset && timing.firstPtsSec !== null && Math.abs(timing.firstPtsSec - vStart) > startTol) {
+      return {
+        ok: false,
+        error: `${label} audio stream${trackTag} first decoded packet (${timing.firstPtsSec.toFixed(3)}s) does not match video start (${vStart.toFixed(3)}s)`,
+      };
+    }
+    if (timing.maxGapSec > gapTol) {
+      return {
+        ok: false,
+        error: `${label} audio stream${trackTag} has middle gap ${timing.maxGapSec.toFixed(3)}s > ${gapTol.toFixed(3)}s`,
+      };
+    }
+    if (timing.decodedDurSec - expectedVideoDurSec > durTol) {
+      return {
+        ok: false,
+        error: `${label} audio stream${trackTag} decoded duration (${timing.decodedDurSec.toFixed(3)}s) longer than video (${expectedVideoDurSec.toFixed(3)}s)`,
+      };
+    }
+    if (!allowShortAudio && expectedVideoDurSec - timing.decodedDurSec > shortTol) {
+      return {
+        ok: false,
+        error: `${label} audio stream${trackTag} decoded duration (${timing.decodedDurSec.toFixed(3)}s) shorter than video (${expectedVideoDurSec.toFixed(3)}s)`,
+      };
+    }
+    if (!allowShortAudio && !allowAudioOffset && timing.lastEndSec !== null) {
+      const expectedEnd = vStart + expectedVideoDurSec;
+      if (Math.abs(timing.lastEndSec - expectedEnd) > durTol) {
+        return {
+          ok: false,
+          error: `${label} audio stream${trackTag} decoded end (${timing.lastEndSec.toFixed(3)}s) does not match video end (${expectedEnd.toFixed(3)}s)`,
+        };
+      }
+    }
+  }
+  return { ok: true, error: null };
 }
 
 function resolveDefaultSegDir(projectDir, compId, flags = {}, { preferLegacyIfPresent = false } = {}) {
@@ -3517,6 +7638,7 @@ function isStructurallyCompatibleSegment(seg, previous, prevManifest, manifest, 
   const prevW = previous.width ?? prevManifest?.width;
   const prevH = previous.height ?? prevManifest?.height;
   const prevFps = previous.fps ?? prevManifest?.fps;
+  if (prevManifest?.entry && manifest?.entry && prevManifest.entry !== manifest.entry) return false;
   if (prevW && prevW !== manifest.width) return false;
   if (prevH && prevH !== manifest.height) return false;
   if (prevFps && Math.abs(prevFps - manifest.fps) > 1e-4) return false;
@@ -3525,35 +7647,79 @@ function isStructurallyCompatibleSegment(seg, previous, prevManifest, manifest, 
   return true;
 }
 
+function isVerifiedCompletedSegment(prevState, previous) {
+  if (!isPlainJsonObject(prevState) || !isPlainJsonObject(previous)) return false;
+  if (prevState.status !== 'completed') return false;
+  if (typeof prevState.renderRunId !== 'string' || prevState.renderRunId.trim().length === 0) return false;
+  if (Array.isArray(prevState.pendingSegments) && prevState.pendingSegments.length > 0) return false;
+  if (previous.status !== 'ready') return false;
+  return typeof previous.renderRunId === 'string' && previous.renderRunId === prevState.renderRunId;
+}
+
+function isVerifiedResumableSegment(prevState, previous) {
+  if (!isPlainJsonObject(prevState) || !isPlainJsonObject(previous)) return false;
+  if (prevState.status !== 'completed' && prevState.status !== 'in_progress') return false;
+  if (typeof prevState.renderRunId !== 'string' || prevState.renderRunId.trim().length === 0) return false;
+  if (previous.status !== 'ready') return false;
+  return typeof previous.renderRunId === 'string' && previous.renderRunId === prevState.renderRunId;
+}
+
 function evaluateSegmentReuseDecision({
   seg,
   segFile,
   previous,
+  prevState = null,
   prevManifest,
   manifest,
   mutedSegments,
   surgicalMode,
   hasPatchFrom,
+  patchFromSha256 = null,
 }) {
   if (seg.forceRebuild) return 'RENDER';
+  if (previous?.status === 'pending') {
+    return surgicalMode && hasPatchFrom ? 'EXTRACT_PATCH' : 'RENDER';
+  }
   const hasFile = Boolean(fs.statSync(segFile, { throwIfNoEntry: false })?.isFile());
   const hasValidSha = Boolean(hasFile && previous?.sha256 && sha256File(segFile) === previous.sha256);
+  const effectivePrevManifest = prevManifest ?? (isPlainJsonObject(prevState) ? prevState.manifest : null);
+  const completedPriorSeg = isVerifiedCompletedSegment(prevState, previous);
+  const resumablePriorSeg = isVerifiedResumableSegment(prevState, previous);
+  if (surgicalMode && hasPatchFrom) {
+    if (
+      completedPriorSeg &&
+      previous?.source === 'patched-from-mp4' &&
+      hasValidSha &&
+      patchFromSha256 &&
+      previous?.patchFromSha256 === patchFromSha256 &&
+      isStructurallyCompatibleSegment(seg, previous, effectivePrevManifest, manifest, mutedSegments)
+    ) {
+      return 'REUSED_PATCH';
+    }
+    return 'EXTRACT_PATCH';
+  }
   // 来自 --patch-from 外部成片的切片仅允许在局部手术模式下复用，全量模式下必须从当前工程重新渲染
   if (previous?.source === 'patched-from-mp4') {
     if (!surgicalMode) return 'RENDER';
-    if (hasValidSha && isStructurallyCompatibleSegment(seg, previous, prevManifest, manifest, mutedSegments)) {
+    if (
+      completedPriorSeg &&
+      hasValidSha &&
+      isStructurallyCompatibleSegment(seg, previous, effectivePrevManifest, manifest, mutedSegments)
+    ) {
       return 'REUSED_PATCH';
     }
-    return hasPatchFrom ? 'EXTRACT_PATCH' : 'RENDER';
+    return 'RENDER';
   }
-  if (hasValidSha && previous?.signature === seg.signature) {
+  if (resumablePriorSeg && hasValidSha && previous?.signature === seg.signature) {
     return 'REUSED';
   }
-  if (surgicalMode && hasValidSha && isStructurallyCompatibleSegment(seg, previous, prevManifest, manifest, mutedSegments)) {
+  if (
+    surgicalMode &&
+    completedPriorSeg &&
+    hasValidSha &&
+    isStructurallyCompatibleSegment(seg, previous, effectivePrevManifest, manifest, mutedSegments)
+  ) {
     return 'REUSED_PATCH';
-  }
-  if (surgicalMode && hasPatchFrom) {
-    return 'EXTRACT_PATCH';
   }
   return 'RENDER';
 }
@@ -3565,8 +7731,9 @@ function canStreamCopySegments(segmentProbes, segmentSources = [], targetFps = n
   if (distinctSources.size > 1) return false;
   const first = segmentProbes[0]?.video;
   if (!first || !first.codecName || !first.pixFmt || !first.width || !first.height) return false;
+  if (Math.abs(first.rotationDeg ?? 0) > 1e-3) return false;
   const hasTargetFps = Number.isFinite(targetFps) && targetFps > 0;
-  if (hasTargetFps && (!Number.isFinite(first.fps) || Math.abs(first.fps - targetFps) > 0.05)) return false;
+  if (hasTargetFps && (!Number.isFinite(first.fps) || Math.abs(first.fps - targetFps) > 0.01)) return false;
   for (let i = 1; i < segmentProbes.length; i++) {
     const cur = segmentProbes[i]?.video;
     if (!cur) return false;
@@ -3576,14 +7743,17 @@ function canStreamCopySegments(segmentProbes, segmentSources = [], targetFps = n
       cur.pixFmt !== first.pixFmt ||
       cur.width !== first.width ||
       cur.height !== first.height ||
+      (cur.codedWidth ?? cur.width) !== (first.codedWidth ?? first.width) ||
+      (cur.codedHeight ?? cur.height) !== (first.codedHeight ?? first.height) ||
+      Math.abs((cur.rotationDeg ?? 0) - (first.rotationDeg ?? 0)) > 1e-3 ||
       cur.timeBase !== first.timeBase
     ) {
       return false;
     }
-    if (hasTargetFps && (!Number.isFinite(cur.fps) || Math.abs(cur.fps - targetFps) > 0.05)) {
+    if (hasTargetFps && (!Number.isFinite(cur.fps) || Math.abs(cur.fps - targetFps) > 0.01)) {
       return false;
     }
-    if (Number.isFinite(first.fps) && Number.isFinite(cur.fps) && Math.abs(cur.fps - first.fps) > 0.05) {
+    if (Number.isFinite(first.fps) && Number.isFinite(cur.fps) && Math.abs(cur.fps - first.fps) > 0.01) {
       return false;
     }
   }
@@ -3605,13 +7775,21 @@ function extractPatchSegmentsFromMp4({
   if (!srcProbe.video) {
     throw new Error(`--patch-from source has no video stream: ${patchFromPath}`);
   }
+  if (srcProbe.decodeError) {
+    throw new Error(`--patch-from source decode error: ${srcProbe.decodeError.split(/\r?\n/)[0]}`);
+  }
+  if (Number.isFinite(srcProbe.containerFrames) && srcProbe.containerFrames > 0 && srcProbe.frames !== srcProbe.containerFrames) {
+    throw new Error(
+      `--patch-from source truncated/corrupted: decoded ${srcProbe.frames} frames != container ${srcProbe.containerFrames}`
+    );
+  }
   const maxRequiredFrame = extractSegs.reduce((acc, s) => Math.max(acc, s.endFrame + 1), 0);
   if (srcProbe.video.width !== manifest.width || srcProbe.video.height !== manifest.height) {
     throw new Error(
       `--patch-from resolution mismatch: source is ${srcProbe.video.width}x${srcProbe.video.height}, project requires ${manifest.width}x${manifest.height}`
     );
   }
-  if (!Number.isFinite(srcProbe.video.fps) || Math.abs(srcProbe.video.fps - manifest.fps) > 0.05) {
+  if (!Number.isFinite(srcProbe.video.fps) || Math.abs(srcProbe.video.fps - manifest.fps) > 0.01) {
     throw new Error(
       `--patch-from fps mismatch: source is ${srcProbe.video.fps}, project requires ${manifest.fps}`
     );
@@ -3621,10 +7799,31 @@ function extractPatchSegmentsFromMp4({
       `--patch-from frame count too short: source has ${srcProbe.frames} frames, need at least ${maxRequiredFrame}`
     );
   }
+  const srcVideoIdx = Number.isInteger(srcProbe.video.index) && srcProbe.video.index >= 0 ? srcProbe.video.index : null;
+  const vfrCheck = detectVideoVfrDrift(ffprobe, patchFromPath, manifest.fps, srcProbe.frames, srcVideoIdx);
+  if (vfrCheck.isVfr) {
+    throw new Error(
+      `--patch-from source has variable frame rate (VFR) at frame #${vfrCheck.maxDriftIdx} (PTS drift ${vfrCheck.maxDriftSec.toFixed(3)}s > ${vfrCheck.tolSec.toFixed(3)}s); transcode to CFR before surgical patching`
+    );
+  }
 
   const samplesAt = (frame) => Math.round(frame * 48000 / manifest.fps);
   const { frameNum, frameDen } = resolveRationalFrameRateNode(manifest.fps);
   const keepAudio = !mutedSegments && Boolean(srcProbe.audio);
+  if (keepAudio) {
+    const srcVideoDurSec = srcProbe.frames / manifest.fps;
+    const patchAudioTiming = validateMediaAudioStreamsTiming(ffprobe, patchFromPath, srcProbe, {
+      expectedVideoDurSec: srcVideoDurSec,
+      fps: manifest.fps,
+      allowShortAudio: false,
+      allowAudioOffset: false,
+      label: '--patch-from source',
+    });
+    if (!patchAudioTiming.ok) {
+      throw new Error(patchAudioTiming.error);
+    }
+  }
+  const patchVideoMap = srcVideoIdx !== null ? `0:${srcVideoIdx}` : '0:v:0';
   const patchAudioMap = srcProbe.audioMap || '0:a:0';
   const stagePairs = extractSegs.map((seg) => ({
     seg,
@@ -3635,7 +7834,7 @@ function extractPatchSegmentsFromMp4({
     const ffArgs = ['-y', '-v', 'error', '-i', patchFromPath];
     for (const { seg, stagedFile } of stagePairs) {
       ffArgs.push(
-        '-map', '0:v:0',
+        '-map', patchVideoMap,
         '-vf', `trim=start_frame=${seg.startFrame}:end_frame=${seg.endFrame + 1},settb=expr=${frameNum}/${frameDen},setpts=N,fps=${frameDen}/${frameNum}`,
         '-fps_mode', 'passthrough',
         '-c:v', 'libx264',
@@ -3688,6 +7887,92 @@ function writeSegmentConcatList(listPath, clips) {
   fs.writeFileSync(listPath, lines.join('\n') + '\n', 'utf8');
 }
 
+function validateExternalAudioSource(
+  audioPath,
+  { ffmpeg = null, ffprobe = null, expectedDurationSec = null, fps = 30, allowShortAudio = false } = {}
+) {
+  if (!audioPath || !fs.statSync(audioPath, { throwIfNoEntry: false })?.isFile()) {
+    return { ok: false, error: `Specified --audio file not found: ${audioPath}` };
+  }
+  let isRiffWave = /\.wav$/i.test(audioPath);
+  if (!isRiffWave) {
+    try {
+      const fd = fs.openSync(audioPath, 'r');
+      try {
+        const hdr = Buffer.allocUnsafe(12);
+        if (fs.readSync(fd, hdr, 0, 12, 0) === 12 &&
+            hdr.toString('ascii', 0, 4) === 'RIFF' &&
+            hdr.toString('ascii', 8, 12) === 'WAVE') {
+          isRiffWave = true;
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch {
+      // ignore magic header probe failure; ffmpeg/ffprobe will report unreadable input
+    }
+  }
+  if (isRiffWave) {
+    const wavChk = verifyWavBinaryIntegrityNode(audioPath);
+    if (!wavChk.ok) {
+      return { ok: false, error: `corrupted/invalid WAV audio (${wavChk.error})` };
+    }
+  }
+  let probedAudioDur = null;
+  if (ffprobe) {
+    const probeChk = probeNleMediaFile(ffprobe, audioPath, 'audio');
+    if (!probeChk.ok) {
+      return { ok: false, error: `invalid external audio (${probeChk.error})` };
+    }
+    if (Number.isFinite(probeChk.durationSec) && probeChk.durationSec > 0) {
+      probedAudioDur = probeChk.durationSec;
+    }
+    const timing = probeAudioStreamDecodedTiming(ffprobe, audioPath, null, 0);
+    if (!timing.ok) {
+      return { ok: false, error: `external audio timing verification failed (${timing.error})` };
+    }
+    if (timing.maxGapSec > 0.08) {
+      return { ok: false, error: `external audio contains middle gap ${timing.maxGapSec.toFixed(3)}s > 0.080s` };
+    }
+    if (Number.isFinite(timing.decodedDurSec) && timing.decodedDurSec > 0) {
+      probedAudioDur = probedAudioDur !== null ? Math.min(probedAudioDur, timing.decodedDurSec) : timing.decodedDurSec;
+    }
+    if (!allowShortAudio && Number.isFinite(expectedDurationSec) && expectedDurationSec > 0) {
+      const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 30;
+      const shortTol = Math.max(0.08, 2 / safeFps);
+      if (!Number.isFinite(probedAudioDur) || expectedDurationSec - probedAudioDur > shortTol) {
+        return {
+          ok: false,
+          error: `external audio duration (${Number.isFinite(probedAudioDur) ? probedAudioDur.toFixed(3) : 'unknown'}s) is shorter than timeline (${expectedDurationSec.toFixed(3)}s; pass --allow-short-audio to override)`,
+        };
+      }
+    }
+  }
+  if (ffmpeg) {
+    const decRes = spawnSync(
+      ffmpeg,
+      ['-hide_banner', '-v', 'error', '-xerror', '-i', audioPath, '-vn', '-f', 'null', '-'],
+      { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }
+    );
+    const decErr = String(decRes.stderr || '').trim();
+    if (decRes.error || decRes.status !== 0 || decErr.length > 0) {
+      const detail = decRes.error ? decRes.error.message : (decErr.split(/\r?\n/)[0] || `ffmpeg exit ${decRes.status}`);
+      return { ok: false, error: `strict audio decode failed (${detail})` };
+    }
+  }
+  return { ok: true, error: null };
+}
+
+function runFfmpegStrictSync(ffmpeg, ffArgs, contextLabel) {
+  const res = spawnSync(ffmpeg, ffArgs, { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+  const stderrText = String(res.stderr || '').trim();
+  if (res.error || res.status !== 0 || stderrText.length > 0) {
+    if (stderrText) console.error(stderrText);
+    const detail = res.error ? res.error.message : (stderrText.split(/\r?\n/)[0] || `exit ${res.status}`);
+    throw new Error(`${contextLabel} ffmpeg failed: ${detail}`);
+  }
+}
+
 function fitSegmentAudio(samples) {
   return `aresample=48000,apad=whole_len=${samples},atrim=end_sample=${samples},asetpts=N/SR/TB`;
 }
@@ -3704,7 +7989,20 @@ function assembleSegmentOutput({
   bitrate,
   audioBitrate,
   mutedSegments,
+  allowShortAudio = false,
 }) {
+  if (audioMuxPath) {
+    const audioChk = validateExternalAudioSource(audioMuxPath, {
+      ffmpeg,
+      ffprobe,
+      expectedDurationSec: manifest.totalDurationSec,
+      fps: manifest.fps,
+      allowShortAudio,
+    });
+    if (!audioChk.ok) {
+      throw new Error(`External --audio validation failed for ${audioMuxPath}: ${audioChk.error}`);
+    }
+  }
   const outputDir = path.dirname(finalOut);
   fs.mkdirSync(outputDir, { recursive: true });
   const stageDir = fs.mkdtempSync(path.join(outputDir, '.cinema-segments-'));
@@ -3714,7 +8012,7 @@ function assembleSegmentOutput({
     writeSegmentConcatList(videoList, plan.map((seg) => ({ file: seg.segFile, duration: seg.frameCount / manifest.fps })));
 
     // Assemble the timeline from video lengths, independently of any AAC stream or encoder padding.
-    const args = ['-y', '-v', 'error', '-f', 'concat', '-safe', '0', '-i', videoList];
+    const args = ['-y', '-v', 'error', '-xerror', '-f', 'concat', '-safe', '0', '-i', videoList];
     const withSegmentAudio = !mutedSegments && segmentProbes.some((probe) => probe.audio);
     const samplesAt = (frame) => Math.round(frame * 48000 / manifest.fps);
     if (withSegmentAudio) {
@@ -3727,10 +8025,10 @@ function assembleSegmentOutput({
           ? ['-i', seg.segFile]
           : ['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo'];
         const samples = samplesAt(seg.endFrame + 1) - samplesAt(seg.startFrame);
-        execFileSync(ffmpeg, [
-          '-y', '-v', 'error', ...input, '-map', segAudioMap, '-af', fitSegmentAudio(samples),
+        runFfmpegStrictSync(ffmpeg, [
+          '-y', '-v', 'error', '-xerror', ...input, '-map', segAudioMap, '-af', fitSegmentAudio(samples),
           '-c:a', 'pcm_s24le', '-ar', '48000', '-ac', '2', file,
-        ], { stdio: 'inherit' });
+        ], `Segment #${index + 1} audio prep`);
         return { file };
       });
       const audioList = path.join(stageDir, 'audio.ffconcat');
@@ -3761,13 +8059,24 @@ function assembleSegmentOutput({
       args.push('-map', '1:a:0', '-af', fitSegmentAudio(audioSamples), '-c:a', 'aac',
         '-b:a', audioBitrate, '-ar', '48000', '-ac', '2');
     }
-    execFileSync(ffmpeg, [...args, '-movflags', '+faststart', stagedOutput], { stdio: 'inherit' });
+    runFfmpegStrictSync(ffmpeg, [...args, '-movflags', '+faststart', stagedOutput], 'Segment stitch/mux');
 
     const output = probeSegmentMedia(ffprobe, stagedOutput, true);
+    if (output.decodeError) {
+      throw new Error(`Stitched output decode error: ${output.decodeError.split(/\r?\n/)[0]}`);
+    }
+    if (!output.video || output.video.width !== manifest.width || output.video.height !== manifest.height) {
+      throw new Error(
+        `Stitched output dimensions mismatch: expected ${manifest.width}x${manifest.height}, found ${output.video?.width ?? 0}x${output.video?.height ?? 0}`
+      );
+    }
+    if (Number.isFinite(output.containerFrames) && output.containerFrames > 0 && output.frames !== output.containerFrames) {
+      throw new Error(`Stitched output truncated: decoded ${output.frames} frames != container ${output.containerFrames}`);
+    }
     if (output.frames !== manifest.durationInFrames) {
       throw new Error(`Expected ${manifest.durationInFrames} decoded video frames in the stitched file, found ${output.frames}`);
     }
-    if (!Number.isFinite(output.video?.fps) || Math.abs(output.video.fps - manifest.fps) > 0.05) {
+    if (!Number.isFinite(output.video?.fps) || Math.abs(output.video.fps - manifest.fps) > 0.01) {
       throw new Error(`Stitched video fps ${output.video?.fps ?? 'unknown'} mismatches expected ${manifest.fps}`);
     }
     const expectedVideoSec = manifest.durationInFrames / manifest.fps;
@@ -3977,11 +8286,16 @@ function detectProjectSceneOverlapConfig(projectDir) {
         usesCinemaShot = true;
         for (const tag of shotTags) {
           const outMatch = /\boutDur\s*=\s*(?:\{\s*([0-9]+(?:\.[0-9]+)?)\s*\}|([0-9]+(?:\.[0-9]+)?))/.exec(tag);
+          const lingerMatch = /\boutLingerDur\s*=\s*(?:\{\s*([0-9]+(?:\.[0-9]+)?)\s*\}|([0-9]+(?:\.[0-9]+)?))/.exec(tag);
           if (outMatch) {
             const val = Number(outMatch[1] ?? outMatch[2]);
             if (Number.isFinite(val) && val > maxOutDur) maxOutDur = val;
           } else {
             maxOutDur = Math.max(maxOutDur, 0.90);
+          }
+          if (lingerMatch) {
+            const lVal = Number(lingerMatch[1] ?? lingerMatch[2]);
+            if (Number.isFinite(lVal) && lVal > maxOutDur) maxOutDur = lVal;
           }
         }
       }
@@ -4041,6 +8355,23 @@ function runRenderSegments(compId, projectDir, flags) {
     console.error(`[FAIL] ${parsedOnlyScenes.error}`);
     return 1;
   }
+  const parsedInvalidTrans = parseInvalidateTransitionsFlag(flags);
+  if (!parsedInvalidTrans.ok) {
+    console.error(`[FAIL] ${parsedInvalidTrans.error}`);
+    return 1;
+  }
+  const glChk = resolveValidatedGlBackend(flags, process.env, process.platform);
+  if (!glChk.ok) {
+    console.error(`[FAIL] ${glChk.error}`);
+    return 1;
+  }
+  for (const k of ['out', 'patch-from', 'audio', 'seg-dir', 'props', 'comp', 'ffmpeg-bin', 'ffprobe-bin']) {
+    const chk = validateNonEmptyStringFlag(flags, k);
+    if (!chk.ok) {
+      console.error(`[FAIL] ${chk.error}`);
+      return 1;
+    }
+  }
   const manifest = resolveRenderManifest(projectDir, compId, flags);
   if (!manifest) {
     console.error(`[FAIL] Cannot plan segments: missing src/data/timeline.ts in ${projectDir}`);
@@ -4052,8 +8383,18 @@ function runRenderSegments(compId, projectDir, flags) {
   }
   const segDir = resolveDefaultSegDir(projectDir, compId, flags);
   const finalOut = typeof flags.out === 'string'
-    ? path.resolve(flags.out)
+    ? path.resolve(flags.out.trim())
     : path.join(projectDir, 'out', `${compId}_stitched.mp4`);
+  const safeSegDir = assertSafeProjectOutputPath(projectDir, segDir, 'render-segments --seg-dir');
+  if (!safeSegDir.ok) {
+    console.error(`[FAIL] ${safeSegDir.error}`);
+    return 1;
+  }
+  const safeSegOut = assertSafeProjectOutputPath(projectDir, finalOut, 'render-segments --out', { requireVideoExt: true });
+  if (!safeSegOut.ok) {
+    console.error(`[FAIL] ${safeSegOut.error}`);
+    return 1;
+  }
   const cleanCache = Boolean(flags['clean-cache']);
   const statePath = path.join(segDir, 'segments_state.json');
 
@@ -4064,8 +8405,9 @@ function runRenderSegments(compId, projectDir, flags) {
     console.error(`[FAIL] Specified --patch-from video not found: ${patchFromPath}`);
     return 1;
   }
+  const patchFromSha256 = patchFromPath ? sha256File(patchFromPath) : null;
   const requestedOnlyScenes = parsedOnlyScenes.scenes;
-  const hasSurgicalFilter = requestedOnlyScenes.length > 0 || (typeof flags['invalidate-transitions'] === 'string' && flags['invalidate-transitions'].trim().length > 0);
+  const hasSurgicalFilter = requestedOnlyScenes.length > 0 || parsedInvalidTrans.times.length > 0;
   if (patchFromPath && !hasSurgicalFilter) {
     console.error('[FAIL] --patch-from requires --only-scenes <id1,id2> or --invalidate-transitions <sec> to specify which segment(s) to re-render.');
     return 1;
@@ -4079,14 +8421,32 @@ function runRenderSegments(compId, projectDir, flags) {
     console.error(`[FAIL] Specified --audio file not found: ${audioMuxPath}`);
     return 1;
   }
+  if (audioMuxPath) {
+    const preFfmpeg = resolveFfmpegBin(projectDir, flags);
+    const preFfprobe = resolveFfprobeBin(projectDir, flags);
+    if (!flags['dry-run'] && (!preFfmpeg || !preFfprobe)) {
+      console.error('[FAIL] ffmpeg and ffprobe are required to verify external --audio before segment rendering');
+      return 1;
+    }
+    const audioChk = validateExternalAudioSource(audioMuxPath, {
+      ffmpeg: preFfmpeg,
+      ffprobe: preFfprobe,
+      expectedDurationSec: manifest.totalDurationSec,
+      fps: manifest.fps,
+      allowShortAudio: Boolean(flags['allow-short-audio']),
+    });
+    if (!audioChk.ok) {
+      console.error(`[FAIL] Invalid external --audio '${audioMuxPath}': ${audioChk.error}`);
+      return 1;
+    }
+  }
   const mutedSegments = Boolean(audioMuxPath) || (parseBoolFlag(flags.muted) ?? Boolean(flags.muted));
   const preBundle = !Boolean(flags['no-prebundle']);
-  const entry = typeof flags.entry === 'string' ? flags.entry : 'src/index.ts';
-  const entryFile = path.resolve(projectDir, entry);
-  const entryHash = fs.statSync(entryFile, { throwIfNoEntry: false })?.isFile() ? sha256File(entryFile) : null;
+  const entry = manifest.entry;
+  const entryHash = manifest.entryHash;
   const bitrate = typeof flags['video-bitrate'] === 'string' ? flags['video-bitrate'] : '12M';
   const audioBitrate = typeof flags['audio-bitrate'] === 'string' ? flags['audio-bitrate'] : '256k';
-  const glBackend = typeof flags.gl === 'string' ? flags.gl : (process.platform === 'win32' ? 'angle' : null);
+  const glBackend = glChk.gl;
   const segBrowser = resolveSystemBrowser(flags);
   const propsJson = Object.keys(manifest.effectiveProps).length > 0 &&
     (flags.props || flags['show-credit'] !== undefined || manifest.hasProjectChoices)
@@ -4158,11 +8518,17 @@ function runRenderSegments(compId, projectDir, flags) {
       }
     }
   }
+  if (patchFromPath && rawPlan.every((seg) => !seg.forceRebuild)) {
+    console.error('[FAIL] --patch-from did not mark any segment for re-render (--invalidate-transitions matched no scene boundary within +-1.0s).');
+    return 1;
+  }
 
   let prevState = {};
-  if (!cleanCache && fs.existsSync(statePath)) {
+  const hasPrevStateFile = Boolean(!cleanCache && fs.statSync(statePath, { throwIfNoEntry: false })?.isFile());
+  if (hasPrevStateFile) {
     try {
-      prevState = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+      const parsedPrev = JSON.parse(fs.readFileSync(statePath, 'utf8').replace(/^\uFEFF/, ''));
+      prevState = isPlainJsonObject(parsedPrev) ? parsedPrev : {};
     } catch {
       prevState = {};
     }
@@ -4170,18 +8536,29 @@ function runRenderSegments(compId, projectDir, flags) {
 
   const plan = rawPlan.map((seg) => {
     const segFile = path.join(segDir, seg.fileName);
-    const previous = prevState?.segments?.[seg.id];
+    const previous = isPlainJsonObject(prevState.segments) ? prevState.segments[seg.id] : undefined;
     const action = evaluateSegmentReuseDecision({
       seg,
       segFile,
       previous,
+      prevState,
       prevManifest: prevState?.manifest,
       manifest,
       mutedSegments,
       surgicalMode,
       hasPatchFrom: Boolean(patchFromPath),
+      patchFromSha256,
     });
-    return { ...seg, segFile, action };
+    const untrustedPriorBatch =
+      action === 'RENDER' && !seg.forceRebuild && !cleanCache &&
+      (hasPrevStateFile || fs.statSync(segFile, { throwIfNoEntry: false })?.isFile()) &&
+      !isVerifiedCompletedSegment(prevState, previous) &&
+      !isVerifiedResumableSegment(prevState, previous);
+    const renderReason = seg.forceRebuild ? 'requested_or_required_rerender'
+      : cleanCache ? 'cache_reset'
+        : untrustedPriorBatch ? 'untrusted_prior_batch'
+          : 'no_matching_cache';
+    return { ...seg, segFile, action, renderReason };
   });
 
   const pending = plan.filter((p) => p.action === 'RENDER');
@@ -4231,9 +8608,21 @@ function runRenderSegments(compId, projectDir, flags) {
         : '')
   );
   if (uncachedUntouchedCount > 0 && !patchFromPath) {
-    console.log(
-      `【局部重做提示】检测到 ${uncachedUntouchedCount} 段未改动分片尚无本地缓存（${toSafeReportPath(segDir, projectDir)}），本次将补齐渲染并持久化缓存；若已有成片，可追加 --patch-from <已有成片.mp4> 直接切片复用。`
-    );
+    const legacyOrIncompletePrior =
+      hasPrevStateFile &&
+      (prevState.status !== 'completed' ||
+        typeof prevState.renderRunId !== 'string' ||
+        prevState.renderRunId.trim().length === 0 ||
+        (Array.isArray(prevState.pendingSegments) && prevState.pendingSegments.length > 0));
+    if (legacyOrIncompletePrior) {
+      console.log(
+        `【局部重做防混片】检测到旧版/未完成批次缓存（${toSafeReportPath(segDir, projectDir)}），已禁用未验证分片保底复用，将安全重渲 ${uncachedUntouchedCount} 段未改动分片以杜绝新旧混片。`
+      );
+    } else {
+      console.log(
+        `【局部重做提示】检测到 ${uncachedUntouchedCount} 段未改动分片尚无本地缓存（${toSafeReportPath(segDir, projectDir)}），本次将补齐渲染并持久化缓存；若已有成片，可追加 --patch-from <已有成片.mp4> 直接切片复用。`
+      );
+    }
   }
   if (par.ramInfo?.ramNote) {
     console.log(`【内存自适应】${par.ramInfo.ramNote}`);
@@ -4280,21 +8669,63 @@ function runRenderSegments(compId, projectDir, flags) {
     const t0 = Date.now();
     fs.mkdirSync(segDir, { recursive: true });
     const localRemotionCli = resolveRemotionCli(projectDir);
-    const ffmpeg = findBin(projectDir, 'ffmpeg');
-    const ffprobe = findBin(projectDir, 'ffprobe');
+    const ffmpeg = resolveFfmpegBin(projectDir, flags);
+    const ffprobe = resolveFfprobeBin(projectDir, flags);
     if (!ffmpeg || !ffprobe) {
       console.error('[FAIL] ffmpeg and ffprobe are required to concatenate and verify rendered segments');
       return 1;
     }
 
     // 实时落盘分段缓存状态，任意单段完成即持久化断点（支持随时断点续渲与局部重做零返工！）
-    const completedMap = { ...(prevState?.segments || {}) };
+    const renderRunId = crypto.randomUUID();
+    const completedMap = {};
+    for (const seg of plan) {
+      const prevRec = isPlainJsonObject(prevState.segments) ? prevState.segments[seg.id] : undefined;
+      const canReuseExact = seg.action === 'REUSED' && isVerifiedResumableSegment(prevState, prevRec);
+      const canReuseSurgical = seg.action === 'REUSED_PATCH' && isVerifiedCompletedSegment(prevState, prevRec);
+      if ((canReuseExact || canReuseSurgical) && prevRec) {
+        completedMap[seg.id] = {
+          ...prevRec,
+          provenance: {
+            kind: 'verified_cache',
+            reason: canReuseSurgical ? 'verified_partial_cache' : 'matching_segment_signature',
+          },
+          renderRunId,
+          status: 'ready',
+        };
+      } else {
+        completedMap[seg.id] = {
+          fileName: seg.fileName,
+          compId: manifest.compId,
+          width: manifest.width,
+          height: manifest.height,
+          fps: manifest.fps,
+          startFrame: seg.startFrame,
+          endFrame: seg.endFrame,
+          frameCount: seg.frameCount,
+          renderRunId: null,
+          status: 'pending',
+        };
+      }
+    }
     const renderedProbes = new Map();
-    const saveStateCheckpoint = () => {
+    const saveStateCheckpoint = (runStatus = 'in_progress') => {
+      const pendingSegments = plan
+        .filter((s) => completedMap[s.id]?.status !== 'ready' || completedMap[s.id]?.renderRunId !== renderRunId)
+        .map((s) => s.id);
+      const nowMs = nextMonotonicStateMs([
+        statePath,
+        getMasterRenderStatePath(finalOut),
+        path.join(projectDir, 'out', MASTER_RENDER_STATE_FILE),
+      ]);
       const stateRecord = {
-        version: '3.18.0',
+        version: resolveRuntimePluginVersion(),
+        status: runStatus,
+        renderRunId,
         manifest: {
           compId: manifest.compId,
+          entry: manifest.entry,
+          entryHash: manifest.entryHash,
           width: manifest.width,
           height: manifest.height,
           fps: manifest.fps,
@@ -4302,8 +8733,10 @@ function runRenderSegments(compId, projectDir, flags) {
           propsHash: manifest.propsHash,
           assetHash: manifest.assetHash,
         },
+        pendingSegments,
         segments: completedMap,
-        updatedAtIso: new Date().toISOString(),
+        updatedAtMs: nowMs,
+        updatedAtIso: new Date(nowMs).toISOString(),
       };
       const stagePath = `${statePath}.${process.pid}.tmp`;
       try {
@@ -4313,6 +8746,27 @@ function runRenderSegments(compId, projectDir, flags) {
         fs.rmSync(stagePath, { force: true });
       }
     };
+    const markSegMasterState = (status, sha256 = null) => {
+      writeMasterRenderStateEntry(finalOut, {
+        renderRunId,
+        compId: manifest.compId,
+        entry: manifest.entry,
+        entryHash: manifest.entryHash,
+        width: manifest.width,
+        height: manifest.height,
+        fps: manifest.fps,
+        durationInFrames: manifest.durationInFrames,
+        propsHash: manifest.propsHash,
+        assetHash: manifest.assetHash,
+        status,
+        sha256,
+      });
+    };
+    markSegMasterState('in_progress');
+    if (extractPatchSegs.length > 0 || pending.length > 0) {
+      saveStateCheckpoint('in_progress');
+    }
+    try {
 
     // 0. 若启用 --patch-from 且存在待切片复用的未改动分片，先单遍精准切片落盘（保证帧数 100% 对齐）
     if (extractPatchSegs.length > 0) {
@@ -4328,7 +8782,7 @@ function runRenderSegments(compId, projectDir, flags) {
         audioBitrate,
         mutedSegments,
       });
-      const patchFromSha256 = sha256File(patchFromPath);
+      const resolvedPatchSha = patchFromSha256 || sha256File(patchFromPath);
       for (const seg of extractPatchSegs) {
         const info = extractedMap.get(seg.id);
         completedMap[seg.id] = {
@@ -4342,23 +8796,27 @@ function runRenderSegments(compId, projectDir, flags) {
           frameCount: seg.frameCount,
           mutedSegments,
           signature: null,
-          patchFromSha256,
+          patchFromSha256: resolvedPatchSha,
           sha256: info.sha256,
           source: 'patched-from-mp4',
+          provenance: { kind: 'patch_master_slice', reason: 'sliced_patch_master' },
+          renderRunId,
+          status: 'ready',
         };
         renderedProbes.set(seg.id, info.probe);
       }
-      saveStateCheckpoint();
+      saveStateCheckpoint('in_progress');
       console.log(`【切片完成】耗时 ${fmtEta((Date.now() - pT0) / 1000)}，已缓存 ${extractPatchSegs.length} 段未改动画面。`);
     }
 
     // 1. 一次性预打包（静默过滤百分比刷屏，只报开始与耗时）
+    const segHostTimeoutMs = resolveProcessTimeoutMs(flags, Math.max(900_000, par.timeoutMs * 4));
     let serveSource = entry;
     if (pending.length > 0 && preBundle) {
       const bT0 = Date.now();
       console.log('【准备环境】正在一次性打包工程资源（仅需打包一次，所有分段共用）...');
       const bundleArgs = ['bundle', entry, `--out-dir=${bundleDir}`];
-      await spawnRemotionAsync(localRemotionCli, bundleArgs, projectDir);
+      await spawnRemotionAsync(localRemotionCli, bundleArgs, projectDir, {}, null, segHostTimeoutMs);
       console.log(`【准备完成】耗时 ${fmtEta((Date.now() - bT0) / 1000)}，开始并行渲染各段...`);
       serveSource = bundleDir;
     }
@@ -4457,9 +8915,29 @@ function runRenderSegments(compId, projectDir, flags) {
                   const prev = activeFrames.get(seg.id) || 0;
                   const clamped = Math.min(seg.frameCount, Math.max(prev, rendered));
                   activeFrames.set(seg.id, clamped);
-                }
+                },
+                segHostTimeoutMs
               );
-              const rendered = probeSegmentMedia(ffprobe, stagedSegment);
+              const rendered = probeSegmentMedia(ffprobe, stagedSegment, true);
+              if (!rendered.video) {
+                throw new Error(`Segment ${seg.id} has no valid video stream`);
+              }
+              if (rendered.decodeError) {
+                throw new Error(`Segment ${seg.id} decode error: ${rendered.decodeError.split(/\r?\n/)[0]}`);
+              }
+              if (Number.isFinite(rendered.containerFrames) && rendered.containerFrames > 0 && rendered.frames !== rendered.containerFrames) {
+                throw new Error(`Segment ${seg.id} truncated: decoded ${rendered.frames} frames != container ${rendered.containerFrames}`);
+              }
+              if (rendered.video.width !== manifest.width || rendered.video.height !== manifest.height) {
+                throw new Error(
+                  `Segment ${seg.id} dimensions mismatch: expected ${manifest.width}x${manifest.height}, found ${rendered.video.width}x${rendered.video.height}`
+                );
+              }
+              if (!Number.isFinite(rendered.video.fps) || Math.abs(rendered.video.fps - manifest.fps) > 0.05) {
+                throw new Error(
+                  `Segment ${seg.id} fps mismatch: expected ${manifest.fps}, found ${rendered.video.fps ?? 'unknown'}`
+                );
+              }
               if (rendered.frames !== seg.frameCount) {
                 throw new Error(`Segment ${seg.id} expected ${seg.frameCount} frames, found ${rendered.frames}`);
               }
@@ -4479,8 +8957,11 @@ function runRenderSegments(compId, projectDir, flags) {
                 signature: seg.signature,
                 sha256,
                 source: 'rendered',
+                provenance: { kind: 'rendered', reason: seg.renderReason },
+                renderRunId,
+                status: 'ready',
               };
-              saveStateCheckpoint();
+              saveStateCheckpoint('in_progress');
               renderedProbes.set(seg.id, rendered);
               const dtSec = (Date.now() - segT0) / 1000;
               activeFrames.delete(seg.id);
@@ -4496,6 +8977,9 @@ function runRenderSegments(compId, projectDir, flags) {
             } catch (err) {
               activeFrames.delete(seg.id);
               fs.rmSync(stagedSegment, { force: true });
+              if (isDeterministicCancelRenderError(err) || /dimensions mismatch|fps mismatch/i.test(String(err?.message || err || ''))) {
+                throw err;
+              }
               if (attempt <= maxRetries && !workerError) {
                 if (isOomOrConnResetError(err)) {
                   const prevConc = workerConcurrency;
@@ -4537,7 +9021,26 @@ function runRenderSegments(compId, projectDir, flags) {
 
     console.log('【合成成片】全部分段就绪，正在拼接画面并合成音轨...');
     const segmentProbes = plan.map((seg) => {
-      const probe = renderedProbes.get(seg.id) ?? probeSegmentMedia(ffprobe, seg.segFile);
+      const probe = renderedProbes.get(seg.id) ?? probeSegmentMedia(ffprobe, seg.segFile, true);
+      if (!probe.video) {
+        throw new Error(`Segment ${seg.id} has no valid video stream`);
+      }
+      if (probe.decodeError) {
+        throw new Error(`Segment ${seg.id} decode error: ${probe.decodeError.split(/\r?\n/)[0]}`);
+      }
+      if (Number.isFinite(probe.containerFrames) && probe.containerFrames > 0 && probe.frames !== probe.containerFrames) {
+        throw new Error(`Segment ${seg.id} truncated: decoded ${probe.frames} frames != container ${probe.containerFrames}`);
+      }
+      if (probe.video.width !== manifest.width || probe.video.height !== manifest.height) {
+        throw new Error(
+          `Segment ${seg.id} dimensions mismatch: expected ${manifest.width}x${manifest.height}, found ${probe.video.width}x${probe.video.height}`
+        );
+      }
+      if (!Number.isFinite(probe.video.fps) || Math.abs(probe.video.fps - manifest.fps) > 0.05) {
+        throw new Error(
+          `Segment ${seg.id} fps mismatch: expected ${manifest.fps}, found ${probe.video.fps ?? 'unknown'}`
+        );
+      }
       if (probe.frames !== seg.frameCount) {
         throw new Error(`Segment ${seg.id} expected ${seg.frameCount} frames, found ${probe.frames}`);
       }
@@ -4556,7 +9059,14 @@ function runRenderSegments(compId, projectDir, flags) {
       bitrate,
       audioBitrate,
       mutedSegments,
+      allowShortAudio: Boolean(flags['allow-short-audio']),
     });
+    saveStateCheckpoint('completed');
+    markSegMasterState('completed', sha256File(finalOut));
+    } catch (err) {
+      markSegMasterState('failed');
+      throw err;
+    }
     const totalSec = (Date.now() - t0) / 1000;
     console.log(`【全部完成】成片已导出：${finalOut}（总耗时 ${fmtEta(totalSec)}）`);
     console.log(`SEGMENTS_RENDER_OK=1 (${finalOut}, total=${totalSec.toFixed(1)}s, workers=${par.workers}, rendered=${pending.length}, reused=${reusedCount})`);
@@ -4604,9 +9114,30 @@ function runRenderMaster(compId, projectDir, flags) {
     console.error(`[FAIL] ${parsedOnlyScenes.error}`);
     return 1;
   }
+  const parsedInvalidTrans = parseInvalidateTransitionsFlag(flags);
+  if (!parsedInvalidTrans.ok) {
+    console.error(`[FAIL] ${parsedInvalidTrans.error}`);
+    return 1;
+  }
   if (parsedOnlyScenes.scenes.length > 0) {
     console.error('[FAIL] --only-scenes is only supported by render-segments, not single-pass render.');
     return 1;
+  }
+  if (flags['patch-from'] !== undefined && flags['patch-from'] !== false) {
+    console.error('[FAIL] --patch-from is only supported by render-segments, not single-pass render.');
+    return 1;
+  }
+  const glChk = resolveValidatedGlBackend(flags, process.env, process.platform);
+  if (!glChk.ok) {
+    console.error(`[FAIL] ${glChk.error}`);
+    return 1;
+  }
+  for (const k of ['out', 'props', 'comp', 'ffmpeg-bin', 'ffprobe-bin']) {
+    const chk = validateNonEmptyStringFlag(flags, k);
+    if (!chk.ok) {
+      console.error(`[FAIL] ${chk.error}`);
+      return 1;
+    }
   }
   const resolvedComp = compId && !String(compId).startsWith('--')
     ? compId
@@ -4616,7 +9147,7 @@ function runRenderMaster(compId, projectDir, flags) {
     console.error(`[FAIL] Unable to resolve manifest for '${resolvedComp}' in ${projectDir}`);
     return 1;
   }
-  const rawFlagFps = flags.fps !== undefined ? Number(flags.fps) : NaN;
+  const rawFlagFps = flags.fps !== undefined ? parseStrictFiniteFlag(flags.fps) : NaN;
   if (flags.fps !== undefined && (!Number.isFinite(rawFlagFps) || rawFlagFps <= 0)) {
     console.error(`[FAIL] Invalid --fps '${flags.fps}': expected a positive finite number`);
     return 1;
@@ -4625,10 +9156,15 @@ function runRenderMaster(compId, projectDir, flags) {
   if (hasFpsOverride && !checkRemotionCliMinVersionForFpsOverride(projectDir, 'render')) {
     return 1;
   }
-  const entry = typeof flags.entry === 'string' ? flags.entry : 'src/index.ts';
+  const entry = manifest ? manifest.entry : resolveProjectEntryInfo(projectDir, flags).entryRel;
   const outPath = typeof flags.out === 'string'
-    ? path.resolve(flags.out)
+    ? path.resolve(flags.out.trim())
     : path.join(projectDir, 'out', 'output.mp4');
+  const safeMasterOut = assertSafeProjectOutputPath(projectDir, outPath, 'render --out', { requireVideoExt: true });
+  if (!safeMasterOut.ok) {
+    console.error(`[FAIL] ${safeMasterOut.error}`);
+    return 1;
+  }
   const bitrate = typeof flags['video-bitrate'] === 'string' ? flags['video-bitrate'] : '12M';
   const audioBitrate = typeof flags['audio-bitrate'] === 'string' ? flags['audio-bitrate'] : '256k';
   let masterPar;
@@ -4644,7 +9180,7 @@ function runRenderMaster(compId, projectDir, flags) {
     return 1;
   }
   const concurrency = String(masterPar.concurrency);
-  const glBackend = typeof flags.gl === 'string' ? flags.gl : (process.platform === 'win32' ? 'angle' : null);
+  const glBackend = glChk.gl;
 
   const args = [
     'render',
@@ -4694,44 +9230,170 @@ function runRenderMaster(compId, projectDir, flags) {
     return 0;
   }
 
-  fs.mkdirSync(path.dirname(outPath), { recursive: true });
-  if (manifest) {
-    fs.writeFileSync(path.join(path.dirname(outPath), 'render_manifest.json'), JSON.stringify(sanitizeRenderManifest(manifest), null, 2) + '\n', 'utf8');
-  }
+  const finalOutPath = outPath;
+  const tmpOutPath = path.join(path.dirname(finalOutPath), `.tmp_${path.basename(finalOutPath)}.${process.pid}.mp4`);
+  fs.mkdirSync(path.dirname(finalOutPath), { recursive: true });
+  args[3] = tmpOutPath;
   const localRemotionCli = resolveRemotionCli(projectDir);
   const { spawnArgs, cleanup } = prepareSpawnArgsWithTempPropsFile(args);
-  try {
-    if (localRemotionCli) {
-      execFileSync(process.execPath, [localRemotionCli, ...spawnArgs], { cwd: projectDir, stdio: 'inherit' });
-    } else {
-      const npxBin = process.platform === 'win32' ? 'npx.cmd' : 'npx';
-      execFileSync(npxBin, ['remotion', ...spawnArgs], { cwd: projectDir, stdio: 'inherit', shell: process.platform === 'win32' });
+  const hostTimeoutMs = resolveProcessTimeoutMs(flags, 2_700_000);
+  const masterRenderRunId = manifest ? crypto.randomUUID() : null;
+  const markMasterState = (status, sha256 = null) => {
+    if (!manifest) return;
+    writeMasterRenderStateEntry(finalOutPath, {
+      renderRunId: masterRenderRunId,
+      compId: manifest.compId,
+      entry: manifest.entry,
+      entryHash: manifest.entryHash,
+      width: manifest.width,
+      height: manifest.height,
+      fps: manifest.fps,
+      durationInFrames: manifest.durationInFrames,
+      propsHash: manifest.propsHash,
+      assetHash: manifest.assetHash,
+      status,
+      sha256,
+    });
+  };
+  installProcessCleanupHandlers();
+  activeTempFiles.add(tmpOutPath);
+  return (async () => {
+    markMasterState('in_progress');
+    try {
+      try {
+        await runRemotionInheritAsync(localRemotionCli, spawnArgs, projectDir, hostTimeoutMs);
+      } finally {
+        cleanup();
+      }
+      const tmpStat = fs.statSync(tmpOutPath, { throwIfNoEntry: false });
+      if (!tmpStat || !tmpStat.isFile() || tmpStat.size <= 0) {
+        fs.rmSync(tmpOutPath, { force: true });
+        markMasterState('failed');
+        console.error(`[FAIL] Master render exited 0 without producing a non-empty output file: ${finalOutPath}`);
+        return 1;
+      }
+      const ffprobe = resolveFfprobeBin(projectDir, flags);
+      if (!ffprobe) {
+        fs.rmSync(tmpOutPath, { force: true });
+        markMasterState('failed');
+        console.error('[FAIL] Master render output verification requires ffprobe (existing output preserved).');
+        return 1;
+      }
+      let outProbe;
+      try {
+        outProbe = probeSegmentMedia(ffprobe, tmpOutPath, true);
+      } catch (err) {
+        fs.rmSync(tmpOutPath, { force: true });
+        markMasterState('failed');
+        console.error(`[FAIL] Master output ffprobe verification failed: ${err?.message || err}`);
+        return 1;
+      }
+      if (!outProbe.video || !(outProbe.video.width > 0) || !(outProbe.video.height > 0)) {
+        fs.rmSync(tmpOutPath, { force: true });
+        markMasterState('failed');
+        console.error('[FAIL] Master output has no valid video stream');
+        return 1;
+      }
+      if (outProbe.decodeError) {
+        fs.rmSync(tmpOutPath, { force: true });
+        markMasterState('failed');
+        console.error(`[FAIL] Master output decode error: ${outProbe.decodeError.split(/\r?\n/)[0]}`);
+        return 1;
+      }
+      if (!Number.isFinite(outProbe.frames) || outProbe.frames <= 0) {
+        fs.rmSync(tmpOutPath, { force: true });
+        markMasterState('failed');
+        console.error(`[FAIL] Master output decoded zero video frames (${outProbe.frames ?? 0})`);
+        return 1;
+      }
+      if (Number.isFinite(outProbe.containerFrames) && outProbe.containerFrames > 0 && outProbe.frames !== outProbe.containerFrames) {
+        fs.rmSync(tmpOutPath, { force: true });
+        markMasterState('failed');
+        console.error(`[FAIL] Master output truncated/corrupted: decoded ${outProbe.frames} frames != container ${outProbe.containerFrames}`);
+        return 1;
+      }
+      const outFps = outProbe.video.fps;
+      if (Number.isFinite(outFps) && outFps > 0) {
+        const outDecodedDur = outProbe.frames / outFps;
+        const outDurTol = Math.max(0.15, 3 / outFps);
+        const outShortTol = Math.max(0.08, 2 / outFps);
+        const refVideoDur = Number.isFinite(outProbe.video.duration) && outProbe.video.duration > 0
+          ? outProbe.video.duration
+          : outDecodedDur;
+        if (Math.abs(outDecodedDur - refVideoDur) > outDurTol) {
+          fs.rmSync(tmpOutPath, { force: true });
+          markMasterState('failed');
+          console.error(`[FAIL] Master output decoded duration mismatch: ${outDecodedDur.toFixed(3)}s vs stream ${refVideoDur.toFixed(3)}s`);
+          return 1;
+        }
+        if (Number.isFinite(outProbe.formatDuration) && outProbe.formatDuration > 0 && Math.abs(outDecodedDur - outProbe.formatDuration) > outDurTol) {
+          fs.rmSync(tmpOutPath, { force: true });
+          markMasterState('failed');
+          console.error(`[FAIL] Master output container duration mismatch: decoded ${outDecodedDur.toFixed(3)}s vs container ${outProbe.formatDuration.toFixed(3)}s`);
+          return 1;
+        }
+        if (outProbe.audio || (Array.isArray(outProbe.audioStreams) && outProbe.audioStreams.length > 0)) {
+          const audioTimingChk = validateMediaAudioStreamsTiming(ffprobe, tmpOutPath, outProbe, {
+            expectedVideoDurSec: refVideoDur,
+            fps: outFps,
+            allowShortAudio: Boolean(flags['allow-short-audio']),
+            allowAudioOffset: Boolean(flags['allow-audio-offset']),
+            label: 'Master output',
+          });
+          if (!audioTimingChk.ok) {
+            fs.rmSync(tmpOutPath, { force: true });
+            markMasterState('failed');
+            console.error(`[FAIL] ${audioTimingChk.error}`);
+            return 1;
+          }
+        }
+      }
+      if (manifest) {
+        if (outProbe.video.width !== manifest.width || outProbe.video.height !== manifest.height) {
+          fs.rmSync(tmpOutPath, { force: true });
+          markMasterState('failed');
+          console.error(
+            `[FAIL] Master output dimensions mismatch: expected ${manifest.width}x${manifest.height}, found ${outProbe.video.width}x${outProbe.video.height}`
+          );
+          return 1;
+        }
+        if (outProbe.frames !== manifest.durationInFrames) {
+          fs.rmSync(tmpOutPath, { force: true });
+          markMasterState('failed');
+          console.error(`[FAIL] Master output frame count mismatch: expected ${manifest.durationInFrames}, found ${outProbe.frames}`);
+          return 1;
+        }
+        if (!Number.isFinite(outProbe.video?.fps) || Math.abs(outProbe.video.fps - manifest.fps) > 0.01) {
+          fs.rmSync(tmpOutPath, { force: true });
+          markMasterState('failed');
+          console.error(`[FAIL] Master output fps mismatch: expected ${manifest.fps}, found ${outProbe.video?.fps ?? 'unknown'}`);
+          return 1;
+        }
+        const expectedVideoSec = manifest.durationInFrames / manifest.fps;
+        const videoDurTol = Math.max(0.05, 1.5 / manifest.fps);
+        if (!Number.isFinite(outProbe.video?.duration) || Math.abs(outProbe.video.duration - expectedVideoSec) > videoDurTol) {
+          fs.rmSync(tmpOutPath, { force: true });
+          markMasterState('failed');
+          console.error(`[FAIL] Master output duration mismatch: expected ${expectedVideoSec.toFixed(3)}s, found ${outProbe.video?.duration ?? 'missing'}s`);
+          return 1;
+        }
+      }
+      fs.renameSync(tmpOutPath, finalOutPath);
+      markMasterState('completed', sha256File(finalOutPath));
+      if (manifest) {
+        fs.writeFileSync(path.join(path.dirname(finalOutPath), 'render_manifest.json'), JSON.stringify(sanitizeRenderManifest(manifest), null, 2) + '\n', 'utf8');
+      }
+      console.log('MASTER_RENDER_OK=1');
+      return 0;
+    } catch (err) {
+      fs.rmSync(tmpOutPath, { force: true });
+      markMasterState('failed');
+      throw err;
+    } finally {
+      fs.rmSync(tmpOutPath, { force: true });
+      activeTempFiles.delete(tmpOutPath);
     }
-  } finally {
-    cleanup();
-  }
-  if (manifest) {
-    const ffprobe = findBin(projectDir, 'ffprobe');
-    if (ffprobe && fs.existsSync(outPath)) {
-      const outProbe = probeSegmentMedia(ffprobe, outPath, true);
-      if (outProbe.frames !== manifest.durationInFrames) {
-        console.error(`[FAIL] Master output frame count mismatch: expected ${manifest.durationInFrames}, found ${outProbe.frames}`);
-        return 1;
-      }
-      if (!Number.isFinite(outProbe.video?.fps) || Math.abs(outProbe.video.fps - manifest.fps) > 0.05) {
-        console.error(`[FAIL] Master output fps mismatch: expected ${manifest.fps}, found ${outProbe.video?.fps ?? 'unknown'}`);
-        return 1;
-      }
-      const expectedVideoSec = manifest.durationInFrames / manifest.fps;
-      const videoDurTol = Math.max(0.05, 1.5 / manifest.fps);
-      if (!Number.isFinite(outProbe.video?.duration) || Math.abs(outProbe.video.duration - expectedVideoSec) > videoDurTol) {
-        console.error(`[FAIL] Master output duration mismatch: expected ${expectedVideoSec.toFixed(3)}s, found ${outProbe.video?.duration ?? 'missing'}s`);
-        return 1;
-      }
-    }
-  }
-  console.log('MASTER_RENDER_OK=1');
-  return 0;
+  })();
 }
 
 function sceneChoiceSliceKey(propsObj, sid) {
@@ -4751,7 +9413,7 @@ function runChoiceCommand(subCmd, arg, projectDir, flags) {
   const baseDefaults = timeline.defaultProps || {};
   const loaded = loadProjectChoices(projectDir);
   let state = loaded || {
-    version: '3.16.1',
+    version: resolveRuntimePluginVersion(),
     revision: 0,
     current: {},
     history: [],
@@ -4821,7 +9483,9 @@ function runChoiceCommand(subCmd, arg, projectDir, flags) {
         }
       }
     }
-    state.version = '3.16.1';
+    state.version = resolveRuntimePluginVersion();
+    delete state.rollbackCursor;
+    delete state.sceneRollbackCursors;
     state.current = nextCur;
     state.revision = Number(state.revision || 0) + 1;
     state.updatedAtIso = new Date().toISOString();
@@ -4848,10 +9512,17 @@ function runChoiceCommand(subCmd, arg, projectDir, flags) {
         return 1;
       }
       const curKey = sceneChoiceSliceKey(state.current, targetScene);
+      const startIdx =
+        typeof state.sceneRollbackCursors?.[targetScene] === 'number'
+          ? state.sceneRollbackCursors[targetScene] - 1
+          : hist.length - 1;
       let matchedEntry = null;
-      for (let i = hist.length - 1; i >= 0; i--) {
+      let matchedIdx = -1;
+      for (let i = Math.min(startIdx, hist.length - 1); i >= 0; i--) {
+        if (hist[i]?.note === `rollback:${targetScene}`) continue;
         if (sceneChoiceSliceKey(hist[i]?.current, targetScene) !== curKey) {
           matchedEntry = hist[i];
+          matchedIdx = i;
           break;
         }
       }
@@ -4869,12 +9540,18 @@ function runChoiceCommand(subCmd, arg, projectDir, flags) {
       state.current.sceneOverrides = { ...(state.current.sceneOverrides || {}) };
       if (prevSo === undefined) delete state.current.sceneOverrides[targetScene];
       else state.current.sceneOverrides[targetScene] = JSON.parse(JSON.stringify(prevSo));
+      state.sceneRollbackCursors = { ...(state.sceneRollbackCursors || {}), [targetScene]: matchedIdx };
     } else {
       const curStr = JSON.stringify(state.current || {});
+      const startIdx =
+        typeof state.rollbackCursor === 'number' ? state.rollbackCursor - 1 : hist.length - 1;
       let matchedEntry = null;
-      for (let i = hist.length - 1; i >= 0; i--) {
+      let matchedIdx = -1;
+      for (let i = Math.min(startIdx, hist.length - 1); i >= 0; i--) {
+        if (hist[i]?.note === 'rollback:full') continue;
         if (JSON.stringify(hist[i]?.current || {}) !== curStr) {
           matchedEntry = hist[i];
+          matchedIdx = i;
           break;
         }
       }
@@ -4885,8 +9562,9 @@ function runChoiceCommand(subCmd, arg, projectDir, flags) {
       const preSnap = JSON.parse(JSON.stringify(state.current || {}));
       state.history = [...hist, { revision: state.revision, savedAtIso: new Date().toISOString(), note: 'rollback:full', current: preSnap }];
       state.current = JSON.parse(JSON.stringify(matchedEntry.current || {}));
+      state.rollbackCursor = matchedIdx;
     }
-    state.version = '3.16.1';
+    state.version = resolveRuntimePluginVersion();
     state.revision = Number(state.revision || 0) + 1;
     state.updatedAtIso = new Date().toISOString();
     saveProjectChoices(projectDir, state, { syncStudio: true });
@@ -4899,9 +9577,10 @@ function runChoiceCommand(subCmd, arg, projectDir, flags) {
   return 1;
 }
 
-function computePreviewMediaHash(entryName, compId, startFrame, endFrame, fps, scale, nthInt, manifest) {
+function computePreviewMediaHash(entryName, compId, startFrame, endFrame, fps, scale, nthInt, manifest, entryHash = manifest?.entryHash ?? null) {
   return crypto.createHash('sha256').update(JSON.stringify({
     entry: entryName,
+    entryHash: entryHash ?? null,
     compId,
     startFrame,
     endFrame,
@@ -4911,6 +9590,42 @@ function computePreviewMediaHash(entryName, compId, startFrame, endFrame, fps, s
     propsHash: manifest?.propsHash,
     assetHash: manifest?.assetHash,
   })).digest('hex').slice(0, 12);
+}
+
+function readVerifiedPreviewSidecar(mp4Abs) {
+  const metaPath = `${mp4Abs}.meta.json`;
+  if (!fs.statSync(metaPath, { throwIfNoEntry: false })?.isFile()) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(metaPath, 'utf8').replace(/^\uFEFF/, ''));
+    if (!isPlainJsonObject(parsed)) return null;
+    if (typeof parsed.sha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(parsed.sha256)) return null;
+    if (sha256File(mp4Abs) !== parsed.sha256.toLowerCase()) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function previewSidecarMatchesContext(meta, ctx) {
+  if (!meta) return false;
+  if (meta.compId !== ctx.compId) return false;
+  if (meta.entry !== ctx.entryName) return false;
+  if ((meta.entryHash ?? null) !== (ctx.entryHash ?? null)) return false;
+  if ((meta.assetHash ?? null) !== (ctx.manifest?.assetHash ?? null)) return false;
+  if ((meta.propsHash ?? null) !== (ctx.manifest?.propsHash ?? null)) return false;
+  if (!Number.isFinite(Number(meta.startSec)) || Math.abs(Number(meta.startSec) - ctx.displayStart) > 1e-4) return false;
+  if (!Number.isFinite(Number(meta.endSec)) || Math.abs(Number(meta.endSec) - ctx.displayEnd) > 1e-4) return false;
+  if (ctx.flags.fps !== undefined) {
+    const reqFps = Number(ctx.flags.fps);
+    if (!Number.isFinite(reqFps) || Math.abs(Number(meta.fps) - reqFps) > 1e-4) return false;
+  }
+  if (ctx.flags.scale !== undefined) {
+    if (Math.abs(Number(meta.scale) - ctx.scale) > 1e-6) return false;
+  }
+  if (ctx.flags['every-nth-frame'] !== undefined) {
+    if (Number(meta.everyNthFrame) !== ctx.nthInt) return false;
+  }
+  return true;
 }
 
 function findMatchingArchivedPreviewFile(projectDir, compId, manifest, startSec, endSec, flags = {}) {
@@ -4927,10 +9642,11 @@ function findMatchingArchivedPreviewFile(projectDir, compId, manifest, startSec,
   const startFrame = firstFrameAtOrAfter(startSec, fps);
   const endFrame = Math.min(manifest.lastFrame, firstFrameAtOrAfter(endSec, fps) - 1);
   if (startFrame > endFrame) return null;
-  const entryName = typeof flags.entry === 'string' ? flags.entry : 'src/index.ts';
-  const expectedHash = computePreviewMediaHash(entryName, compId, startFrame, endFrame, fps, scale, nthInt, manifest);
-  const prefix = `preview_${compId}_`;
-  const suffix = `_${expectedHash}.mp4`;
+  const entryInfo = resolveProjectEntryInfo(projectDir, flags);
+  const entryName = manifest?.entry || entryInfo.entryRel;
+  const entryHash = manifest?.entryHash ?? entryInfo.entryHash ?? null;
+  const displayStart = Number(startSec.toFixed(4));
+  const displayEnd = Number(endSec.toFixed(4));
   const dirEntries = [];
   for (const dir of searchDirs) {
     try {
@@ -4942,14 +9658,26 @@ function findMatchingArchivedPreviewFile(projectDir, compId, manifest, startSec,
     }
   }
   if (dirEntries.length === 0) return null;
-  const hit = dirEntries.find(({ name }) => name.startsWith(prefix) && name.endsWith(suffix));
-  if (hit) {
-    const abs = path.join(hit.dir, hit.name);
-    if (fs.statSync(abs, { throwIfNoEntry: false })?.isFile()) return abs;
+
+  const ctx = { compId, entryName, entryHash, manifest, displayStart, displayEnd, flags, scale, nthInt };
+  const prefix = `preview_${compId}_`;
+  const nthCandidates = flags['every-nth-frame'] !== undefined ? [nthInt] : [nthInt, nthInt === 2 ? 1 : 2];
+  for (const candNth of nthCandidates) {
+    const expectedHash = computePreviewMediaHash(entryName, compId, startFrame, endFrame, fps, scale, candNth, manifest, entryHash);
+    const suffix = `_${expectedHash}.mp4`;
+    const hit = dirEntries.find(({ name }) => name.startsWith(prefix) && name.endsWith(suffix));
+    if (hit) {
+      const abs = path.join(hit.dir, hit.name);
+      if (fs.statSync(abs, { throwIfNoEntry: false })?.isFile()) {
+        const metaExists = fs.statSync(`${abs}.meta.json`, { throwIfNoEntry: false })?.isFile();
+        if (!metaExists) return abs;
+        const sidecar = readVerifiedPreviewSidecar(abs);
+        if (previewSidecarMatchesContext(sidecar, { ...ctx, nthInt: candNth })) return abs;
+      }
+    }
   }
-  if (!flags['preview-file'] && flags.fps === undefined) {
-    const displayStart = Number(startSec.toFixed(4));
-    const displayEnd = Number(endSec.toFixed(4));
+
+  if (!flags['preview-file']) {
     const escComp = compId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const escRange = `${displayStart}s_${displayEnd}s`.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const rangeRe = new RegExp(`^preview_${escComp}_(?:.+_)?${escRange}_[0-9a-f]{8,16}\\.mp4$`);
@@ -4958,7 +9686,10 @@ function findMatchingArchivedPreviewFile(projectDir, compId, manifest, startSec,
       .map(({ dir, name }) => {
         const abs = path.join(dir, name);
         const st = fs.statSync(abs, { throwIfNoEntry: false });
-        return st?.isFile() ? { abs, mtimeMs: st.mtimeMs } : null;
+        if (!st?.isFile()) return null;
+        const sidecar = readVerifiedPreviewSidecar(abs);
+        if (!previewSidecarMatchesContext(sidecar, ctx)) return null;
+        return { abs, mtimeMs: st.mtimeMs };
       })
       .filter(Boolean)
       .sort((a, b) => (b.mtimeMs - a.mtimeMs) || a.abs.localeCompare(b.abs));
@@ -4968,6 +9699,13 @@ function findMatchingArchivedPreviewFile(projectDir, compId, manifest, startSec,
 }
 
 function replayFeedback(projectDir, flags, savedChoices) {
+  for (const k of ['comp', 'entry', 'out', 'props', 'ffmpeg-bin', 'ffprobe-bin']) {
+    const chk = validateNonEmptyStringFlag(flags, k);
+    if (!chk.ok) {
+      console.error(`[FAIL] ${chk.error}`);
+      return 1;
+    }
+  }
   const number = typeof flags.replay === 'string' && /^[1-9][0-9]*$/.test(flags.replay)
     ? Number(flags.replay)
     : NaN;
@@ -4985,8 +9723,11 @@ function replayFeedback(projectDir, flags, savedChoices) {
 
   const compId = entry.compId ?? (typeof flags.comp === 'string' ? flags.comp : 'MainComposition');
   const previewFlags = {};
-  for (const key of ['out', 'dry-run', 'scale', 'every-nth-frame', 'fps', 'entry', 'concurrency', 'port', 'timeout']) {
+  for (const key of ['out', 'dry-run', 'scale', 'every-nth-frame', 'fps', 'gl', 'entry', 'concurrency', 'port', 'timeout']) {
     if (flags[key] !== undefined) previewFlags[key] = flags[key];
+  }
+  if (previewFlags.entry === undefined && typeof entry.entry === 'string' && entry.entry.trim().length > 0) {
+    previewFlags.entry = entry.entry;
   }
   if (flags.scale === undefined && entry.previewScale !== undefined) {
     previewFlags.scale = entry.previewScale;
@@ -5040,13 +9781,35 @@ function replayFeedback(projectDir, flags, savedChoices) {
 
   let validArchivedAbs = null;
   if (typeof entry.previewFile === 'string' && entry.previewFile.trim().length > 0) {
-    const candidateAbs = path.resolve(projectDir, entry.previewFile);
-    if (fs.statSync(candidateAbs, { throwIfNoEntry: false })?.isFile()) {
-      const actualSha = sha256File(candidateAbs);
-      if (!entry.previewFileSha256 || actualSha === entry.previewFileSha256) {
-        validArchivedAbs = candidateAbs;
+    const resProj = path.resolve(projectDir);
+    const candidateAbs = path.resolve(resProj, entry.previewFile.trim());
+    const relCand = path.relative(resProj, candidateAbs);
+    const segs = relCand.split(/[\\/]/).filter(Boolean);
+    const lexicallyContained =
+      relCand !== '' &&
+      relCand !== '..' &&
+      !relCand.startsWith(`..${path.sep}`) &&
+      !path.isAbsolute(relCand) &&
+      !segs.some((p) => p === '.git' || p.toLowerCase() === 'node_modules');
+    if (!lexicallyContained) {
+      console.error(`[FAIL] Archived previewFile must be inside project directory: ${entry.previewFile}`);
+      return 1;
+    }
+    const candLstat = fs.lstatSync(candidateAbs, { throwIfNoEntry: false });
+    if (candLstat) {
+      if (!isAssetContainedInProjectDir(resProj, candidateAbs)) {
+        console.error(`[FAIL] Archived previewFile resolves outside project directory: ${entry.previewFile}`);
+        return 1;
+      }
+      if (fs.statSync(candidateAbs, { throwIfNoEntry: false })?.isFile()) {
+        const actualSha = sha256File(candidateAbs);
+        if (!entry.previewFileSha256 || actualSha === entry.previewFileSha256) {
+          validArchivedAbs = candidateAbs;
+        } else {
+          console.warn(`[WARN] Archived preview media hash mismatch (${toSafeReportPath(candidateAbs, projectDir)}); will re-render preview.`);
+        }
       } else {
-        console.warn(`[WARN] Archived preview media hash mismatch (${toSafeReportPath(candidateAbs, projectDir)}); will re-render preview.`);
+        console.warn(`[WARN] Archived preview media missing (${entry.previewFile}); will re-render preview.`);
       }
     } else {
       console.warn(`[WARN] Archived preview media missing (${entry.previewFile}); will re-render preview.`);
@@ -5055,11 +9818,24 @@ function replayFeedback(projectDir, flags, savedChoices) {
   if (validArchivedAbs) {
     const safeArchived = toSafeReportPath(validArchivedAbs, projectDir);
     console.log(`FEEDBACK_REPLAY_ARCHIVED_MEDIA=${safeArchived}`);
-    const hasCustomRenderParams = flags.fps !== undefined || flags.scale !== undefined || flags['every-nth-frame'] !== undefined;
+    const requestedEntryDiffers =
+      typeof flags.entry === 'string' &&
+      flags.entry.trim().length > 0 &&
+      (!entry.entry || resolveProjectEntryInfo(projectDir, { entry: flags.entry }).entryRel !== entry.entry);
+    const hasCustomRenderParams =
+      flags.fps !== undefined ||
+      flags.scale !== undefined ||
+      flags['every-nth-frame'] !== undefined ||
+      requestedEntryDiffers;
     if (!flags['dry-run'] && !hasCustomRenderParams) {
       let targetOut = validArchivedAbs;
       if (typeof flags.out === 'string' && flags.out.trim().length > 0) {
         targetOut = path.resolve(flags.out.trim());
+        const safeReplayOut = assertSafeProjectOutputPath(projectDir, targetOut, 'feedback --replay --out', { requireVideoExt: true });
+        if (!safeReplayOut.ok) {
+          console.error(`[FAIL] ${safeReplayOut.error}`);
+          return 1;
+        }
         if (normalizeFsPathCompare(targetOut) !== normalizeFsPathCompare(validArchivedAbs)) {
           fs.mkdirSync(path.dirname(targetOut), { recursive: true });
           fs.copyFileSync(validArchivedAbs, targetOut);
@@ -5079,14 +9855,21 @@ function runFeedbackCommand(projectDir, flags) {
   const savedChoices = loadProjectChoices(projectDir);
   if (flags.replay !== undefined) return replayFeedback(projectDir, flags, savedChoices);
 
-  const compId = typeof flags.comp === 'string' ? flags.comp : 'MainComposition';
+  for (const k of ['comp', 'entry', 'props', 'note', 'preview-file', 'ffmpeg-bin', 'ffprobe-bin']) {
+    const chk = validateNonEmptyStringFlag(flags, k);
+    if (!chk.ok) {
+      console.error(`[FAIL] ${chk.error}`);
+      return 1;
+    }
+  }
+  const compId = typeof flags.comp === 'string' ? flags.comp.trim() : 'MainComposition';
   const manifest = resolveRenderManifest(projectDir, compId, flags, { savedChoices });
   if (!manifest) {
     console.error(`[FAIL] Missing src/data/timeline.ts in ${projectDir}`);
     return 1;
   }
   const atRaw = flags.at;
-  const note = typeof flags.note === 'string' ? flags.note : '';
+  const note = typeof flags.note === 'string' ? flags.note.trim() : '';
   const sec = parseTimecodeToSecNode(atRaw);
   if (sec === null || !note) {
     console.error('Usage: node qa-gate-runner.mjs feedback --at <00:14|14.5> --note "<反馈原话>" [--comp MainComposition] [--project <dir>]');
@@ -5105,6 +9888,10 @@ function runFeedbackCommand(projectDir, flags) {
     console.error(`[FAIL] Specified --preview-file not found: ${explicitPreviewFile}`);
     return 1;
   }
+  if (explicitPreviewFile && !isAssetContainedInProjectDir(projectDir, explicitPreviewFile)) {
+    console.error(`[FAIL] Specified --preview-file must be inside project directory: ${flags['preview-file']}`);
+    return 1;
+  }
   const clamped = Math.min(manifest.totalDurationSec, Math.max(0, sec));
   const hasCredit = manifest.showCredit && manifest.effectiveCreditDurationSec > 0;
   const inCredit = hasCredit && clamped >= manifest.contentDurationSec;
@@ -5114,7 +9901,7 @@ function runFeedbackCommand(projectDir, flags) {
     return clamped >= scene.startSec && (clamped < scene.endSec || atLastSceneEnd);
   });
   const sceneId = inCredit ? 'credit' : (manifest.scenes[sceneIndex]?.id ?? null);
-  const requestedPad = flags.pad === undefined ? 1.5 : typeof flags.pad === 'string' ? Number(flags.pad) : NaN;
+  const requestedPad = flags.pad === undefined ? 1.5 : parseStrictFiniteFlag(flags.pad);
   if (!Number.isFinite(requestedPad) || requestedPad < 0) {
     console.error('[FAIL] Feedback --pad must be a non-negative number.');
     return 1;
@@ -5125,7 +9912,7 @@ function runFeedbackCommand(projectDir, flags) {
   const tc = formatReviewTimecodeNode(clamped);
 
   const state = savedChoices || {
-    version: '3.16.1',
+    version: resolveRuntimePluginVersion(),
     revision: 0,
     current: {},
     history: [],
@@ -5145,12 +9932,20 @@ function runFeedbackCommand(projectDir, flags) {
     : null;
   const previewFileSha256 = archivedPreviewAbs ? sha256File(archivedPreviewAbs) : null;
   let recordedPreviewFps = manifest.fps;
-  const rawScale = flags.scale !== undefined ? Number(flags.scale) : NaN;
-  const rawEveryNth = flags['every-nth-frame'] !== undefined ? Number(flags['every-nth-frame']) : NaN;
+  const rawScale = flags.scale !== undefined ? parseStrictFiniteFlag(flags.scale) : NaN;
+  if (flags.scale !== undefined && (!Number.isFinite(rawScale) || rawScale <= 0)) {
+    console.error(`[FAIL] Invalid --scale '${flags.scale}': expected a positive finite number.`);
+    return 1;
+  }
+  const rawEveryNth = flags['every-nth-frame'] !== undefined ? parseStrictFiniteFlag(flags['every-nth-frame']) : NaN;
+  if (flags['every-nth-frame'] !== undefined && (!Number.isFinite(rawEveryNth) || rawEveryNth < 1)) {
+    console.error(`[FAIL] Invalid --every-nth-frame '${flags['every-nth-frame']}': expected a finite number >= 1.`);
+    return 1;
+  }
   const recordedScale = Number.isFinite(rawScale) && rawScale > 0 ? rawScale : undefined;
   let recordedEveryNth = Number.isFinite(rawEveryNth) && rawEveryNth >= 1 ? Math.max(1, Math.round(rawEveryNth)) : undefined;
   if (archivedPreviewAbs) {
-    const ffprobe = findBin(projectDir, 'ffprobe');
+    const ffprobe = resolveFfprobeBin(projectDir, flags);
     if (ffprobe) {
       try {
         const probed = probeSegmentMedia(ffprobe, archivedPreviewAbs, true);
@@ -5173,6 +9968,8 @@ function runFeedbackCommand(projectDir, flags) {
     revision: `R${state.revision || 0}`,
     timecode: tc,
     compId,
+    entry: manifest.entry,
+    ...(manifest.entryHash ? { entryHash: manifest.entryHash } : {}),
     previewFps: recordedPreviewFps,
     ...(recordedScale !== undefined ? { previewScale: recordedScale } : {}),
     ...(recordedEveryNth !== undefined ? { previewEveryNthFrame: recordedEveryNth } : {}),
@@ -5213,21 +10010,199 @@ function framesToSmpteNode(frames, fps) {
   return `${String(Math.floor(totalMin / 60)).padStart(2, '0')}:${String(totalMin % 60).padStart(2, '0')}:${String(ss).padStart(2, '0')}:${String(ff).padStart(2, '0')}`;
 }
 
-function probeNleMediaFile(ffprobe, absFile, expectedKind) {
+function verifyWavBinaryIntegrityNode(absFile) {
+  let fd;
   try {
-    const out = execFileSync(
-      ffprobe,
-      [
-        '-v', 'error',
-        '-show_entries', 'stream=index,codec_type,width,height,r_frame_rate,avg_frame_rate,nb_frames,duration:format=duration',
-        '-of', 'json',
-        absFile,
-      ],
-      { encoding: 'utf8' }
-    );
-    const parsed = JSON.parse(out || '{}');
+    fd = fs.openSync(absFile, 'r');
+    const fileSize = fs.fstatSync(fd).size;
+    if (fileSize < 44) return { ok: false, error: 'corrupt/too-short WAV file' };
+    const hdr = Buffer.allocUnsafe(12);
+    if (fs.readSync(fd, hdr, 0, 12, 0) !== 12 ||
+        hdr.toString('ascii', 0, 4) !== 'RIFF' ||
+        hdr.toString('ascii', 8, 12) !== 'WAVE') {
+      return { ok: false, error: 'invalid RIFF/WAVE header' };
+    }
+    const riffDeclaredSize = hdr.readUInt32LE(4) + 8;
+    if (riffDeclaredSize > fileSize) {
+      return { ok: false, error: `truncated RIFF WAV container (declared ${riffDeclaredSize} > actual ${fileSize})` };
+    }
+    const limit = Math.min(fileSize, riffDeclaredSize);
+    let pos = 12;
+    let fmt = null;
+    let dataSize = null;
+    const chunkHdr = Buffer.allocUnsafe(8);
+    while (pos + 8 <= limit) {
+      if (fs.readSync(fd, chunkHdr, 0, 8, pos) !== 8) break;
+      const tag = chunkHdr.toString('ascii', 0, 4);
+      const size = chunkHdr.readUInt32LE(4);
+      const start = pos + 8;
+      const end = start + size;
+      if (end > limit) {
+        return { ok: false, error: `truncated WAV '${tag}' chunk (declared end ${end} > limit ${limit})` };
+      }
+      if (tag === 'fmt ') {
+        if (fmt) return { ok: false, error: 'duplicate WAV fmt chunk' };
+        if (size < 16 || size === 17) return { ok: false, error: `invalid WAV fmt chunk size (${size})` };
+        const readLen = size >= 40 ? 40 : (size >= 18 ? 18 : 16);
+        const fmtBuf = Buffer.allocUnsafe(readLen);
+        if (fs.readSync(fd, fmtBuf, 0, readLen, start) !== readLen) return { ok: false, error: 'unreadable WAV fmt chunk' };
+        const rawFmt = fmtBuf.readUInt16LE(0);
+        const channels = fmtBuf.readUInt16LE(2);
+        const sampleRate = fmtBuf.readUInt32LE(4);
+        const byteRate = fmtBuf.readUInt32LE(8);
+        const blockAlign = fmtBuf.readUInt16LE(12);
+        const bitsPerSample = fmtBuf.readUInt16LE(14);
+        let effFmt = rawFmt;
+        if (rawFmt === 0xfffe) {
+          if (size < 40) return { ok: false, error: 'invalid WAVE_FORMAT_EXTENSIBLE fmt chunk' };
+          const cbSize = fmtBuf.readUInt16LE(16);
+          if (cbSize < 22 || 18 + cbSize > size) {
+            return { ok: false, error: `invalid WAVE_FORMAT_EXTENSIBLE cbSize (${cbSize}) for fmt chunk size ${size}` };
+          }
+          const validBitsExt = fmtBuf.readUInt16LE(18);
+          if (validBitsExt === 0 || validBitsExt > bitsPerSample) {
+            return { ok: false, error: `invalid WAVE_FORMAT_EXTENSIBLE wValidBitsPerSample (${validBitsExt}) for bitsPerSample (${bitsPerSample})` };
+          }
+          effFmt = fmtBuf.readUInt16LE(24);
+          if (fmtBuf.subarray(26, 40).toString('hex') !== '000000001000800000aa00389b71') {
+            return { ok: false, error: 'unsupported WAVE_FORMAT_EXTENSIBLE SubFormat GUID' };
+          }
+        } else if (size >= 18) {
+          const extCbSize = fmtBuf.readUInt16LE(16);
+          if (18 + extCbSize > size) {
+            return { ok: false, error: `invalid WAV fmt cbSize (${extCbSize}) for fmt chunk size ${size}` };
+          }
+        }
+        const validBits = effFmt === 1
+          ? [8, 16, 24, 32].includes(bitsPerSample)
+          : effFmt === 3
+            ? [32, 64].includes(bitsPerSample)
+            : false;
+        const expectedBlockAlign = channels * Math.floor(bitsPerSample / 8);
+        const expectedByteRate = sampleRate * expectedBlockAlign;
+        if (!validBits || channels <= 0 || sampleRate <= 0 || expectedBlockAlign <= 0 ||
+            blockAlign !== expectedBlockAlign || byteRate !== expectedByteRate) {
+          return { ok: false, error: `invalid WAV blockAlign (${blockAlign}) / byteRate (${byteRate}) or unsupported format` };
+        }
+        fmt = { blockAlign: expectedBlockAlign };
+      } else if (tag === 'data') {
+        if (dataSize !== null) return { ok: false, error: 'duplicate WAV data chunk' };
+        dataSize = size;
+      }
+      pos = end + (size % 2);
+    }
+    if (pos !== limit) {
+      return { ok: false, error: `trailing truncated WAV chunk header or unframed bytes at offset ${pos}/${limit}` };
+    }
+    if (!fmt || dataSize === null || dataSize < fmt.blockAlign || (dataSize % fmt.blockAlign) !== 0) {
+      return { ok: false, error: 'missing or frame-misaligned WAV data chunk' };
+    }
+    return { ok: true, error: null };
+  } catch (err) {
+    return { ok: false, error: `unreadable WAV (${err?.message || 'IO failure'})` };
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+function probeVideoVfrTimestamps(ffprobe, absFile, videoStreamIndex = null) {
+  const parseTsLines = (rawOut) => {
+    const out = [];
+    for (const line of String(rawOut || '').split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const cols = trimmed.split(',').map((c) => c.trim());
+      let val = NaN;
+      for (const col of cols) {
+        if (!col || col.toUpperCase() === 'N/A') continue;
+        const n = Number(col);
+        if (Number.isFinite(n)) {
+          val = n;
+          break;
+        }
+      }
+      if (Number.isFinite(val)) out.push(val);
+    }
+    return out;
+  };
+  const selectSpec = Number.isInteger(videoStreamIndex) && videoStreamIndex >= 0 ? String(videoStreamIndex) : 'v:0';
+  const pktRes = spawnSync(
+    ffprobe,
+    ['-v', 'error', '-select_streams', selectSpec, '-show_entries', 'packet=pts_time,dts_time', '-of', 'csv=p=0', absFile],
+    { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }
+  );
+  if (!pktRes.error && pktRes.status === 0) {
+    const ts = parseTsLines(pktRes.stdout);
+    if (ts.length >= 2) return ts;
+  }
+  const frmRes = spawnSync(
+    ffprobe,
+    ['-v', 'error', '-select_streams', selectSpec, '-show_entries', 'frame=best_effort_timestamp_time,pkt_dts_time', '-of', 'csv=p=0', absFile],
+    { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }
+  );
+  if (!frmRes.error && frmRes.status === 0) {
+    const ts = parseTsLines(frmRes.stdout);
+    if (ts.length >= 2) return ts;
+  }
+  return null;
+}
+
+function detectVideoVfrDrift(ffprobe, absFile, fps, decodedFrames, videoStreamIndex = null) {
+  if (!(Number.isFinite(fps) && fps > 0) || !(Number.isFinite(decodedFrames) && decodedFrames >= 2) || !ffprobe) {
+    return { measured: false, isVfr: null, maxDriftSec: null, maxDriftIdx: null, tolSec: null, timestampSpanSec: null };
+  }
+  const rawTs = probeVideoVfrTimestamps(ffprobe, absFile, videoStreamIndex);
+  if (!rawTs || rawTs.length < 2) {
+    return { measured: false, isVfr: null, maxDriftSec: null, maxDriftIdx: null, tolSec: null, timestampSpanSec: null };
+  }
+  const sortedTs = [...rawTs].sort((a, b) => a - b);
+  const t0 = sortedTs[0];
+  const vfrTolSec = Math.max(0.45 / fps, 0.015);
+  let maxDriftSec = 0;
+  let maxDriftIdx = 0;
+  for (let fi = 0; fi < sortedTs.length; fi++) {
+    const expectedT = t0 + fi / fps;
+    const drift = Math.abs(sortedTs[fi] - expectedT);
+    if (drift > maxDriftSec) {
+      maxDriftSec = drift;
+      maxDriftIdx = fi;
+    }
+  }
+  const lastDelta = sortedTs[sortedTs.length - 1] - sortedTs[sortedTs.length - 2];
+  const avgStep = (sortedTs[sortedTs.length - 1] - t0) / Math.max(1, sortedTs.length - 1);
+  const tailDur = Number.isFinite(lastDelta) && lastDelta > 0
+    ? lastDelta
+    : (Number.isFinite(avgStep) && avgStep > 0 ? avgStep : 1 / fps);
+  const timestampSpanSec = (sortedTs[sortedTs.length - 1] - t0) + tailDur;
+  return {
+    measured: true,
+    isVfr: maxDriftSec > vfrTolSec,
+    maxDriftSec,
+    maxDriftIdx,
+    tolSec: vfrTolSec,
+    timestampSpanSec,
+  };
+}
+
+function probeNleMediaFile(ffprobe, absFile, expectedKind, { countFrames = expectedKind === 'video', allowShortAudio = false, allowAudioOffset = false } = {}) {
+  try {
+    const args = [
+      '-v', 'error',
+      '-show_entries', 'stream=index,codec_type,width,height,r_frame_rate,avg_frame_rate,nb_frames,nb_read_frames,duration,start_time,start_pts,time_base,sample_rate,channels:stream_disposition=attached_pic:stream_tags=rotate,DURATION:stream_side_data=side_data_type,rotation:format=duration',
+      '-of', 'json',
+    ];
+    if (expectedKind === 'video' && countFrames) {
+      args.push('-count_frames');
+    }
+    const res = spawnSync(ffprobe, [...args, absFile], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+    if (res.error || res.status !== 0) {
+      const errMsg = res.error ? res.error.message : (String(res.stderr || '').trim() || `exit ${res.status}`);
+      return { ok: false, error: `ffprobe unreadable media (${errMsg})` };
+    }
+    const parsed = JSON.parse(res.stdout || '{}');
     const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
     const fmtDur = Number(parsed.format?.duration);
+    const ffprobeErr = String(res.stderr || '').trim();
     const parseRate = (raw) => {
       if (typeof raw !== 'string') return 0;
       const m = raw.trim().match(/^(\d+(?:\.\d+)?)\/(\d+(?:\.\d+)?)$/);
@@ -5239,40 +10214,845 @@ function probeNleMediaFile(ffprobe, absFile, expectedKind) {
       return Number.isFinite(v) && v > 0 ? v : 0;
     };
     if (expectedKind === 'video') {
-      const vs = streams.find((st) => st.codec_type === 'video');
-      if (!vs || !(Number(vs.width) > 0) || !(Number(vs.height) > 0)) {
+      const vs = selectPrimaryVideoStream(streams);
+      const disp = vs ? resolveDisplayDimensions(vs) : null;
+      if (!vs || !(disp.width > 0) || !(disp.height > 0)) {
         return { ok: false, error: 'missing valid video stream' };
+      }
+      if (ffprobeErr) {
+        return { ok: false, error: `corrupt video stream (${ffprobeErr.split(/\r?\n/)[0]})` };
       }
       const fps = parseRate(vs.avg_frame_rate) || parseRate(vs.r_frame_rate);
       if (!(fps > 0)) {
         return { ok: false, error: 'indeterminate video frame rate' };
       }
-      const sDur = Number(vs.duration);
+      const sDur = parseStreamDurationMeta(vs);
       const durationSec = Number.isFinite(sDur) && sDur > 0 ? sDur : fmtDur;
       if (!(Number.isFinite(durationSec) && durationSec > 0)) {
         return { ok: false, error: 'missing video duration' };
       }
       const nbFrames = Number(vs.nb_frames);
-      const actualFrames = Number.isFinite(nbFrames) && nbFrames > 0 ? Math.round(nbFrames) : Math.max(1, Math.round(durationSec * fps));
-      return { ok: true, fps, durationSec, actualFrames };
+      let actualFrames;
+      if (countFrames) {
+        const nbReadFrames = Number(vs.nb_read_frames);
+        if (!Number.isFinite(nbReadFrames) || nbReadFrames <= 0) {
+          return { ok: false, error: `corrupt/empty video stream (decoded ${vs.nb_read_frames ?? 0} frames)` };
+        }
+        if (Number.isFinite(nbFrames) && nbFrames > 0 && nbReadFrames < nbFrames) {
+          return {
+            ok: false,
+            error: `corrupt/truncated video stream (decoded ${Math.round(nbReadFrames)} < container ${Math.round(nbFrames)} frames)`,
+          };
+        }
+        actualFrames = Math.round(nbReadFrames);
+        const decodedDur = actualFrames / fps;
+        const durTol = Math.max(0.15, 3 / fps);
+        if (Math.abs(decodedDur - durationSec) > durTol) {
+          return {
+            ok: false,
+            error: `corrupt/misaligned video stream (decoded ${decodedDur.toFixed(3)}s != stream duration ${durationSec.toFixed(3)}s)`,
+          };
+        }
+        if (Number.isFinite(fmtDur) && fmtDur > 0 && Math.abs(decodedDur - fmtDur) > durTol) {
+          return {
+            ok: false,
+            error: `corrupt/misaligned container duration (decoded ${decodedDur.toFixed(3)}s != container ${fmtDur.toFixed(3)}s)`,
+          };
+        }
+        const vStreamIdx = Number.isInteger(vs.index) && vs.index >= 0 ? vs.index : null;
+        const vfrCheck = detectVideoVfrDrift(ffprobe, absFile, fps, actualFrames, vStreamIdx);
+        if (vfrCheck.isVfr) {
+          return {
+            ok: false,
+            error: `variable frame rate (VFR) detected: frame #${vfrCheck.maxDriftIdx} PTS drift ${vfrCheck.maxDriftSec.toFixed(3)}s (~${(vfrCheck.maxDriftSec * fps).toFixed(1)} frames > tolerance ${vfrCheck.tolSec.toFixed(3)}s); transcode to constant frame rate (CFR) before NLE export`,
+          };
+        }
+      } else {
+        actualFrames = Number.isFinite(nbFrames) && nbFrames > 0 ? Math.round(nbFrames) : Math.max(1, Math.round(durationSec * fps));
+      }
+      const embAudioStreams = streams.filter((st) => st.codec_type === 'audio');
+      const avRefDur = countFrames ? actualFrames / fps : durationSec;
+      const vStartSec = resolveStreamStartSec(vs);
+      const longTol = Math.max(0.15, 3 / fps);
+      const shortTol = Math.max(0.08, 2 / fps);
+      const startTol = Math.max(0.08, 2 / fps);
+      for (let aIdx = 0; aIdx < embAudioStreams.length; aIdx++) {
+        const embAudio = embAudioStreams[aIdx];
+        const trackTag = embAudioStreams.length > 1 ? ` #${embAudio.index ?? aIdx}` : '';
+        const embStartSec = resolveStreamStartSec(embAudio);
+        const startOffSec = embStartSec - vStartSec;
+        if (!allowAudioOffset && Math.abs(startOffSec) > startTol) {
+          return {
+            ok: false,
+            error: `embedded audio${trackTag} start_time desync (audio=${embStartSec.toFixed(3)}s vs video=${vStartSec.toFixed(3)}s, offset=${startOffSec >= 0 ? '+' : ''}${startOffSec.toFixed(3)}s; pass --allow-audio-offset to override)`,
+          };
+        }
+        const embTiming = probeAudioStreamDecodedTiming(ffprobe, absFile, embAudio, aIdx);
+        if (!embTiming.ok && !embTiming.unverified) {
+          return {
+            ok: false,
+            error: `embedded audio${trackTag} ${embTiming.error}`,
+          };
+        }
+        const embMetaDur = parseStreamDurationMeta(embAudio);
+        const embDurCandidates = [embMetaDur, embTiming.ok ? embTiming.decodedDurSec : NaN].filter((d) => Number.isFinite(d) && d > 0);
+        if (embDurCandidates.length === 0) {
+          return {
+            ok: false,
+            error: `embedded audio${trackTag} missing/unverified duration (stream metadata and decoded sample duration unavailable)`,
+          };
+        }
+        const minEmbDur = Math.min(...embDurCandidates);
+        const maxEmbDur = Math.max(...embDurCandidates);
+        if (!allowShortAudio && embTiming.ok && embTiming.maxGapSec > shortTol) {
+          return {
+            ok: false,
+            error: `embedded audio${trackTag} contains middle gap (${embTiming.maxGapSec.toFixed(3)}s > ${shortTol.toFixed(3)}s, decoded=${minEmbDur.toFixed(3)}s; pass --allow-short-audio to override)`,
+          };
+        }
+        if (maxEmbDur - avRefDur > longTol) {
+          return {
+            ok: false,
+            error: `embedded audio${trackTag} longer than video (${maxEmbDur.toFixed(3)}s > ${avRefDur.toFixed(3)}s)`,
+          };
+        }
+        if (!allowShortAudio && avRefDur - minEmbDur > shortTol) {
+          return {
+            ok: false,
+            error: `embedded audio${trackTag} truncated/shorter than video (${minEmbDur.toFixed(3)}s < ${avRefDur.toFixed(3)}s; pass --allow-short-audio to override)`,
+          };
+        }
+      }
+      return {
+        ok: true,
+        width: disp.width,
+        height: disp.height,
+        codedWidth: disp.codedWidth,
+        codedHeight: disp.codedHeight,
+        rotationDeg: disp.rotationDeg,
+        fps,
+        durationSec,
+        actualFrames,
+        hasAudio: embAudioStreams.length > 0,
+      };
     }
     const as = streams.find((st) => st.codec_type === 'audio');
     if (!as) {
       return { ok: false, error: 'missing valid audio stream' };
     }
-    const sDur = Number(as.duration);
-    const durationSec = Number.isFinite(sDur) && sDur > 0 ? sDur : fmtDur;
-    if (!(Number.isFinite(durationSec) && durationSec > 0)) {
+    if (ffprobeErr) {
+      return { ok: false, error: `corrupt audio stream (${ffprobeErr.split(/\r?\n/)[0]})` };
+    }
+    if (/\.wav$/i.test(absFile)) {
+      const wavChk = verifyWavBinaryIntegrityNode(absFile);
+      if (!wavChk.ok) {
+        return { ok: false, error: wavChk.error };
+      }
+    }
+    const aTiming = probeAudioStreamDecodedTiming(ffprobe, absFile, as, 0);
+    if (!aTiming.ok && !aTiming.unverified) {
+      return { ok: false, error: aTiming.error };
+    }
+    const sDur = parseStreamDurationMeta(as);
+    const metaDur = Number.isFinite(sDur) && sDur > 0 ? sDur : fmtDur;
+    const durCandidates = [metaDur, aTiming.ok ? aTiming.decodedDurSec : NaN].filter((d) => Number.isFinite(d) && d > 0);
+    if (durCandidates.length === 0) {
       return { ok: false, error: 'missing audio duration' };
     }
-    return { ok: true, durationSec };
+    const durationSec = Math.min(...durCandidates);
+    if (!allowShortAudio && aTiming.ok && aTiming.maxGapSec > 0.08) {
+      return {
+        ok: false,
+        error: `audio stream contains middle gap (${aTiming.maxGapSec.toFixed(3)}s > 0.080s, decoded=${durationSec.toFixed(3)}s)`,
+      };
+    }
+    const srNum = Number(as.sample_rate);
+    const chNum = Number(as.channels);
+    return {
+      ok: true,
+      durationSec,
+      sampleRate: Number.isFinite(srNum) && srNum > 0 ? Math.round(srNum) : null,
+      channels: Number.isFinite(chNum) && chNum > 0 ? Math.round(chNum) : null,
+    };
   } catch (err) {
     return { ok: false, error: `ffprobe unreadable media (${err?.message || 'decode failure'})` };
   }
 }
 
+function smpteToFramesNode(tc, nominalFps) {
+  const m = String(tc || '').trim().match(/^(\d{2}):(\d{2}):(\d{2}):(\d{2})$/);
+  if (!m) return NaN;
+  const hh = Number(m[1]);
+  const mm = Number(m[2]);
+  const ss = Number(m[3]);
+  const ff = Number(m[4]);
+  if (mm >= 60 || ss >= 60 || ff >= nominalFps) return NaN;
+  return ((hh * 3600 + mm * 60 + ss) * nominalFps) + ff;
+}
+
+function validateNleTimelineRoundTrip(fcpxml, edl, expected) {
+  const errors = [];
+  const { frameNum, frameDen, nominalFps } = resolveRationalFrameRateNode(expected.fps);
+  const expectedFrameDuration = `${frameNum}/${frameDen}s`;
+  const unescXmlNode = (raw) =>
+    String(raw || '').replace(/&(amp|lt|gt|quot|apos);/g, (_m, ent) => {
+      if (ent === 'amp') return '&';
+      if (ent === 'lt') return '<';
+      if (ent === 'gt') return '>';
+      if (ent === 'quot') return '"';
+      return "'";
+    });
+  const normalizeNleMediaRef = (raw, isXmlUri) => {
+    let s = String(raw ?? '');
+    if (!s) return '';
+    if (isXmlUri) s = unescXmlNode(s);
+    const isFileUri = /^file:\/\//i.test(s);
+    if (isFileUri) {
+      s = s.replace(/^file:\/\/localhost/i, '').replace(/^file:\/\//i, '');
+      if (/^\/[A-Za-z]:\//.test(s)) s = s.slice(1);
+    }
+    if (isXmlUri || isFileUri) {
+      try {
+        s = s.split('/').map((seg) => decodeURIComponent(seg)).join('/');
+      } catch {
+        // preserve raw string when percent-encoding is malformed
+      }
+    }
+    return s.replace(/\\/g, '/').replace(/^\.\//, '');
+  };
+  const parseRatioFramesNode = (tok) => {
+    if (tok === '0s') return 0;
+    const m = tok.match(/^(\d+)\/(\d+)s$/);
+    if (m) {
+      const n = Number(m[1]);
+      const d = Number(m[2]);
+      return d > 0 ? Math.round((n * frameDen) / (d * frameNum)) : NaN;
+    }
+    const s = tok.match(/^(\d+(?:\.\d+)?)s$/);
+    return s ? Math.round((Number(s[1]) * frameDen) / frameNum) : NaN;
+  };
+  if (!fcpxml.includes('<fcpxml version="1.9">')) errors.push('Missing <fcpxml version="1.9"> header');
+  if (!fcpxml.includes(`frameDuration="${expectedFrameDuration}"`)) {
+    errors.push(`Missing frameDuration="${expectedFrameDuration}"`);
+  }
+  const seqM = fcpxml.match(/<sequence\b([^>]*?)>/);
+  if (!seqM) {
+    errors.push('Missing <sequence> element in FCPXML');
+  } else {
+    const seqDurM = seqM[1].match(/\bduration="([^"]+)"/);
+    const seqDurF = seqDurM ? parseRatioFramesNode(seqDurM[1]) : NaN;
+    if (!seqDurM || !Number.isFinite(seqDurF) || seqDurF !== expected.totalFrames) {
+      errors.push(`Sequence duration mismatch (expected ${expected.totalFrames} frames @ ${expected.fps}fps, got '${seqDurM?.[1] ?? ''}')`);
+    }
+  }
+  if (/file:\/\/\.\./i.test(fcpxml)) errors.push('FCPXML contains invalid relative file://.. URL');
+
+  const assetRe = /<asset\b(?!-)([^>]*?)(\/>|>([\s\S]*?)<\/asset>)/g;
+  let assetM;
+  let assetCount = 0;
+  const repUris = [];
+  const declaredAssets = new Map();
+  const videoAssetsWithoutAudio = new Set();
+  while ((assetM = assetRe.exec(fcpxml)) !== null) {
+    assetCount++;
+    const attrs = assetM[1];
+    const idM = attrs.match(/\bid="([^"]+)"/);
+    let assetEntry = null;
+    const hvM = attrs.match(/\bhasVideo="(0|1)"/);
+    const haM = attrs.match(/\bhasAudio="(0|1)"/);
+    const hasVideoAttr = hvM ? hvM[1] : null;
+    const hasAudioAttr = haM ? haM[1] : null;
+    if (!idM) {
+      errors.push('FCPXML <asset> missing id attribute');
+    } else if (declaredAssets.has(idM[1])) {
+      errors.push(`FCPXML duplicate <asset id="${idM[1]}">`);
+    } else {
+      const aStartM = attrs.match(/\bstart="([^"]+)"/);
+      const aDurM = attrs.match(/\bduration="([^"]+)"/);
+      const aStartF = aStartM ? parseRatioFramesNode(aStartM[1]) : 0;
+      const aDurF = aDurM ? parseRatioFramesNode(aDurM[1]) : NaN;
+      if (!Number.isFinite(aStartF) || aStartF < 0) {
+        errors.push(`FCPXML <asset id="${idM[1]}"> invalid start '${aStartM?.[1] ?? ''}'`);
+      }
+      if (aDurM && (!Number.isFinite(aDurF) || aDurF <= 0)) {
+        errors.push(`FCPXML <asset id="${idM[1]}"> invalid duration '${aDurM[1]}'`);
+      }
+      assetEntry = {
+        id: idM[1],
+        startF: Number.isFinite(aStartF) ? aStartF : 0,
+        durF: aDurF,
+        srcRaw: '',
+        srcNorm: '',
+        hasVideoAttr,
+        hasAudioAttr,
+      };
+      declaredAssets.set(idM[1], assetEntry);
+    }
+    if (hasVideoAttr === '1' && hasAudioAttr === '0') {
+      if (idM) videoAssetsWithoutAudio.add(idM[1]);
+    }
+    if (/(?:^|\s)src\s*=/.test(attrs)) {
+      errors.push('FCPXML <asset> must not carry src= attribute (DTD requires <media-rep>)');
+    }
+    if (assetM[2] === '/>' || !assetM[3]) {
+      errors.push('FCPXML <asset> must contain a <media-rep> child element');
+      continue;
+    }
+    const repM = assetM[3].match(/<media-rep\b([^>]*?)>/);
+    const repSrcM = repM ? repM[1].match(/(?:^|\s)src\s*=\s*"([^"]+)"/) : null;
+    if (!repM || !repSrcM) {
+      errors.push('FCPXML <asset> missing <media-rep ... src="..."/>');
+    } else {
+      const uriRaw = unescXmlNode(repSrcM[1]);
+      if (!/^https?:/i.test(uriRaw) && /[?#]/.test(uriRaw)) {
+        errors.push(`FCPXML <media-rep src="${uriRaw}"> contains unescaped '#' or '?' delimiter`);
+      }
+      repUris.push(uriRaw);
+      if (assetEntry) {
+        assetEntry.srcRaw = uriRaw;
+        assetEntry.srcNorm = normalizeNleMediaRef(uriRaw, true);
+      }
+    }
+  }
+  if (expected.outDir && expected.verifyExistingMedia) {
+    for (const uriRaw of repUris) {
+      if (/^https?:/i.test(uriRaw)) continue;
+      let resolvedPath = null;
+      try {
+        if (/^file:/i.test(uriRaw)) {
+          resolvedPath = fileURLToPath(uriRaw);
+        } else {
+          const decodedRel = uriRaw.split('/').map((seg) => decodeURIComponent(seg)).join('/');
+          resolvedPath = path.resolve(expected.outDir, decodedRel);
+        }
+      } catch {
+        errors.push(`FCPXML <media-rep src="${uriRaw}"> could not be URI-decoded`);
+        continue;
+      }
+      if (!resolvedPath || !fs.statSync(resolvedPath, { throwIfNoEntry: false })?.isFile()) {
+        errors.push(`FCPXML <media-rep src="${uriRaw}"> does not resolve to an existing file`);
+      }
+    }
+  }
+  if (expected.segmentCount > 0 && assetCount === 0) {
+    errors.push('FCPXML contains no <asset> elements');
+  }
+
+  const anyClipRe = /<asset-clip\b([^>]*?)(?:\/>|>)/g;
+  let anyClipM;
+  let allLaneClipCount = 0;
+  while ((anyClipM = anyClipRe.exec(fcpxml)) !== null) {
+    const cAttrs = anyClipM[1];
+    if (/(?:^|\s)role\s*=/.test(cAttrs)) {
+      errors.push('FCPXML <asset-clip> must use audioRole= instead of role=');
+    }
+    const cRefM = cAttrs.match(/\bref="([^"]+)"/);
+    const cStartM = cAttrs.match(/\bstart="([^"]+)"/);
+    const cDurM = cAttrs.match(/\bduration="([^"]+)"/);
+    const cStartF = cStartM ? parseRatioFramesNode(cStartM[1]) : 0;
+    const cDurF = cDurM ? parseRatioFramesNode(cDurM[1]) : NaN;
+    const cAsset = cRefM ? declaredAssets.get(cRefM[1]) : undefined;
+    if (/\blane="-/.test(cAttrs)) {
+      allLaneClipCount++;
+      if (cAsset && cAsset.hasAudioAttr !== '1') {
+        errors.push(`FCPXML audio stem <asset-clip ref="${cAsset.id}"> references non-audio asset (hasAudio=${cAsset.hasAudioAttr ?? 'missing'})`);
+      }
+    }
+    if (!cRefM || !cAsset) {
+      errors.push(`FCPXML <asset-clip> references undeclared asset ref="${cRefM?.[1] ?? ''}"`);
+    } else {
+      if (!Number.isFinite(cStartF) || cStartF < 0) {
+        errors.push(`FCPXML <asset-clip ref="${cRefM[1]}"> invalid start '${cStartM?.[1] ?? ''}'`);
+      } else if (!Number.isFinite(cDurF) || cDurF <= 0) {
+        errors.push(`FCPXML <asset-clip ref="${cRefM[1]}"> invalid duration '${cDurM?.[1] ?? ''}'`);
+      } else if (Number.isFinite(cAsset.durF) && (cStartF < cAsset.startF || cStartF + cDurF > cAsset.startF + cAsset.durF)) {
+        errors.push(
+          `FCPXML <asset-clip ref="${cRefM[1]}"> [${cStartF}, ${cStartF + cDurF}) exceeds <asset id="${cRefM[1]}"> bounds [${cAsset.startF}, ${cAsset.startF + cAsset.durF})`
+        );
+      }
+    }
+  }
+
+  const spineMatch = fcpxml.match(/<spine>([\s\S]*?)<\/spine>/);
+  let rtVideoClips = 0;
+  let rtTotalFrames = 0;
+  const fcpxmlVideoClips = [];
+  const fcpxmlStemClips = [];
+  if (!spineMatch) {
+    errors.push('Missing <spine> element in FCPXML');
+  } else {
+    const clipRe = /<asset-clip\b([^>]*?)(?:\/>|>)/g;
+    let cm;
+    while ((cm = clipRe.exec(spineMatch[1])) !== null) {
+      const attrs = cm[1];
+      if (/\blane="-/.test(attrs)) continue;
+      const refM = attrs.match(/\bref="([^"]+)"/);
+      const offM = attrs.match(/\boffset="([^"]+)"/);
+      const startM = attrs.match(/\bstart="([^"]+)"/);
+      const durM = attrs.match(/\bduration="([^"]+)"/);
+      const offF = offM ? parseRatioFramesNode(offM[1]) : NaN;
+      const startF = startM ? parseRatioFramesNode(startM[1]) : 0;
+      const durF = durM ? parseRatioFramesNode(durM[1]) : NaN;
+      const asset = refM ? declaredAssets.get(refM[1]) : undefined;
+      if (asset && asset.hasVideoAttr !== '1') {
+        errors.push(`FCPXML spine segment #${rtVideoClips + 1} ref="${asset.id}" references non-video asset (hasVideo=${asset.hasVideoAttr ?? 'missing'})`);
+      }
+      if (offF !== rtTotalFrames) {
+        errors.push(`FCPXML segment #${rtVideoClips + 1} offset ${offF} != cursor ${rtTotalFrames}`);
+      }
+      if (!Number.isFinite(durF) || durF <= 0) {
+        errors.push(`FCPXML segment #${rtVideoClips + 1} invalid duration '${durM?.[1] ?? ''}'`);
+      } else {
+        rtTotalFrames += durF;
+      }
+      fcpxmlVideoClips.push({ refId: refM?.[1] ?? '', offF, startF, durF, asset });
+      rtVideoClips++;
+    }
+  }
+  if (expected.totalFrames > 0) {
+    if (expected.segmentCount <= 0 || rtVideoClips === 0) {
+      errors.push('NLE timeline has positive duration but zero video clips');
+    }
+    if (rtTotalFrames !== expected.totalFrames) {
+      errors.push(`FCPXML summed segment frames ${rtTotalFrames} != expected ${expected.totalFrames}`);
+    }
+  }
+  if (rtVideoClips !== expected.segmentCount) {
+    errors.push(`FCPXML spine segment count ${rtVideoClips} != expected ${expected.segmentCount}`);
+  }
+  if (spineMatch) {
+    const bodyClipRe = /<asset-clip\b([^>]*?)(?:\/>|>)/g;
+    let bcm;
+    const spineXml = spineMatch[1];
+    while ((bcm = bodyClipRe.exec(spineXml)) !== null) {
+      const attrs = bcm[1];
+      if (/\blane="-/.test(attrs) || bcm[0].endsWith('/>')) continue;
+      // Extract matching </asset-clip> respecting nested lane="-..." <asset-clip> children
+      let cursor = bodyClipRe.lastIndex;
+      let clipDepth = 1;
+      let closeIdx = -1;
+      while (cursor < spineXml.length) {
+        const nextOpen = spineXml.indexOf('<asset-clip', cursor);
+        const nextClose = spineXml.indexOf('</asset-clip>', cursor);
+        if (nextClose < 0) break;
+        if (nextOpen >= 0 && nextOpen < nextClose) {
+          const gtIdx = spineXml.indexOf('>', nextOpen);
+          if (gtIdx < 0) break;
+          if (spineXml[gtIdx - 1] !== '/') clipDepth++;
+          cursor = gtIdx + 1;
+        } else {
+          clipDepth--;
+          if (clipDepth === 0) {
+            closeIdx = nextClose;
+            break;
+          }
+          cursor = nextClose + '</asset-clip>'.length;
+        }
+      }
+      if (closeIdx < 0) {
+        errors.push('Malformed FCPXML <asset-clip> missing closing </asset-clip>');
+        break;
+      }
+      const inner = spineXml.slice(bodyClipRe.lastIndex, closeIdx);
+      bodyClipRe.lastIndex = closeIdx + '</asset-clip>'.length;
+      const offM = attrs.match(/\boffset="([^"]+)"/);
+      const startM = attrs.match(/\bstart="([^"]+)"/);
+      const durM = attrs.match(/\bduration="([^"]+)"/);
+      const clipOffF = offM ? parseRatioFramesNode(offM[1]) : NaN;
+      const clipStartF = startM ? parseRatioFramesNode(startM[1]) : 0;
+      const clipDurF = durM ? parseRatioFramesNode(durM[1]) : 0;
+      const refM = attrs.match(/\bref="([^"]+)"/);
+      const isSilentAsset = Boolean(refM && videoAssetsWithoutAudio.has(refM[1]));
+      const nestedStemRe = /<asset-clip\b([^>]*?\blane="-[^>]*?)(?:\/>|>([\s\S]*?)<\/asset-clip>)/g;
+      let nsm;
+      while ((nsm = nestedStemRe.exec(inner)) !== null) {
+        const sAttrs = nsm[1];
+        const sBody = nsm[2] ?? '';
+        const sRefM = sAttrs.match(/\bref="([^"]+)"/);
+        const sLaneM = sAttrs.match(/\blane="(-\d+)"/);
+        const sRoleM = sAttrs.match(/\baudioRole="([^"]+)"/);
+        const sOffM = sAttrs.match(/\boffset="([^"]+)"/);
+        const sStartM = sAttrs.match(/\bstart="([^"]+)"/);
+        const sDurM = sAttrs.match(/\bduration="([^"]+)"/);
+        const sOffF = sOffM ? parseRatioFramesNode(sOffM[1]) : NaN;
+        const sStartF = sStartM ? parseRatioFramesNode(sStartM[1]) : 0;
+        const sDurF = sDurM ? parseRatioFramesNode(sDurM[1]) : NaN;
+        const timelineStartF = Number.isFinite(clipOffF) && Number.isFinite(clipStartF) && Number.isFinite(sOffF)
+          ? clipOffF + (sOffF - clipStartF)
+          : NaN;
+        if (!sOffM || !Number.isFinite(sOffF) || sOffF < 0) {
+          errors.push(`FCPXML audio stem <asset-clip ref="${sRefM?.[1] ?? ''}"> invalid offset '${sOffM?.[1] ?? ''}'`);
+        }
+        const volNodes = [...sBody.matchAll(/<adjust-volume\b([^>]*?)\/?>/g)];
+        let stemGainDb = 0;
+        if (volNodes.length > 1) {
+          errors.push(`FCPXML audio stem <asset-clip ref="${sRefM?.[1] ?? ''}"> contains duplicate <adjust-volume> elements`);
+        } else if (volNodes.length === 1) {
+          const amtM = volNodes[0][1].match(/\bamount="([+-]?\d+(?:\.\d+)?)dB"/);
+          if (!amtM || !Number.isFinite(Number(amtM[1]))) {
+            errors.push(`FCPXML audio stem <asset-clip ref="${sRefM?.[1] ?? ''}"> malformed <adjust-volume> '${volNodes[0][0]}'`);
+          } else {
+            stemGainDb = Number(amtM[1]);
+          }
+        }
+        fcpxmlStemClips.push({
+          refId: sRefM?.[1] ?? '',
+          lane: sLaneM ? Number(sLaneM[1]) : NaN,
+          audioRole: sRoleM ? unescXmlNode(sRoleM[1]) : null,
+          offsetF: sOffF,
+          timelineStartF,
+          startF: sStartF,
+          durF: sDurF,
+          gainDb: stemGainDb,
+          asset: sRefM ? declaredAssets.get(sRefM[1]) : undefined,
+        });
+      }
+      const topLevelMasked = inner.replace(
+        /<asset-clip\b[^>]*\blane="-[^>]*\/>|<asset-clip\b[^>]*\blane="-[^>]*>[\s\S]*?<\/asset-clip>/g,
+        (m) => ' '.repeat(m.length)
+      );
+      const volMatch = topLevelMasked.match(/<adjust-volume\b[^>]*>/);
+      if (expected.expectMutedVideoAudio === true && !isSilentAsset && (!volMatch || !/amount="-96dB"/.test(volMatch[0]))) {
+        errors.push('FCPXML spine <asset-clip> missing <adjust-volume amount="-96dB"/> when audio stems are attached');
+      }
+      if (expected.expectMutedVideoAudio === false && volMatch && /amount="-96dB"/.test(volMatch[0])) {
+        errors.push('FCPXML spine <asset-clip> unexpectedly muted with <adjust-volume amount="-96dB"/>');
+      }
+      if (volMatch) {
+        const volIdx = volMatch.index ?? -1;
+        const firstAnchorIdx = inner.search(/<(?:asset-clip\b[^>]*\blane="-|marker\b)/);
+        if (firstAnchorIdx >= 0 && volIdx > firstAnchorIdx) {
+          errors.push('FCPXML <adjust-volume> must appear before <asset-clip lane="-..."> and <marker> per FCPXML 1.9 DTD');
+        }
+      }
+      const markerRe = /<marker\b([^>]*?)\/>/g;
+      let mm;
+      while ((mm = markerRe.exec(inner)) !== null) {
+        const mStartM = mm[1].match(/\bstart="([^"]+)"/);
+        const mStartF = mStartM ? parseRatioFramesNode(mStartM[1]) : NaN;
+        if (!Number.isFinite(mStartF) || mStartF < clipStartF || mStartF >= clipStartF + clipDurF) {
+          errors.push(`FCPXML <marker> start=${mStartM?.[1] ?? 'N/A'} outside parent clip [${clipStartF}, ${clipStartF + clipDurF})`);
+        }
+      }
+    }
+    if (expected.expectMutedVideoAudio === true) {
+      const selfCloseRe = /<asset-clip\b([^>]*?)\/>/g;
+      let scm;
+      while ((scm = selfCloseRe.exec(spineMatch[1])) !== null) {
+        const scRefM = scm[1].match(/\bref="([^"]+)"/);
+        if (!/\blane="-/.test(scm[1]) && !(scRefM && videoAssetsWithoutAudio.has(scRefM[1]))) {
+          errors.push('FCPXML self-closing spine <asset-clip> cannot mute embedded audio when audio stems are attached');
+        }
+      }
+    }
+  }
+  const rtStemMatches = fcpxml.match(/\blane="-\d+"/g) ?? [];
+  if (expected.stemCount !== undefined && rtStemMatches.length !== expected.stemCount) {
+    errors.push(`FCPXML audio stem lane count ${rtStemMatches.length} != expected ${expected.stemCount}`);
+  }
+  if (fcpxmlStemClips.length !== allLaneClipCount || fcpxmlStemClips.length !== rtStemMatches.length) {
+    errors.push(`FCPXML audio stem placement/structure mismatch (parsed=${fcpxmlStemClips.length}, laneAttrs=${rtStemMatches.length})`);
+  }
+  const edlLines = edl.split(/\r?\n/).map((l) => l.trimEnd());
+  const edlVideoEvents = [];
+  const edlAudioEvents = [];
+  let activeEdlEvent = null;
+  for (const line of edlLines) {
+    if (/^\d{3}\s+\S+\s+(?:V|B)\s+C\s+/.test(line)) {
+      edlVideoEvents.push({ line, clipName: null });
+      activeEdlEvent = { kind: 'video', idx: edlVideoEvents.length - 1 };
+    } else if (/^\d{3}\s+\S+\s+A\s+C\s+/.test(line)) {
+      edlAudioEvents.push({ line, role: null, filePath: null, gainDb: 0 });
+      activeEdlEvent = { kind: 'audio', idx: edlAudioEvents.length - 1 };
+    } else if (/^\d{3}\s/.test(line)) {
+      errors.push(`EDL contains unsupported or malformed event line: '${line}'`);
+      activeEdlEvent = null;
+    } else if (activeEdlEvent?.kind === 'video') {
+      const clipM = line.match(/^\*\s+FROM CLIP NAME: (.+)$/i);
+      if (clipM && !edlVideoEvents[activeEdlEvent.idx].clipName) {
+        edlVideoEvents[activeEdlEvent.idx].clipName = clipM[1];
+      }
+    } else if (activeEdlEvent?.kind === 'audio') {
+      const stemM = line.match(/^\*\s+AUDIO STEM ROLE: (.+?) \| FILE: ([^|]+?)(?: \| (.+))?$/i);
+      if (stemM && !edlAudioEvents[activeEdlEvent.idx].filePath) {
+        edlAudioEvents[activeEdlEvent.idx].role = stemM[1];
+        edlAudioEvents[activeEdlEvent.idx].filePath = stemM[2];
+        const tailClause = stemM[3]?.trim();
+        if (tailClause) {
+          const gainM = tailClause.match(/^GAIN:\s*([+-]?\d+(?:\.\d+)?)dB$/i);
+          if (!gainM || !Number.isFinite(Number(gainM[1]))) {
+            errors.push(`EDL audio event #${activeEdlEvent.idx + 1} malformed gain comment '${tailClause}'`);
+          } else {
+            edlAudioEvents[activeEdlEvent.idx].gainDb = Number(gainM[1]);
+          }
+        }
+      }
+    }
+  }
+  const edlVideoLines = edlVideoEvents.map((e) => e.line);
+  if (edlVideoLines.length !== expected.segmentCount) {
+    errors.push(`EDL video event count ${edlVideoLines.length} != expected ${expected.segmentCount}`);
+  }
+  if (Array.isArray(expected.segments) && expected.segments.length !== expected.segmentCount) {
+    errors.push(`Expected segments count ${expected.segments.length} != segmentCount ${expected.segmentCount}`);
+  }
+  if (Array.isArray(expected.expectedVideoTracks) && edlVideoLines.length === expected.expectedVideoTracks.length) {
+    for (let i = 0; i < expected.expectedVideoTracks.length; i++) {
+      const mTrk = edlVideoLines[i].match(/^\d{3}\s+\S+\s+(V|B)\s+C\s+/);
+      const actualTrk = mTrk ? mTrk[1] : null;
+      if (actualTrk !== expected.expectedVideoTracks[i]) {
+        errors.push(`EDL clip #${i + 1} track '${actualTrk}' != expected '${expected.expectedVideoTracks[i]}'`);
+      }
+    }
+  }
+  if (expected.expectMutedVideoAudio === true && edlVideoLines.some((l) => /^\d{3}\s+\S+\s+B\s+C\s+/.test(l))) {
+    errors.push('EDL clip unexpectedly retains embedded audio (B track) when video audio should be muted');
+  }
+  let edlRecCursorF = 0;
+  let lastEdlRecOutTc = '';
+  for (let i = 0; i < edlVideoEvents.length; i++) {
+    const ev = edlVideoEvents[i];
+    const parts = ev.line.trim().split(/\s+/);
+    if (parts.length < 8) {
+      errors.push(`EDL video event #${i + 1} malformed timecode fields`);
+      continue;
+    }
+    const srcInF = smpteToFramesNode(parts[4], nominalFps);
+    const srcOutF = smpteToFramesNode(parts[5], nominalFps);
+    const recInF = smpteToFramesNode(parts[6], nominalFps);
+    const recOutF = smpteToFramesNode(parts[7], nominalFps);
+    if (!Number.isFinite(srcInF) || !Number.isFinite(srcOutF) || !Number.isFinite(recInF) || !Number.isFinite(recOutF)) {
+      errors.push(`EDL video event #${i + 1} contains invalid SMPTE timecode`);
+      continue;
+    }
+    if (recOutF <= recInF || srcOutF <= srcInF) {
+      errors.push(`EDL video event #${i + 1} must have positive duration (src=${parts[4]}..${parts[5]}, rec=${parts[6]}..${parts[7]})`);
+    }
+    if ((recOutF - recInF) !== (srcOutF - srcInF)) {
+      errors.push(`EDL video event #${i + 1} source duration ${srcOutF - srcInF}f != record duration ${recOutF - recInF}f`);
+    }
+    if (recInF !== edlRecCursorF) {
+      errors.push(`EDL video event #${i + 1} record-in ${parts[6]} (${recInF}f) != expected ${framesToSmpteNode(edlRecCursorF, nominalFps)} (${edlRecCursorF}f)`);
+    }
+    if (i < fcpxmlVideoClips.length) {
+      const fx = fcpxmlVideoClips[i];
+      const fxEndF = Number.isFinite(fx.offF) && Number.isFinite(fx.durF) ? fx.offF + fx.durF : NaN;
+      const fxSrcEndF = Number.isFinite(fx.startF) && Number.isFinite(fx.durF) ? fx.startF + fx.durF : NaN;
+      if (Number.isFinite(fx.offF) && Number.isFinite(fxEndF) && (recInF !== fx.offF || recOutF !== fxEndF)) {
+        errors.push(`Segment #${i + 1} record range mismatch: EDL [${recInF}, ${recOutF}) != FCPXML [${fx.offF}, ${fxEndF})`);
+      }
+      if (Number.isFinite(fx.startF) && Number.isFinite(fxSrcEndF) && (srcInF !== fx.startF || srcOutF !== fxSrcEndF)) {
+        errors.push(`Segment #${i + 1} source range mismatch: EDL [${srcInF}, ${srcOutF}) != FCPXML [${fx.startF}, ${fxSrcEndF})`);
+      }
+      if (fx.asset && Number.isFinite(fx.asset.durF) && (srcInF < fx.asset.startF || srcOutF > fx.asset.startF + fx.asset.durF)) {
+        errors.push(
+          `EDL video event #${i + 1} source [${srcInF}, ${srcOutF}) exceeds FCPXML <asset id="${fx.asset.id}"> bounds [${fx.asset.startF}, ${fx.asset.startF + fx.asset.durF})`
+        );
+      }
+      if (ev.clipName && fx.asset?.srcNorm) {
+        const edlClipNorm = normalizeNleMediaRef(ev.clipName, false);
+        if (edlClipNorm && edlClipNorm !== fx.asset.srcNorm) {
+          errors.push(`Segment #${i + 1} media mismatch: FCPXML ref="${fx.refId}" (${fx.asset.srcNorm}) != EDL FROM CLIP NAME (${edlClipNorm})`);
+        }
+      }
+    }
+    if (Array.isArray(expected.segments) && i < expected.segments.length) {
+      const expSeg = expected.segments[i];
+      const expStart = Math.max(0, Math.round(expSeg.startFrame));
+      const expEndExcl = Math.max(expStart + 1, Math.round(expSeg.endFrame) + 1);
+      const expDur = expEndExcl - expStart;
+      const expSrcIn = Math.max(0, Math.round(expSeg.sourceStartFrame ?? 0));
+      const expSrcOut = expSrcIn + expDur;
+      if (recInF !== expStart || recOutF !== expEndExcl || srcInF !== expSrcIn || srcOutF !== expSrcOut) {
+        errors.push(
+          `EDL video event #${i + 1} [${srcInF}..${srcOutF} -> ${recInF}..${recOutF}] != manifest segment [${expSrcIn}..${expSrcOut} -> ${expStart}..${expEndExcl}]`
+        );
+      }
+      if (i < fcpxmlVideoClips.length) {
+        const fx = fcpxmlVideoClips[i];
+        if (fx.offF !== expStart || fx.durF !== expDur || fx.startF !== expSrcIn) {
+          errors.push(
+            `FCPXML segment #${i + 1} [start=${fx.startF}, off=${fx.offF}, dur=${fx.durF}] != manifest [start=${expSrcIn}, off=${expStart}, dur=${expDur}]`
+          );
+        }
+        if (expSeg.filePath) {
+          const expNorm = normalizeNleMediaRef(expSeg.filePath, false);
+          if (fx.asset?.srcNorm && fx.asset.srcNorm !== expNorm) {
+            errors.push(`FCPXML segment #${i + 1} media '${fx.asset.srcNorm}' != manifest '${expNorm}'`);
+          }
+          if (!ev.clipName || normalizeNleMediaRef(ev.clipName, false) !== expNorm) {
+            errors.push(`EDL video event #${i + 1} FROM CLIP NAME '${ev.clipName ?? ''}' != manifest '${expNorm}'`);
+          }
+        }
+      }
+    }
+    edlRecCursorF = recOutF;
+    lastEdlRecOutTc = parts[7];
+  }
+  if (expected.totalFrames > 0 && edlVideoLines.length === 0) {
+    errors.push('EDL contains zero video events for positive timeline');
+  }
+  const expectedEndTc = framesToSmpteNode(expected.totalFrames, nominalFps);
+  if (edlVideoLines.length > 0 && (edlRecCursorF !== expected.totalFrames || lastEdlRecOutTc !== expectedEndTc)) {
+    errors.push(`EDL final record-out timecode '${lastEdlRecOutTc}' (${edlRecCursorF}f) does not match ${expectedEndTc} (${expected.totalFrames}f)`);
+  }
+  const edlAudioLines = edlAudioEvents.map((e) => e.line);
+  if (expected.stemCount !== undefined && edlAudioLines.length !== expected.stemCount) {
+    errors.push(`EDL audio event count ${edlAudioLines.length} != expected ${expected.stemCount}`);
+  }
+  if (Array.isArray(expected.audioStems) && edlAudioLines.length !== expected.audioStems.length) {
+    errors.push(`EDL audio event count ${edlAudioLines.length} != expected ${expected.audioStems.length}`);
+  }
+  for (let i = 0; i < edlAudioEvents.length; i++) {
+    const ev = edlAudioEvents[i];
+    const parts = ev.line.trim().split(/\s+/);
+    if (parts.length < 8) {
+      errors.push(`EDL audio event #${i + 1} malformed timecode fields`);
+      continue;
+    }
+    const srcInF = smpteToFramesNode(parts[4], nominalFps);
+    const srcOutF = smpteToFramesNode(parts[5], nominalFps);
+    const recInF = smpteToFramesNode(parts[6], nominalFps);
+    const recOutF = smpteToFramesNode(parts[7], nominalFps);
+    if (!Number.isFinite(srcInF) || !Number.isFinite(srcOutF) || !Number.isFinite(recInF) || !Number.isFinite(recOutF)) {
+      errors.push(`EDL audio event #${i + 1} contains invalid SMPTE timecode`);
+      continue;
+    }
+    if (recOutF <= recInF || srcOutF <= srcInF) {
+      errors.push(`EDL audio event #${i + 1} must have positive duration`);
+    }
+    if ((recOutF - recInF) !== (srcOutF - srcInF)) {
+      errors.push(`EDL audio event #${i + 1} source duration ${srcOutF - srcInF}f != record duration ${recOutF - recInF}f`);
+    }
+    if (srcInF !== 0 || recInF !== 0) {
+      errors.push(`EDL audio event #${i + 1} unexpected non-zero start timecode (${parts[4]}/${parts[6]})`);
+    }
+    if (i < fcpxmlStemClips.length) {
+      const fxStem = fcpxmlStemClips[i];
+      const expectedLane = -(i + 1);
+      if (fxStem.lane !== expectedLane) {
+        errors.push(`FCPXML audio stem #${i + 1} lane=${fxStem.lane} != expected ${expectedLane}`);
+      }
+      if (!Number.isFinite(fxStem.timelineStartF) || fxStem.timelineStartF !== recInF) {
+        errors.push(`Audio stem #${i + 1} timeline start mismatch: FCPXML ${fxStem.timelineStartF}f != EDL ${recInF}f`);
+      }
+      if (Number.isFinite(fxStem.durF) && (recOutF - recInF) !== fxStem.durF) {
+        errors.push(`EDL audio event #${i + 1} duration ${recOutF - recInF}f != FCPXML stem duration ${fxStem.durF}f`);
+      }
+      if (Number.isFinite(fxStem.startF) && srcInF !== fxStem.startF) {
+        errors.push(`EDL audio event #${i + 1} source-in ${srcInF}f != FCPXML stem start ${fxStem.startF}f`);
+      }
+      if (Math.abs(fxStem.gainDb - ev.gainDb) >= 0.001) {
+        errors.push(`Audio stem #${i + 1} gain mismatch: FCPXML ${fxStem.gainDb}dB != EDL ${ev.gainDb}dB`);
+      }
+      if (ev.role && fxStem.audioRole && ev.role !== fxStem.audioRole) {
+        errors.push(`Audio stem #${i + 1} role mismatch: FCPXML '${fxStem.audioRole}' != EDL '${ev.role}'`);
+      }
+      if (ev.filePath && fxStem.asset?.srcNorm) {
+        const edlStemNorm = normalizeNleMediaRef(ev.filePath, false);
+        if (edlStemNorm && edlStemNorm !== fxStem.asset.srcNorm) {
+          errors.push(`Audio stem #${i + 1} media mismatch: FCPXML ref="${fxStem.refId}" (${fxStem.asset.srcNorm}) != EDL FILE (${edlStemNorm})`);
+        }
+      }
+    }
+    if (Array.isArray(expected.audioStems) && i < expected.audioStems.length) {
+      const st = expected.audioStems[i];
+      const clipDurF = st.clipDurationFrames;
+      const assetDurF = st.assetDurationFrames;
+      if (assetDurF !== undefined && clipDurF > assetDurF) {
+        errors.push(`Audio stem '${st.role}' clipDurationFrames ${clipDurF} exceeds assetDurationFrames ${assetDurF}`);
+      }
+      const expOutTc = framesToSmpteNode(clipDurF, nominalFps);
+      if (parts[5] !== expOutTc || parts[7] !== expOutTc) {
+        errors.push(`EDL audio stem '${st.role}' out point (${parts[5]}/${parts[7]}) != expected ${expOutTc}`);
+      }
+      const expGainRaw = st.gainDb !== undefined && st.gainDb !== null ? Number(st.gainDb) : 0;
+      const expGain = Number.isFinite(expGainRaw) && Math.abs(expGainRaw) >= 0.001 ? expGainRaw : 0;
+      if (Math.abs(ev.gainDb - expGain) >= 0.001) {
+        errors.push(`EDL audio stem '${st.role}' gain ${ev.gainDb}dB != expected ${expGain}dB`);
+      }
+      if (!ev.role || ev.role !== st.role) {
+        errors.push(`EDL audio stem #${i + 1} role '${ev.role ?? ''}' != expected '${st.role}'`);
+      }
+      if (i < fcpxmlStemClips.length) {
+        const fxStem = fcpxmlStemClips[i];
+        if (fxStem.audioRole !== st.role) {
+          errors.push(`FCPXML audio stem #${i + 1} audioRole '${fxStem.audioRole ?? ''}' != expected '${st.role}'`);
+        }
+        if (Math.abs(fxStem.gainDb - expGain) >= 0.001) {
+          errors.push(`FCPXML audio stem '${st.role}' gain ${fxStem.gainDb}dB != expected ${expGain}dB`);
+        }
+        if (st.filePath) {
+          const expStemNorm = normalizeNleMediaRef(st.filePath, false);
+          if (!fxStem.asset?.srcNorm || fxStem.asset.srcNorm !== expStemNorm) {
+            errors.push(`FCPXML audio stem '${st.role}' media '${fxStem.asset?.srcNorm ?? ''}' != manifest '${expStemNorm}'`);
+          }
+          if (!ev.filePath || normalizeNleMediaRef(ev.filePath, false) !== expStemNorm) {
+            errors.push(`EDL audio stem '${st.role}' FILE '${ev.filePath ?? ''}' != manifest '${expStemNorm}'`);
+          }
+        }
+      }
+    }
+  }
+  if (expected.outDir && expected.verifyExistingMedia) {
+    const checkEdlFileExists = (rawPath, label) => {
+      if (!rawPath || /^https?:/i.test(rawPath)) return;
+      const resolved = /^file:/i.test(rawPath)
+        ? (() => { try { return fileURLToPath(rawPath); } catch { return null; } })()
+        : path.resolve(expected.outDir, rawPath);
+      if (!resolved || !fs.statSync(resolved, { throwIfNoEntry: false })?.isFile()) {
+        errors.push(`EDL ${label} '${rawPath}' does not resolve to an existing file`);
+      }
+    };
+    for (let i = 0; i < edlVideoEvents.length; i++) {
+      if (edlVideoEvents[i].clipName) checkEdlFileExists(edlVideoEvents[i].clipName, `video event #${i + 1} FROM CLIP NAME`);
+    }
+    for (let i = 0; i < edlAudioEvents.length; i++) {
+      if (edlAudioEvents[i].filePath) checkEdlFileExists(edlAudioEvents[i].filePath, `audio event #${i + 1} FILE`);
+    }
+  }
+  const edlInvalidLines = edlLines
+    .filter((l) => l.trim().length > 0 && !/^(?:TITLE:|FCM:|\d{3}\s|\*\s)/.test(l));
+  if (edlInvalidLines.length > 0) {
+    errors.push(`EDL contains ${edlInvalidLines.length} malformed non-comment line(s)`);
+  }
+  return { ok: errors.length === 0, errors };
+}
+
+const SEGMENT_PROVENANCE_REASONS = new Map([
+  ['rendered', new Set(['requested_or_required_rerender', 'cache_reset', 'untrusted_prior_batch', 'no_matching_cache'])],
+  ['verified_cache', new Set(['verified_partial_cache', 'matching_segment_signature'])],
+  ['patch_master_slice', new Set(['sliced_patch_master'])],
+]);
+
+function readSegmentDeliveryProvenance(record) {
+  const provenance = record?.provenance;
+  if (isPlainJsonObject(provenance) && SEGMENT_PROVENANCE_REASONS.get(provenance.kind)?.has(provenance.reason)) {
+    return { kind: provenance.kind, reason: provenance.reason };
+  }
+  return { kind: 'unknown', reason: 'operation_not_recorded' };
+}
+
+function renderDeliveryProvenanceSummary(segments) {
+  const counts = { rendered: 0, verified_cache: 0, patch_master_slice: 0, explicit_master: 0, tracked_master: 0, unknown: 0 };
+  for (const { provenance } of segments) counts[provenance.kind] += 1;
+  return { counts, rerenderedUntrustedPriorBatch: segments.filter((s) => s.provenance.reason === 'untrusted_prior_batch').length };
+}
+
 function runExportNle(compId, projectDir, flags) {
-  const resolvedComp = compId && !String(compId).startsWith('--') ? compId : (typeof flags.comp === 'string' ? flags.comp : 'MainComposition');
+  const boolChk = validateBooleanFlags(flags);
+  if (!boolChk.ok) {
+    console.error(`[FAIL] ${boolChk.error}`);
+    return 1;
+  }
+  for (const k of ['comp', 'master', 'out-dir', 'stems-dir', 'seg-dir', 'ffprobe-bin', 'ffmpeg-bin']) {
+    const chk = validateNonEmptyStringFlag(flags, k);
+    if (!chk.ok) {
+      console.error(`[FAIL] ${chk.error}`);
+      return 1;
+    }
+  }
+  const resolvedComp = compId && !String(compId).startsWith('--') ? compId : (typeof flags.comp === 'string' ? flags.comp.trim() : 'MainComposition');
   const manifest = resolveRenderManifest(projectDir, resolvedComp, flags);
   if (!manifest) {
     console.error(`[FAIL] Cannot export NLE timeline: missing src/data/timeline.ts in ${projectDir}`);
@@ -5280,15 +11060,18 @@ function runExportNle(compId, projectDir, flags) {
   }
   const segDir = resolveDefaultSegDir(projectDir, resolvedComp, flags, { preferLegacyIfPresent: true });
   const outDir = typeof flags['out-dir'] === 'string'
-    ? path.resolve(flags['out-dir'])
+    ? path.resolve(flags['out-dir'].trim())
     : path.join(projectDir, 'out', 'nle_relay');
+  const safeNleOut = assertSafeProjectOutputPath(projectDir, outDir, 'export-nle --out-dir');
+  if (!safeNleOut.ok) {
+    console.error(`[FAIL] ${safeNleOut.error}`);
+    return 1;
+  }
   fs.mkdirSync(outDir, { recursive: true });
 
   const plan = buildSegmentPlan(manifest, flags);
   const exactFps = manifest.fps;
-  const ffprobe = typeof flags['ffprobe-bin'] === 'string' && flags['ffprobe-bin'].trim().length > 0
-    ? flags['ffprobe-bin'].trim()
-    : findBin(projectDir, 'ffprobe');
+  const ffprobe = resolveFfprobeBin(projectDir, flags);
   const { frameNum, frameDen, nominalFps } = resolveRationalFrameRateNode(exactFps);
   const frameDuration = `${frameNum}/${frameDen}s`;
   const toTime = (f) => {
@@ -5309,134 +11092,569 @@ function runExportNle(compId, projectDir, flags) {
     };
   });
   const existingSegCount = segItems.filter((s) => fs.statSync(s.absPath, { throwIfNoEntry: false })?.isFile()).length;
+  const missingMediaSet = new Set();
   const invalidMedia = [];
-  const fpsTol = 0.05;
-  const frameTolSec = 1.5 / Math.max(1, exactFps);
+  const fpsTol = 0.01;
   const timelineDurSec = manifest.durationInFrames / exactFps;
 
+  const segStatePath = path.join(segDir, 'segments_state.json');
+  const hasSegStateFile = Boolean(fs.statSync(segStatePath, { throwIfNoEntry: false })?.isFile());
+  const explicitMasterPath = typeof flags.master === 'string' && flags.master.trim().length > 0
+    ? path.resolve(flags.master.trim())
+    : null;
   let masterRelPath = null;
   let masterAbsPath = null;
   let masterAssetDurationFrames = manifest.durationInFrames;
-  if (existingSegCount === 0) {
-    const masterCandidates = [];
-    if (typeof flags.master === 'string' && flags.master.trim().length > 0) {
-      masterCandidates.push(path.resolve(flags.master.trim()));
+  let masterHasAudio = true;
+  const inspectMasterCandidate = (candidateAbs) => {
+    const relHit = path.relative(outDir, candidateAbs).replace(/\\/g, '/');
+    if (!fs.statSync(candidateAbs, { throwIfNoEntry: false })?.isFile()) {
+      missingMediaSet.add(relHit);
+      return false;
     }
-    masterCandidates.push(
+    if (ffprobe) {
+      const mp = probeNleMediaFile(ffprobe, candidateAbs, 'video', { allowShortAudio: Boolean(flags['allow-short-audio']), allowAudioOffset: Boolean(flags['allow-audio-offset']) });
+      if (!mp.ok) {
+        invalidMedia.push(`${relHit}: ${mp.error}`);
+        return false;
+      }
+      if (mp.width !== manifest.width || mp.height !== manifest.height) {
+        invalidMedia.push(`${relHit}: dimensions mismatch (actual ${mp.width}x${mp.height} vs timeline ${manifest.width}x${manifest.height})`);
+        return false;
+      }
+      if (Math.abs(mp.fps - exactFps) > fpsTol) {
+        invalidMedia.push(`${relHit}: fps mismatch (actual ${mp.fps.toFixed(3)} vs timeline ${exactFps})`);
+        return false;
+      }
+      if (mp.actualFrames < manifest.durationInFrames) {
+        invalidMedia.push(`${relHit}: decodable frames ${mp.actualFrames} < required ${manifest.durationInFrames}`);
+        masterAssetDurationFrames = mp.actualFrames;
+        return false;
+      }
+      masterAssetDurationFrames = mp.actualFrames;
+      masterHasAudio = Boolean(mp.hasAudio);
+    }
+    return true;
+  };
+  const extractStateTimeMs = (record, filePath = null) => {
+    if (isPlainJsonObject(record)) {
+      if (typeof record.updatedAtMs === 'number' && Number.isFinite(record.updatedAtMs) && record.updatedAtMs > 0) {
+        return record.updatedAtMs;
+      }
+      if (typeof record.updatedAtIso === 'string') {
+        const parsedMs = Date.parse(record.updatedAtIso);
+        if (Number.isFinite(parsedMs) && parsedMs > 0) return parsedMs;
+      }
+    }
+    if (filePath) {
+      const st = fs.statSync(filePath, { throwIfNoEntry: false });
+      if (st && Number.isFinite(st.mtimeMs) && st.mtimeMs > 0) return st.mtimeMs;
+    }
+    return 0;
+  };
+  let preSegState = null;
+  let preSegParseError = null;
+  if (hasSegStateFile) {
+    try {
+      const parsedPre = JSON.parse(fs.readFileSync(segStatePath, 'utf8').replace(/^\uFEFF/, ''));
+      if (isPlainJsonObject(parsedPre)) preSegState = parsedPre;
+      else preSegParseError = 'segments_state.json: invalid segment cache state (expected JSON object)';
+    } catch {
+      preSegParseError = 'segments_state.json: corrupt/unparseable segment cache state';
+    }
+  }
+  const segStateTimestampMs = hasSegStateFile ? extractStateTimeMs(preSegState, segStatePath) : 0;
+  const isSegCacheHealthyForCurrent = () => {
+    if (preSegState && !preSegParseError) {
+      const sm = preSegState.manifest;
+      const smMatch =
+        isPlainJsonObject(sm) &&
+        sm.compId === manifest.compId &&
+        typeof sm.entry === 'string' &&
+        sm.entry === manifest.entry &&
+        (manifest.entryHash === null ? sm.entryHash === null : sm.entryHash === manifest.entryHash) &&
+        sm.width === manifest.width &&
+        sm.height === manifest.height &&
+        sm.durationInFrames === manifest.durationInFrames &&
+        Number.isFinite(sm.fps) &&
+        Math.abs(sm.fps - exactFps) <= fpsTol &&
+        typeof sm.propsHash === 'string' &&
+        sm.propsHash === manifest.propsHash &&
+        typeof sm.assetHash === 'string' &&
+        sm.assetHash === manifest.assetHash;
+      const hasPending = Array.isArray(preSegState.pendingSegments) && preSegState.pendingSegments.length > 0;
+      const healthyMeta =
+        typeof preSegState.status === 'string' &&
+        preSegState.status === 'completed' &&
+        typeof preSegState.renderRunId === 'string' &&
+        preSegState.renderRunId.trim().length > 0 &&
+        !hasPending &&
+        isPlainJsonObject(preSegState.segments);
+      if (smMatch && healthyMeta && segItems.every((s) => fs.statSync(s.absPath, { throwIfNoEntry: false })?.isFile())) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const segManifestMatchesCurrent = Boolean(
+    preSegState &&
+      isPlainJsonObject(preSegState.manifest) &&
+      preSegState.manifest.compId === manifest.compId &&
+      preSegState.manifest.entry === manifest.entry &&
+      (manifest.entryHash === null
+        ? preSegState.manifest.entryHash === null
+        : preSegState.manifest.entryHash === manifest.entryHash) &&
+      preSegState.manifest.assetHash === manifest.assetHash &&
+      preSegState.manifest.propsHash === manifest.propsHash
+  );
+  const validateAutoMasterProvenance = (candidateAbs) => {
+    const relHit = path.relative(outDir, candidateAbs).replace(/\\/g, '/');
+    const state = readMasterRenderState(candidateAbs);
+    if (!state.exists) {
+      return {
+        ok: false,
+        error: `${relHit}: untracked master video missing ${MASTER_RENDER_STATE_FILE} (re-run render or pass --master)`,
+      };
+    }
+    if (state.error || !state.data) {
+      return { ok: false, error: `${relHit}: ${state.error || 'corrupt master render state'}` };
+    }
+    const fileKey = path.basename(candidateAbs);
+    const rec = state.data.outputs[fileKey];
+    if (!isPlainJsonObject(rec)) {
+      return {
+        ok: false,
+        error: `${relHit}: untracked master video missing from ${MASTER_RENDER_STATE_FILE} (re-run render or pass --master)`,
+      };
+    }
+    const recTimeMs = extractStateTimeMs(rec, candidateAbs);
+    if (rec.status !== 'completed') {
+      return {
+        ok: false,
+        isBlockingFailure: rec.compId === manifest.compId,
+        updatedAtMs: recTimeMs,
+        error: `${relHit}: incomplete/failed master render (status=${rec.status ?? 'missing'}; re-run render or pass --master)`,
+      };
+    }
+    if (typeof rec.renderRunId !== 'string' || rec.renderRunId.trim().length === 0) {
+      return {
+        ok: false,
+        error: `${relHit}: untracked master render missing renderRunId (re-run render or pass --master)`,
+      };
+    }
+    if (rec.compId !== manifest.compId) {
+      return {
+        ok: false,
+        error: `${relHit}: master render belongs to composition '${rec.compId ?? 'unknown'}', expected '${manifest.compId}' (re-run render for ${manifest.compId} or pass --master)`,
+      };
+    }
+    const entryMismatch =
+      typeof rec.entry !== 'string' ||
+      rec.entry !== manifest.entry ||
+      (manifest.entryHash === null ? rec.entryHash !== null : rec.entryHash !== manifest.entryHash);
+    if (entryMismatch) {
+      return {
+        ok: false,
+        error: `${relHit}: master render belongs to entry '${rec.entry ?? 'unknown'}', expected '${manifest.entry}' (re-run render with --entry ${manifest.entry} or pass --master)`,
+      };
+    }
+    const staleSpec =
+      rec.width !== manifest.width ||
+      rec.height !== manifest.height ||
+      rec.durationInFrames !== manifest.durationInFrames ||
+      !Number.isFinite(rec.fps) ||
+      Math.abs(rec.fps - exactFps) > fpsTol ||
+      typeof rec.propsHash !== 'string' ||
+      rec.propsHash !== manifest.propsHash ||
+      typeof rec.assetHash !== 'string' ||
+      rec.assetHash !== manifest.assetHash;
+    if (staleSpec) {
+      return {
+        ok: false,
+        error: `${relHit}: stale master render (project, timeline, or props changed since render; re-run render or pass --master)`,
+      };
+    }
+    if (typeof rec.sha256 !== 'string' || rec.sha256.trim().length === 0 || sha256File(candidateAbs) !== rec.sha256) {
+      return {
+        ok: false,
+        error: `${relHit}: master video sha256 mismatch against ${MASTER_RENDER_STATE_FILE} (re-run render or pass --master)`,
+      };
+    }
+    return { ok: true, updatedAtMs: recTimeMs };
+  };
+  if (explicitMasterPath) {
+    masterRelPath = path.relative(outDir, explicitMasterPath).replace(/\\/g, '/');
+    masterAbsPath = explicitMasterPath;
+    inspectMasterCandidate(explicitMasterPath);
+  } else if (!isSegCacheHealthyForCurrent()) {
+    const hasSegArtifacts = existingSegCount > 0 || hasSegStateFile;
+    const masterCandidates = [
+      path.join(projectDir, 'out', `${resolvedComp}.mp4`),
+      path.join(projectDir, 'out', `${resolvedComp}_stitched.mp4`),
       path.join(projectDir, 'out', 'output.mp4'),
-      path.join(projectDir, 'out', `${resolvedComp}.mp4`)
-    );
-    const hitMaster = masterCandidates.find((p) => fs.statSync(p, { throwIfNoEntry: false })?.isFile()) || null;
-    if (hitMaster) {
-      const relHit = path.relative(outDir, hitMaster).replace(/\\/g, '/');
-      if (ffprobe) {
-        const mp = probeNleMediaFile(ffprobe, hitMaster, 'video');
-        if (!mp.ok) {
-          invalidMedia.push(`${relHit}: ${mp.error}`);
-        } else if (Math.abs(mp.fps - exactFps) > fpsTol) {
-          invalidMedia.push(`${relHit}: fps mismatch (actual ${mp.fps.toFixed(3)} vs timeline ${exactFps})`);
-        } else if (mp.durationSec < timelineDurSec - frameTolSec) {
-          invalidMedia.push(`${relHit}: duration ${mp.durationSec.toFixed(3)}s < required ${timelineDurSec.toFixed(3)}s`);
-        } else {
-          masterRelPath = relHit;
-          masterAbsPath = hitMaster;
-          masterAssetDurationFrames = Math.max(manifest.durationInFrames, mp.actualFrames);
+    ];
+    const existingCandidates = masterCandidates.filter((p) => fs.statSync(p, { throwIfNoEntry: false })?.isFile());
+    const dirState = readMasterRenderState(path.join(projectDir, 'out', 'output.mp4'));
+    let latestFailedMasterMs = 0;
+    let latestFailedMasterRec = null;
+    if (dirState.exists && dirState.data?.outputs) {
+      for (const rec of Object.values(dirState.data.outputs)) {
+        if (!isPlainJsonObject(rec) || rec.compId !== manifest.compId || rec.status === 'completed') continue;
+        if (typeof rec.entry === 'string' && rec.entry !== manifest.entry) continue;
+        const recMs = extractStateTimeMs(rec);
+        if (recMs >= latestFailedMasterMs) {
+          latestFailedMasterMs = recMs;
+          latestFailedMasterRec = rec;
         }
-      } else {
-        masterRelPath = relHit;
-        masterAbsPath = hitMaster;
+      }
+    }
+    if (existingCandidates.length > 0) {
+      const checkedCandidates = existingCandidates.map((cand) => ({
+        cand,
+        provenance: validateAutoMasterProvenance(cand),
+      }));
+      const eligibleVerified = checkedCandidates
+        .filter((c) => {
+          if (!c.provenance.ok) return false;
+          const candMs = c.provenance.updatedAtMs || 0;
+          if (latestFailedMasterMs > 0 && candMs <= latestFailedMasterMs) return false;
+          if (!hasSegArtifacts) return true;
+          if (hasSegStateFile) {
+            return segManifestMatchesCurrent ? candMs > segStateTimestampMs : candMs >= segStateTimestampMs;
+          }
+          return false;
+        })
+        .sort((a, b) => (b.provenance.updatedAtMs || 0) - (a.provenance.updatedAtMs || 0));
+      const verified = eligibleVerified[0] || null;
+      if (verified) {
+        if (hasSegStateFile) {
+          console.log(`[NLE Relay] Detected verified single-pass master (${path.basename(verified.cand)}) completed after prior segment cache; using recovered master.`);
+        }
+        if (inspectMasterCandidate(verified.cand)) {
+          masterRelPath = path.relative(outDir, verified.cand).replace(/\\/g, '/');
+          masterAbsPath = verified.cand;
+        }
+      } else if (!hasSegArtifacts) {
+        const blockingFail = checkedCandidates.find((c) => !c.provenance.ok && c.provenance.isBlockingFailure);
+        const firstErr =
+          blockingFail?.provenance?.error ||
+          checkedCandidates.find((c) => !c.provenance.ok && typeof c.provenance.error === 'string' && c.provenance.error.trim().length > 0)?.provenance?.error;
+        if (firstErr) {
+          invalidMedia.push(firstErr);
+        } else if (latestFailedMasterRec) {
+          const prevLabel = checkedCandidates
+            .map((c) => path.relative(outDir, c.cand).replace(/\\/g, '/'))
+            .filter(Boolean)
+            .join(', ');
+          invalidMedia.push(
+            `${latestFailedMasterRec.fileName || `${resolvedComp}.mp4`}: newer incomplete/failed master render (status=${latestFailedMasterRec.status ?? 'missing'}${prevLabel ? `; supersedes prior ${prevLabel}` : ''}; re-run render or pass --master)`
+          );
+        } else {
+          const fallbackRel = path.relative(outDir, checkedCandidates[0].cand).replace(/\\/g, '/');
+          invalidMedia.push(`${fallbackRel}: master video is not eligible for current render state (re-run render or pass --master)`);
+        }
+      }
+    } else if (!hasSegArtifacts) {
+      if (dirState.exists && dirState.data?.outputs) {
+        const failedRec = Object.values(dirState.data.outputs).find(
+          (rec) =>
+            isPlainJsonObject(rec) &&
+            rec.compId === manifest.compId &&
+            rec.status !== 'completed' &&
+            (typeof rec.entry !== 'string' || rec.entry === manifest.entry)
+        );
+        if (failedRec) {
+          invalidMedia.push(
+            `${failedRec.fileName || `${resolvedComp}.mp4`}: incomplete/failed master render (status=${failedRec.status ?? 'missing'}; re-run render or pass --master)`
+          );
+        }
       }
     }
   }
-  const segments = masterRelPath
-    ? segItems.map((s) => ({
-        id: s.id,
-        title: s.title,
+  let segments;
+  if (segItems.length === 0) {
+    if (masterRelPath && manifest.durationInFrames > 0) {
+      segments = [{
+        id: resolvedComp,
+        title: resolvedComp,
         absPath: masterAbsPath,
         filePath: masterRelPath,
-        startFrame: s.startFrame,
-        endFrame: s.endFrame,
-        sourceStartFrame: s.startFrame,
+        startFrame: 0,
+        endFrame: manifest.durationInFrames - 1,
+        sourceStartFrame: 0,
         assetDurationFrames: masterAssetDurationFrames,
-      }))
-    : segItems;
+      }];
+    } else {
+      console.error('[FAIL] Cannot export NLE timeline: no renderable scenes and no master video available (define SCENES or pass --master <video.mp4>).');
+      return 1;
+    }
+  } else {
+    segments = masterRelPath
+      ? segItems.map((s) => ({
+          id: s.id,
+          title: s.title,
+          absPath: masterAbsPath,
+          filePath: masterRelPath,
+          startFrame: s.startFrame,
+          endFrame: s.endFrame,
+          sourceStartFrame: s.startFrame,
+          assetDurationFrames: masterAssetDurationFrames,
+        }))
+      : segItems;
+  }
 
-  const stemsDir = typeof flags['stems-dir'] === 'string' ? path.resolve(flags['stems-dir']) : path.join(projectDir, 'out', 'stems');
+  const stemsDir = typeof flags['stems-dir'] === 'string' ? path.resolve(flags['stems-dir'].trim()) : path.join(projectDir, 'out', 'stems');
   const stemsManifestPath = path.join(stemsDir, 'stems_manifest.json');
   const audioStems = [];
-  let loadedFromStemsManifest = false;
+  let stemsRemixGainDb = 0;
   if (fs.existsSync(stemsDir) && fs.existsSync(stemsManifestPath)) {
+    let stemsManifest = null;
+    let stemsManifestParseFailed = false;
     try {
-      const stemsManifest = JSON.parse(fs.readFileSync(stemsManifestPath, 'utf8'));
-      const stemsObj = stemsManifest?.stems;
-      if (stemsObj && typeof stemsObj === 'object' && !Array.isArray(stemsObj)) {
-        for (const [role, info] of Object.entries(stemsObj)) {
-          const relFile = typeof info === 'string' ? info : info?.file;
-          if (typeof relFile !== 'string' || relFile.trim().length === 0) continue;
-          const absStem = path.resolve(stemsDir, relFile);
-          audioStems.push({
-            role,
-            absPath: absStem,
-            filePath: path.relative(outDir, absStem).replace(/\\/g, '/'),
-            durationFrames: manifest.durationInFrames,
-          });
-        }
-        loadedFromStemsManifest = true;
-      }
+      stemsManifest = JSON.parse(fs.readFileSync(stemsManifestPath, 'utf8').replace(/^\uFEFF/, ''));
     } catch {
-      loadedFromStemsManifest = false;
+      stemsManifestParseFailed = true;
+      invalidMedia.push('stems_manifest.json: corrupt/unparseable audio stems manifest');
     }
-  }
-  if (!loadedFromStemsManifest && fs.existsSync(stemsDir)) {
-    for (const f of fs.readdirSync(stemsDir).sort()) {
-      if (f.endsWith('.wav') && f !== 'master_mix.wav') {
-        const absStem = path.join(stemsDir, f);
+    if (!stemsManifestParseFailed && (!isPlainJsonObject(stemsManifest) || !isPlainJsonObject(stemsManifest.stems))) {
+      invalidMedia.push('stems_manifest.json: invalid audio stems manifest (expected object with stems map)');
+    } else if (!stemsManifestParseFailed && stemsManifest) {
+      if (Object.keys(stemsManifest.stems).length === 0) {
+        invalidMedia.push('stems_manifest.json: stems map is empty (expected at least one audio stem entry)');
+      }
+      let parsedGainDb = null;
+      let parsedLinGain = null;
+      if (stemsManifest.remixGainDb !== undefined && stemsManifest.remixGainDb !== null) {
+        if (typeof stemsManifest.remixGainDb !== 'number' || !Number.isFinite(stemsManifest.remixGainDb)) {
+          invalidMedia.push(`stems_manifest.json: non-finite or non-numeric remixGainDb (${JSON.stringify(stemsManifest.remixGainDb)})`);
+        } else {
+          parsedGainDb = stemsManifest.remixGainDb;
+        }
+      }
+      if (stemsManifest.remixLinearGain !== undefined && stemsManifest.remixLinearGain !== null) {
+        if (typeof stemsManifest.remixLinearGain !== 'number' || !Number.isFinite(stemsManifest.remixLinearGain) || stemsManifest.remixLinearGain <= 0) {
+          invalidMedia.push(`stems_manifest.json: invalid remixLinearGain (${JSON.stringify(stemsManifest.remixLinearGain)})`);
+        } else {
+          parsedLinGain = stemsManifest.remixLinearGain;
+        }
+      }
+      if (parsedGainDb !== null && parsedLinGain !== null) {
+        const linAsDb = 20 * Math.log10(parsedLinGain);
+        if (Math.abs(linAsDb - parsedGainDb) > 0.05) {
+          invalidMedia.push(
+            `stems_manifest.json: conflicting remixGainDb (${parsedGainDb} dB) and remixLinearGain (${parsedLinGain} -> ${linAsDb.toFixed(3)} dB)`
+          );
+        }
+        stemsRemixGainDb = parsedGainDb;
+      } else if (parsedGainDb !== null) {
+        stemsRemixGainDb = parsedGainDb;
+      } else if (parsedLinGain !== null) {
+        stemsRemixGainDb = 20 * Math.log10(parsedLinGain);
+      }
+      let realStemsRoot = null;
+      try {
+        realStemsRoot = fs.realpathSync(stemsDir);
+      } catch {
+        realStemsRoot = null;
+      }
+      for (const [role, info] of Object.entries(stemsManifest.stems)) {
+        const relFile = typeof info === 'string' ? info : info?.file;
+        if (typeof relFile !== 'string' || relFile.trim().length === 0) {
+          invalidMedia.push(`stems_manifest.json[${role}]: missing stem file path`);
+          continue;
+        }
+        const absStem = path.resolve(stemsDir, relFile);
+        if (!isPathContainedInDataDir(stemsDir, absStem)) {
+          invalidMedia.push(`stems_manifest.json[${role}]: stem path '${relFile}' escapes stems directory`);
+          continue;
+        }
+        if (realStemsRoot && fs.existsSync(absStem)) {
+          try {
+            const realStem = fs.realpathSync(absStem);
+            if (!isPathContainedInDataDir(realStemsRoot, realStem)) {
+              invalidMedia.push(`stems_manifest.json[${role}]: stem symlink '${relFile}' escapes stems directory`);
+              continue;
+            }
+          } catch {
+            // IO errors surface during missing/ffprobe validation below
+          }
+        }
+        let stemGainDb = 0;
+        if (isPlainJsonObject(info) && info.gainDb !== undefined && info.gainDb !== null) {
+          if (typeof info.gainDb !== 'number' || !Number.isFinite(info.gainDb)) {
+            invalidMedia.push(`stems_manifest.json[${role}]: non-finite or non-numeric gainDb (${JSON.stringify(info.gainDb)})`);
+          } else {
+            stemGainDb = info.gainDb;
+          }
+        }
+        const effectiveGainDb = Number((stemGainDb + stemsRemixGainDb).toFixed(3));
         audioStems.push({
-          role: path.basename(f, '.wav'),
+          role,
           absPath: absStem,
           filePath: path.relative(outDir, absStem).replace(/\\/g, '/'),
           durationFrames: manifest.durationInFrames,
+          gainDb: effectiveGainDb,
         });
       }
     }
-  } else if (!loadedFromStemsManifest) {
-    const pubAudioDir = path.join(projectDir, 'public', 'audio');
-    if (fs.existsSync(pubAudioDir)) {
-      for (const f of fs.readdirSync(pubAudioDir).sort()) {
-        if (f.endsWith('.wav')) {
-          const absStem = path.join(pubAudioDir, f);
-          audioStems.push({
-            role: path.basename(f, '.wav'),
-            absPath: absStem,
-            filePath: path.relative(outDir, absStem).replace(/\\/g, '/'),
-            durationFrames: manifest.durationInFrames,
-          });
+  } else if (fs.existsSync(stemsDir)) {
+    let realStemsRoot = null;
+    try {
+      realStemsRoot = fs.realpathSync(stemsDir);
+    } catch {
+      realStemsRoot = null;
+    }
+    for (const entry of fs.readdirSync(stemsDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const f = entry.name;
+      const lower = f.toLowerCase();
+      if (!lower.endsWith('.wav') || lower === 'master_mix.wav') continue;
+      const absStem = path.join(stemsDir, f);
+      const stInfo = fs.statSync(absStem, { throwIfNoEntry: false });
+      if (!stInfo || !stInfo.isFile()) continue;
+      if (realStemsRoot) {
+        try {
+          const realStem = fs.realpathSync(absStem);
+          if (!isPathContainedInDataDir(realStemsRoot, realStem)) {
+            invalidMedia.push(`${path.relative(outDir, absStem).replace(/\\/g, '/')}: stem symlink '${f}' escapes stems directory`);
+            continue;
+          }
+        } catch {
+          continue;
         }
       }
+      audioStems.push({
+        role: f.slice(0, -4),
+        absPath: absStem,
+        filePath: path.relative(outDir, absStem).replace(/\\/g, '/'),
+        durationFrames: manifest.durationInFrames,
+        gainDb: 0,
+      });
     }
   }
 
-  const missingMediaSet = new Set();
   if (flags['require-media'] && !ffprobe) {
     console.error('[FAIL] --require-media aborted export: ffprobe binary is required to verify source media fps & duration.');
     return 1;
   }
+  const segmentDeliveryProvenance = new Map();
   if (!masterRelPath) {
+    const priorInvalidCount = invalidMedia.length;
+    let segState = null;
+    if (hasSegStateFile) {
+      try {
+        const parsedSegState = JSON.parse(fs.readFileSync(segStatePath, 'utf8').replace(/^\uFEFF/, ''));
+        if (!isPlainJsonObject(parsedSegState)) {
+          invalidMedia.push('segments_state.json: invalid segment cache state (expected JSON object)');
+        } else {
+          segState = parsedSegState;
+        }
+      } catch {
+        invalidMedia.push('segments_state.json: corrupt/unparseable segment cache state');
+      }
+      if (segState) {
+        const sm = segState.manifest;
+        if (!isPlainJsonObject(sm)) {
+          invalidMedia.push('segments_state.json: missing/invalid manifest snapshot in segment cache (re-run render-segments or pass --master)');
+        } else {
+          const manifestStale =
+            sm.compId !== manifest.compId ||
+            typeof sm.entry !== 'string' ||
+            sm.entry !== manifest.entry ||
+            (manifest.entryHash === null ? sm.entryHash !== null : sm.entryHash !== manifest.entryHash) ||
+            sm.width !== manifest.width ||
+            sm.height !== manifest.height ||
+            sm.durationInFrames !== manifest.durationInFrames ||
+            !Number.isFinite(sm.fps) ||
+            Math.abs(sm.fps - exactFps) > fpsTol ||
+            typeof sm.propsHash !== 'string' ||
+            sm.propsHash !== manifest.propsHash ||
+            typeof sm.assetHash !== 'string' ||
+            sm.assetHash !== manifest.assetHash;
+          if (manifestStale) {
+            invalidMedia.push('segments_state.json: stale segment cache (manifest differs from current project; re-run render-segments or pass --master)');
+          }
+        }
+        const hasPendingSegs = Array.isArray(segState.pendingSegments) && segState.pendingSegments.length > 0;
+        const missingStateMeta =
+          typeof segState.status !== 'string' ||
+          segState.status.trim().length === 0 ||
+          typeof segState.renderRunId !== 'string' ||
+          segState.renderRunId.trim().length === 0;
+        if (missingStateMeta) {
+          invalidMedia.push(
+            'segments_state.json: legacy/untracked segment cache missing completion status or renderRunId (re-run render-segments to verify or pass --master)'
+          );
+        } else if (segState.status !== 'completed' || hasPendingSegs) {
+          const pendingDesc = hasPendingSegs ? `, pending=${segState.pendingSegments.join(',')}` : '';
+          invalidMedia.push(
+            `segments_state.json: incomplete/interrupted segment render (status=${segState.status}${pendingDesc}; re-run render-segments to complete or pass --master)`
+          );
+        } else if (!isPlainJsonObject(segState.segments)) {
+          invalidMedia.push('segments_state.json: invalid segments map (re-run render-segments or pass --master)');
+        }
+      }
+    } else if (existingSegCount > 0) {
+      invalidMedia.push('segments_state.json: missing segment cache state for existing segments (re-run render-segments or pass --master)');
+    }
+    const verifiedState = Boolean(segState) && invalidMedia.length === priorInvalidCount;
     for (const s of segments) {
       if (!fs.statSync(s.absPath, { throwIfNoEntry: false })?.isFile()) {
         missingMediaSet.add(s.filePath);
-      } else if (ffprobe) {
-        const vp = probeNleMediaFile(ffprobe, s.absPath, 'video');
-        const durF = Math.max(1, s.endFrame - s.startFrame + 1);
-        const reqEndSec = (s.sourceStartFrame + durF) / exactFps;
-        if (!vp.ok) {
-          invalidMedia.push(`${s.filePath}: ${vp.error}`);
-        } else if (Math.abs(vp.fps - exactFps) > fpsTol) {
-          invalidMedia.push(`${s.filePath}: fps mismatch (actual ${vp.fps.toFixed(3)} vs timeline ${exactFps})`);
-        } else if (vp.durationSec < reqEndSec - frameTolSec) {
-          invalidMedia.push(`${s.filePath}: duration ${vp.durationSec.toFixed(3)}s < required ${reqEndSec.toFixed(3)}s`);
-        } else {
-          s.assetDurationFrames = Math.max(durF, vp.actualFrames);
+      } else {
+        const invalidBeforeSegment = invalidMedia.length;
+        let trackedRecord;
+        if (segState && isPlainJsonObject(segState.segments)) {
+          const rec = segState.segments[s.id];
+          const expectedDurF = Math.max(1, s.endFrame - s.startFrame + 1);
+          if (!isPlainJsonObject(rec)) {
+            invalidMedia.push(`${s.filePath}: segment '${s.id}' missing or invalid in segments_state.json (stale/untracked segment cache)`);
+          } else if (rec.status !== 'ready') {
+            invalidMedia.push(`${s.filePath}: segment '${s.id}' is incomplete (status=${rec.status ?? 'missing'})`);
+          } else if (
+            typeof rec.renderRunId !== 'string' ||
+            rec.renderRunId.trim().length === 0 ||
+            typeof segState.renderRunId !== 'string' ||
+            rec.renderRunId !== segState.renderRunId
+          ) {
+            invalidMedia.push(`${s.filePath}: segment '${s.id}' belongs to a stale or untracked render run`);
+          } else if (
+            (rec.width !== undefined && rec.width !== manifest.width) ||
+            (rec.height !== undefined && rec.height !== manifest.height)
+          ) {
+            invalidMedia.push(`${s.filePath}: segment '${s.id}' dimensions mismatch in segments_state.json (${rec.width}x${rec.height} vs ${manifest.width}x${manifest.height})`);
+          } else if (
+            rec.startFrame !== s.startFrame ||
+            rec.endFrame !== s.endFrame ||
+            (rec.frameCount !== undefined && rec.frameCount !== expectedDurF)
+          ) {
+            invalidMedia.push(`${s.filePath}: stale segment range in segments_state.json (cached ${rec.startFrame}-${rec.endFrame} vs current ${s.startFrame}-${s.endFrame})`);
+          } else if (typeof rec.sha256 !== 'string' || rec.sha256.trim().length === 0 || sha256File(s.absPath) !== rec.sha256) {
+            invalidMedia.push(`${s.filePath}: segment sha256 mismatch or missing against segments_state.json`);
+          } else {
+            trackedRecord = rec;
+          }
+        }
+        if (ffprobe) {
+          const vp = probeNleMediaFile(ffprobe, s.absPath, 'video', { allowShortAudio: Boolean(flags['allow-short-audio']), allowAudioOffset: Boolean(flags['allow-audio-offset']) });
+          const durF = Math.max(1, s.endFrame - s.startFrame + 1);
+          const reqOutFrame = s.sourceStartFrame + durF;
+          if (!vp.ok) {
+            invalidMedia.push(`${s.filePath}: ${vp.error}`);
+          } else if (vp.width !== manifest.width || vp.height !== manifest.height) {
+            invalidMedia.push(`${s.filePath}: dimensions mismatch (actual ${vp.width}x${vp.height} vs timeline ${manifest.width}x${manifest.height})`);
+          } else if (Math.abs(vp.fps - exactFps) > fpsTol) {
+            invalidMedia.push(`${s.filePath}: fps mismatch (actual ${vp.fps.toFixed(3)} vs timeline ${exactFps})`);
+          } else if (vp.actualFrames < reqOutFrame) {
+            invalidMedia.push(`${s.filePath}: decodable frames ${vp.actualFrames} < required ${reqOutFrame}`);
+            s.assetDurationFrames = vp.actualFrames;
+            s.hasAudio = Boolean(vp.hasAudio);
+          } else {
+            s.assetDurationFrames = vp.actualFrames;
+            s.hasAudio = Boolean(vp.hasAudio);
+          }
+        }
+        if (verifiedState && trackedRecord && invalidMedia.length === invalidBeforeSegment) {
+          segmentDeliveryProvenance.set(s.id, readSegmentDeliveryProvenance(trackedRecord));
         }
       }
     }
@@ -5452,6 +11670,8 @@ function runExportNle(compId, projectDir, flags) {
         const actualAudioFrames = Math.max(1, Math.round(ap.durationSec * exactFps));
         st.assetDurationFrames = actualAudioFrames;
         st.clipDurationFrames = Math.min(st.durationFrames, actualAudioFrames);
+        if (ap.channels) st.audioChannels = ap.channels;
+        if (ap.sampleRate) st.audioRate = ap.sampleRate;
         if (!flags['allow-short-audio'] && ap.durationSec < timelineDurSec - 0.15) {
           invalidMedia.push(`${st.filePath}: duration ${ap.durationSec.toFixed(3)}s < timeline ${timelineDurSec.toFixed(3)}s`);
         }
@@ -5473,35 +11693,65 @@ function runExportNle(compId, projectDir, flags) {
   const projectName = path.basename(projectDir);
   const segAssets = masterRelPath
     ? [
-        `    <asset id="r_v1" name="${xmlEscNode(resolvedComp)}" start="0s" duration="${toTime(masterAssetDurationFrames)}" hasVideo="1" format="r1" hasAudio="1">`,
+        `    <asset id="r_v1" name="${xmlEscNode(resolvedComp)}" start="0s" duration="${toTime(masterAssetDurationFrames)}" hasVideo="1" format="r1" hasAudio="${masterHasAudio ? '1' : '0'}">`,
         `      <media-rep kind="original-media" src="${xmlEscNode(toFcpxmlMediaSrcNode(masterRelPath))}"/>`,
         '    </asset>',
       ].join('\n')
     : segments.map((s, i) => {
         const assetDurF = Math.max(1, s.assetDurationFrames || (s.endFrame - s.startFrame + 1));
         return [
-          `    <asset id="r_v${i + 1}" name="${xmlEscNode(s.id)}" start="0s" duration="${toTime(assetDurF)}" hasVideo="1" format="r1" hasAudio="1">`,
+          `    <asset id="r_v${i + 1}" name="${xmlEscNode(s.id)}" start="0s" duration="${toTime(assetDurF)}" hasVideo="1" format="r1" hasAudio="${s.hasAudio !== false ? '1' : '0'}">`,
           `      <media-rep kind="original-media" src="${xmlEscNode(toFcpxmlMediaSrcNode(s.filePath))}"/>`,
           '    </asset>',
         ].join('\n');
       }).join('\n');
-  const stemAssets = audioStems.map((st, i) => [
-    `    <asset id="r_a${i + 1}" name="${xmlEscNode(st.role)}" start="0s" duration="${toTime(st.assetDurationFrames ?? st.durationFrames)}" hasAudio="1" audioSources="1" audioChannels="2" audioRate="48000">`,
-    `      <media-rep kind="original-media" src="${xmlEscNode(toFcpxmlMediaSrcNode(st.filePath))}"/>`,
-    '    </asset>',
-  ].join('\n')).join('\n');
-  const attachedStems = audioStems.map((st, i) =>
-    `            <asset-clip ref="r_a${i + 1}" lane="-${i + 1}" offset="0s" name="${xmlEscNode(st.role)}" start="0s" duration="${toTime(st.clipDurationFrames ?? st.durationFrames)}" audioRole="${xmlEscNode(st.role)}"/>`
-  ).join('\n');
-  const markerNodes = manifest.cues.map((c) => {
+  const stemAssets = audioStems.map((st, i) => {
+    const stemCh = Number.isFinite(Number(st.audioChannels)) && Number(st.audioChannels) > 0 ? Math.round(Number(st.audioChannels)) : 2;
+    const stemRate = Number.isFinite(Number(st.audioRate)) && Number(st.audioRate) > 0 ? Math.round(Number(st.audioRate)) : 48000;
+    return [
+      `    <asset id="r_a${i + 1}" name="${xmlEscNode(st.role)}" start="0s" duration="${toTime(st.assetDurationFrames ?? st.durationFrames)}" hasAudio="1" audioSources="1" audioChannels="${stemCh}" audioRate="${stemRate}">`,
+      `      <media-rep kind="original-media" src="${xmlEscNode(toFcpxmlMediaSrcNode(st.filePath))}"/>`,
+      '    </asset>',
+    ].join('\n');
+  }).join('\n');
+  const firstSegSrcIn = segments.length > 0 ? Math.max(0, Math.round(segments[0].sourceStartFrame ?? 0)) : 0;
+  const attachedStems = audioStems.map((st, i) => {
+    const attrs = `ref="r_a${i + 1}" lane="-${i + 1}" offset="${toTime(firstSegSrcIn)}" name="${xmlEscNode(st.role)}" start="0s" duration="${toTime(st.clipDurationFrames ?? st.durationFrames)}" audioRole="${xmlEscNode(st.role)}"`;
+    const gDb = Number(st.gainDb);
+    if (Number.isFinite(gDb) && Math.abs(gDb) >= 0.001) {
+      return `            <asset-clip ${attrs}>\n              <adjust-volume amount="${gDb}dB"/>\n            </asset-clip>`;
+    }
+    return `            <asset-clip ${attrs}/>`;
+  }).join('\n');
+  const markersBySeg = segments.map(() => []);
+  for (const c of manifest.cues) {
     const sf = Math.max(0, Math.round(c.startSec * exactFps));
     const df = Math.max(1, Math.round(Math.max(0.05, c.endSec - c.startSec) * exactFps));
-    return `            <marker start="${toTime(sf)}" duration="${toTime(df)}" value="${xmlEscNode(c.speaker ? `[${c.speaker}] ${c.text}` : c.text)}"/>`;
-  }).join('\n');
+    let segIdx = segments.findIndex((seg) => sf >= seg.startFrame && sf <= seg.endFrame);
+    if (segIdx < 0) {
+      segIdx = sf < segments[0].startFrame ? 0 : segments.length - 1;
+    }
+    const targetSeg = segments[segIdx];
+    const clampedTimelineStart = Math.max(targetSeg.startFrame, Math.min(targetSeg.endFrame, sf));
+    const localStart = targetSeg.sourceStartFrame + (clampedTimelineStart - targetSeg.startFrame);
+    const localDur = Math.max(1, Math.min(df, (targetSeg.endFrame + 1) - clampedTimelineStart));
+    markersBySeg[segIdx].push(
+      `            <marker start="${toTime(localStart)}" duration="${toTime(localDur)}" value="${xmlEscNode(c.speaker ? `[${c.speaker}] ${c.text}` : c.text)}"/>`
+    );
+  }
+  const videoHasAudio = masterRelPath ? Boolean(masterHasAudio) : segments.some((s) => s.hasAudio !== false);
+  const muteVideoAudio = videoHasAudio && audioStems.length > 0 && !Boolean(flags['keep-video-audio']);
+  const volumeAdjustLine = muteVideoAudio ? '            <adjust-volume amount="-96dB"/>' : '';
   const spineClips = segments.map((s, i) => {
     const durF = Math.max(1, s.endFrame - s.startFrame + 1);
     const refId = masterRelPath ? 'r_v1' : `r_v${i + 1}`;
-    const nested = i === 0 && (attachedStems || markerNodes) ? `\n${[attachedStems, markerNodes].filter(Boolean).join('\n')}\n          ` : '';
+    const segHasAudio = masterRelPath ? Boolean(masterHasAudio) : s.hasAudio !== false;
+    const segVolLine = segHasAudio ? volumeAdjustLine : '';
+    const segMarkers = markersBySeg[i].join('\n');
+    const nestedParts = i === 0
+      ? [segVolLine, attachedStems, segMarkers].filter(Boolean)
+      : [segVolLine, segMarkers].filter(Boolean);
+    const nested = nestedParts.length > 0 ? `\n${nestedParts.join('\n')}\n          ` : '';
     return `          <asset-clip ref="${refId}" offset="${toTime(s.startFrame)}" name="${xmlEscNode(s.id)}" start="${toTime(s.sourceStartFrame)}" duration="${toTime(durF)}"${nested ? `>${nested}</asset-clip>` : '/>'}`;
   }).join('\n');
 
@@ -5526,27 +11776,105 @@ function runExportNle(compId, projectDir, flags) {
     '</fcpxml>\n',
   ].filter(Boolean).join('\n');
 
-  const edlLines = [`TITLE: ${projectName}`, 'FCM: NON-DROP FRAME', ''];
+  const sanitizeEdlTextNode = (v) => String(v ?? '').replace(/[\r\n]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
+  const sanitizeEdlMediaPathNode = (v, { allowPipe = true } = {}) => {
+    const s = String(v ?? '').replace(/\\/g, '/');
+    if (!s || /[\x00-\x1f\x7f]/.test(s) || s !== s.trim()) {
+      return { ok: false, value: '', error: `unrepresentable control or boundary whitespace in media path ${JSON.stringify(s)}` };
+    }
+    if (!allowPipe && s.includes('|')) {
+      return { ok: false, value: '', error: `audio stem path contains '|' delimiter (${JSON.stringify(s)})` };
+    }
+    return { ok: true, value: s, error: null };
+  };
+  const edlLines = [`TITLE: ${sanitizeEdlTextNode(projectName)}`, 'FCM: NON-DROP FRAME', ''];
   let evtIdx = 1;
+  const expectedVideoTracks = [];
   for (const s of segments) {
     const durF = Math.max(1, s.endFrame - s.startFrame + 1);
-    const reel = s.id.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 8).padEnd(8, ' ');
+    const rawReel = s.id.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 8);
+    const reel = (rawReel || `REEL${String(evtIdx).padStart(4, '0')}`).padEnd(8, ' ');
     const srcIn = s.sourceStartFrame;
     const srcOut = s.sourceStartFrame + durF;
-    edlLines.push(`${String(evtIdx++).padStart(3, '0')}  ${reel} V     C        ${framesToSmpteNode(srcIn, nominalFps)} ${framesToSmpteNode(srcOut, nominalFps)} ${framesToSmpteNode(s.startFrame, nominalFps)} ${framesToSmpteNode(s.endFrame + 1, nominalFps)}`);
-    edlLines.push(`* FROM CLIP NAME: ${s.filePath}`);
+    const segHasAudio = masterRelPath ? Boolean(masterHasAudio) : s.hasAudio !== false;
+    const edlTrack = (segHasAudio && !muteVideoAudio) ? 'B' : 'V';
+    expectedVideoTracks.push(edlTrack);
+    const safeSegPath = sanitizeEdlMediaPathNode(s.filePath, { allowPipe: true });
+    if (!safeSegPath.ok) {
+      console.error(`[FAIL] Cannot write EDL video clip path: ${safeSegPath.error}`);
+      return 1;
+    }
+    edlLines.push(`${String(evtIdx++).padStart(3, '0')}  ${reel} ${edlTrack}     C        ${framesToSmpteNode(srcIn, nominalFps)} ${framesToSmpteNode(srcOut, nominalFps)} ${framesToSmpteNode(s.startFrame, nominalFps)} ${framesToSmpteNode(s.endFrame + 1, nominalFps)}`);
+    edlLines.push(`* FROM CLIP NAME: ${safeSegPath.value}`);
   }
   for (const st of audioStems) {
-    const reel = st.role.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 8).padEnd(8, ' ');
-    edlLines.push(`${String(evtIdx++).padStart(3, '0')}  ${reel} A     C        ${framesToSmpteNode(0, nominalFps)} ${framesToSmpteNode(st.durationFrames, nominalFps)} ${framesToSmpteNode(0, nominalFps)} ${framesToSmpteNode(st.durationFrames, nominalFps)}`);
-    edlLines.push(`* AUDIO STEM ROLE: ${st.role} | FILE: ${st.filePath}`);
+    const clipDurF = st.clipDurationFrames ?? st.durationFrames;
+    const rawReel = st.role.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 8);
+    const reel = (rawReel || `AUD${String(evtIdx).padStart(5, '0')}`).padEnd(8, ' ');
+    const safeStemRole = sanitizeEdlMediaPathNode(st.role, { allowPipe: false });
+    if (!safeStemRole.ok) {
+      console.error(`[FAIL] Cannot write EDL audio stem role: ${safeStemRole.error}`);
+      return 1;
+    }
+    const safeStemPath = sanitizeEdlMediaPathNode(st.filePath, { allowPipe: false });
+    if (!safeStemPath.ok) {
+      console.error(`[FAIL] Cannot write EDL audio stem path: ${safeStemPath.error}`);
+      return 1;
+    }
+    edlLines.push(`${String(evtIdx++).padStart(3, '0')}  ${reel} A     C        ${framesToSmpteNode(0, nominalFps)} ${framesToSmpteNode(clipDurF, nominalFps)} ${framesToSmpteNode(0, nominalFps)} ${framesToSmpteNode(clipDurF, nominalFps)}`);
+    const gDb = Number(st.gainDb);
+    const gainNote = Number.isFinite(gDb) && Math.abs(gDb) >= 0.001 ? ` | GAIN: ${gDb > 0 ? '+' : ''}${gDb}dB` : '';
+    edlLines.push(`* AUDIO STEM ROLE: ${safeStemRole.value} | FILE: ${safeStemPath.value}${gainNote}`);
   }
   for (const c of manifest.cues) {
-    edlLines.push(`* LOC: ${framesToSmpteNode(Math.round(c.startSec * exactFps), nominalFps)} YELLOW  ${c.text}`);
+    edlLines.push(`* LOC: ${framesToSmpteNode(Math.round(c.startSec * exactFps), nominalFps)} YELLOW  ${sanitizeEdlTextNode(c.text)}`);
   }
   const edl = edlLines.join('\n') + '\n';
 
-  const cleanSegments = segments.map(({ absPath: _abs, ...rest }) => rest);
+  // Round-trip self-check before writing NLE relay files to disk
+  const roundTripCheck = validateNleTimelineRoundTrip(fcpxml, edl, {
+    fps: exactFps,
+    totalFrames: manifest.durationInFrames,
+    segmentCount: segments.length,
+    stemCount: audioStems.length,
+    outDir,
+    verifyExistingMedia: Boolean(flags['require-media']),
+    expectMutedVideoAudio: muteVideoAudio,
+    expectedVideoTracks,
+    segments: segments.map((s) => ({
+      id: s.id,
+      filePath: s.filePath,
+      startFrame: s.startFrame,
+      endFrame: s.endFrame,
+      sourceStartFrame: s.sourceStartFrame,
+      assetDurationFrames: s.assetDurationFrames,
+    })),
+    audioStems: audioStems.map((st) => ({
+      role: st.role,
+      filePath: st.filePath,
+      clipDurationFrames: st.clipDurationFrames ?? st.durationFrames,
+      assetDurationFrames: st.assetDurationFrames ?? st.durationFrames,
+      gainDb: st.gainDb ?? 0,
+    })),
+  });
+  if (!roundTripCheck.ok) {
+    console.error(`[FAIL] NLE round-trip validation failed: ${roundTripCheck.errors.join('; ')}`);
+    return 1;
+  }
+
+  const masterDeliveryProvenance = masterRelPath
+    ? explicitMasterPath
+      ? { kind: 'explicit_master', reason: 'selected_with_master_option' }
+      : { kind: 'tracked_master', reason: 'matched_master_render_record' }
+    : null;
+  const cleanSegments = segments.map(({ absPath: _abs, ...rest }) => ({
+    ...rest,
+    provenance: masterDeliveryProvenance || segmentDeliveryProvenance.get(rest.id) || {
+      kind: 'unknown',
+      reason: 'segment_not_verified',
+    },
+  }));
+  const provenanceSummary = renderDeliveryProvenanceSummary(cleanSegments);
   const cleanAudioStems = audioStems.map(({ absPath: _abs, ...rest }) => rest);
   const fcpxmlPath = path.join(outDir, 'timeline.fcpxml');
   const edlPath = path.join(outDir, 'timeline.edl');
@@ -5556,17 +11884,23 @@ function runExportNle(compId, projectDir, flags) {
   fs.writeFileSync(
     metaPath,
     JSON.stringify({
-      version: '3.16.0',
+      version: resolveRuntimePluginVersion(),
       compId: manifest.compId,
+      entry: manifest.entry,
+      entryHash: manifest.entryHash,
       fps: exactFps,
       frameDuration,
       width: manifest.width,
       height: manifest.height,
       totalFrames: manifest.durationInFrames,
-      mediaMode: masterRelPath ? 'master-fallback' : 'segments',
+      mediaMode: masterRelPath ? (explicitMasterPath ? 'master-explicit' : 'master-fallback') : 'segments',
+      videoHasAudio,
+      videoAudioMuted: muteVideoAudio,
+      stemsRemixGainDb: Number(stemsRemixGainDb.toFixed(3)),
       missingMedia,
       invalidMedia,
       segments: cleanSegments,
+      provenanceSummary,
       audioStems: cleanAudioStems,
       cueCount: manifest.cues.length,
     }, null, 2) + '\n',
@@ -5576,11 +11910,18 @@ function runExportNle(compId, projectDir, flags) {
   console.log(`[NLE Relay] Exported FCPXML v1.9 + CMX3600 EDL (${segments.length} segments, ${audioStems.length} audio stems, ${manifest.durationInFrames} frames @ ${exactFps}fps):`);
   console.log(`  - ${fcpxmlPath}`);
   console.log(`  - ${edlPath}`);
+  const { counts, rerenderedUntrustedPriorBatch } = provenanceSummary;
+  console.log(`【素材来源】本轮渲染 ${counts.rendered} 段 · 可信缓存 ${counts.verified_cache} 段 · 成片切片 ${counts.patch_master_slice} 段 · 手选母片 ${counts.explicit_master} 段 · 自动匹配母片 ${counts.tracked_master} 段 · 未知 ${counts.unknown} 段`);
+  if (rerenderedUntrustedPriorBatch > 0) {
+    const rerendered = cleanSegments.filter((s) => s.provenance.reason === 'untrusted_prior_batch');
+    const listed = rerendered.slice(0, 8).map((s) => JSON.stringify(s.id)).join('、');
+    console.log(`【素材来源】${rerenderedUntrustedPriorBatch} 段因旧缓存批次未经验证而重新渲染：${listed}${rerendered.length > 8 ? ' 等（详见 JSON）' : ''}。`);
+  }
   console.log('NLE_RELAY_EXPORT_OK=1');
   return 0;
 }
 
-function runSelfTest() {
+async function runSelfTest() {
   const td = fs.mkdtempSync(path.join(os.tmpdir(), 'qa_gate_selftest_'));
   let code = 1;
   try {
@@ -5788,7 +12129,10 @@ function runSelfTest() {
     fs.mkdirSync(surgicalSegDir, { recursive: true });
     const oldPlan = buildSegmentPlan(mf60, {}, { ...verifiedSettings, entry: 'src/old_entry.ts' });
     const fakeSegmentsState = {
-      version: '3.18.0',
+      version: resolveRuntimePluginVersion(),
+      status: 'completed',
+      renderRunId: 'run-surgical-base',
+      pendingSegments: [],
       manifest: { compId: mf60.compId, width: mf60.width, height: mf60.height, fps: mf60.fps },
       segments: {},
     };
@@ -5808,6 +12152,8 @@ function runSelfTest() {
         signature: seg.signature,
         sha256: sha256File(fp),
         source: 'rendered',
+        status: 'ready',
+        renderRunId: 'run-surgical-base',
       };
     }
     fs.writeFileSync(path.join(surgicalSegDir, 'segments_state.json'), JSON.stringify(fakeSegmentsState, null, 2), 'utf8');
@@ -5817,6 +12163,7 @@ function runSelfTest() {
       seg,
       segFile: path.join(surgicalSegDir, seg.fileName),
       previous: fakeSegmentsState.segments[seg.id],
+      prevState: fakeSegmentsState,
       prevManifest: fakeSegmentsState.manifest,
       manifest: mf60,
       mutedSegments: true,
@@ -5833,6 +12180,7 @@ function runSelfTest() {
         seg,
         segFile: path.join(surgicalSegDir, seg.fileName),
         previous: fakeSegmentsState.segments[seg.id],
+        prevState: fakeSegmentsState,
         prevManifest: fakeSegmentsState.manifest,
         manifest: mf60,
         mutedSegments: true,
@@ -5994,7 +12342,10 @@ function runSelfTest() {
         !isOomOrConnResetError(new Error('WebGL2 context lost on canvas')) ||
         !isOomOrConnResetError(new Error('at commitPassiveMountOnFiber (bundle.js:123:45)')) ||
         !isOomOrConnResetError(new Error('Frame Glitch Audit failed on segment act-3: white-flash')) ||
-        isOomOrConnResetError(new Error('TypeScript syntax error'))) {
+        isOomOrConnResetError(new Error('TypeScript syntax error')) ||
+        isOomOrConnResetError(new Error('cancelRender: Asset not found')) ||
+        !isDeterministicCancelRenderError(new Error('cancelRender: Asset not found')) ||
+        isDeterministicCancelRenderError(new Error('cancelRender: ShaderCanvas waiting for WebGL2 context restore timed out after 8000ms.'))) {
       throw new Error('Unexpected isOomOrConnResetError classification');
     }
     const collector = createRemotionLogCollector();
@@ -6109,6 +12460,52 @@ function runSelfTest() {
     if (!fcpxmlOut.includes('<fcpxml version="1.9">') || !fcpxmlOut.includes('duration="480/60s"') || !edlOut.includes('FCM: NON-DROP FRAME')) {
       throw new Error('NLE relay files missing expected FCPXML 1.9 or CMX3600 EDL markers');
     }
+    const nleRtOk = validateNleTimelineRoundTrip(fcpxmlOut, edlOut, { fps: 60, totalFrames: 480, segmentCount: 4, stemCount: 0 });
+    if (!nleRtOk.ok) {
+      throw new Error(`Expected validateNleTimelineRoundTrip to pass, got: ${nleRtOk.errors.join('; ')}`);
+    }
+    const nleRtBadAsset = validateNleTimelineRoundTrip(
+      fcpxmlOut.replace('<asset id="r_v1"', '<asset id="r_v1" src="bad.mp4"'),
+      edlOut,
+      { fps: 60, totalFrames: 480, segmentCount: 4, stemCount: 0 }
+    );
+    if (nleRtBadAsset.ok || !nleRtBadAsset.errors.some((e) => e.includes('must not carry src='))) {
+      throw new Error('Expected validateNleTimelineRoundTrip to reject <asset src=...>');
+    }
+    const nleRtBadRole = validateNleTimelineRoundTrip(
+      fcpxmlOut.replace('<asset-clip ref="r_v1"', '<asset-clip ref="r_v1" role="dialogue"'),
+      edlOut,
+      { fps: 60, totalFrames: 480, segmentCount: 4, stemCount: 0 }
+    );
+    if (nleRtBadRole.ok || !nleRtBadRole.errors.some((e) => e.includes('must use audioRole='))) {
+      throw new Error('Expected validateNleTimelineRoundTrip to reject <asset-clip role=...>');
+    }
+
+    // Sequential full choice rollback must walk backward monotonically without ping-ponging
+    const rbProj = path.join(td, 'proj_seq_rollback');
+    fs.mkdirSync(path.join(rbProj, 'src', 'data'), { recursive: true });
+    fs.writeFileSync(path.join(rbProj, 'src', 'data', 'timeline.ts'), tl60, 'utf8');
+    if (runChoiceCommand('apply', 'B+C', rbProj, {}) !== 0 ||
+        runChoiceCommand('apply', 'act-2=D', rbProj, {}) !== 0 ||
+        runChoiceCommand('apply', 'act-1=E', rbProj, {}) !== 0) {
+      throw new Error('Failed to seed choice history for sequential rollback test');
+    }
+    if (runChoiceCommand('rollback', undefined, rbProj, {}) !== 0 ||
+        loadProjectChoices(rbProj)?.current?.sceneVariants?.['act-1'] !== 'B' ||
+        loadProjectChoices(rbProj)?.current?.sceneVariants?.['act-2'] !== 'D') {
+      throw new Error(`First full rollback mismatch: ${JSON.stringify(loadProjectChoices(rbProj)?.current)}`);
+    }
+    if (runChoiceCommand('rollback', undefined, rbProj, {}) !== 0 ||
+        loadProjectChoices(rbProj)?.current?.sceneVariants?.['act-1'] !== 'B' ||
+        loadProjectChoices(rbProj)?.current?.sceneVariants?.['act-2'] !== 'C') {
+      throw new Error(`Second consecutive full rollback ping-ponged: ${JSON.stringify(loadProjectChoices(rbProj)?.current)}`);
+    }
+    if (runChoiceCommand('rollback', undefined, rbProj, {}) !== 0) {
+      throw new Error('Third rollback expected to return to seed R0');
+    }
+    if (runChoiceCommand('rollback', undefined, rbProj, {}) === 0) {
+      throw new Error('Fourth rollback beyond oldest seed history must fail cleanly');
+    }
 
     // Choice files are authoritative. Their corruption or an unavailable Studio target must not erase prior choices.
     const choicesPath = getProjectChoicesPath(proj60);
@@ -6186,6 +12583,11 @@ function runSelfTest() {
     };
     if (analyzeGate4Probe(fakeVideo, '1.00', nanProbe, td, { 'allow-silent': true, 'skip-flash-scan': true, 'min-bitrate-mbps': '10' }) === 0) {
       throw new Error('Expected N/A/NaN video bitrate with --min-bitrate-mbps to fail Gate 4');
+    }
+    const silentVideoProbe = { ...fakeProbe, streams: [fakeProbe.streams[0]] };
+    if (analyzeGate4Probe(fakeVideo, '1.00', silentVideoProbe, td, { 'allow-silent': true, 'min-bitrate-mbps': '10', 'ffmpeg-bin': 'none' }) === 0 ||
+        analyzeGate4Probe(fakeVideo, '1.00', silentVideoProbe, td, { 'allow-silent': true, 'skip-flash-scan': true, 'min-bitrate-mbps': '10', 'ffmpeg-bin': 'none' }) !== 0) {
+      throw new Error('Expected missing ffmpeg flash-scan without --skip-flash-scan to return UNVERIFIED (exit 1)');
     }
 
     // 11. CLI boolean flags & --from-manifest non-greedy parsing
@@ -6275,8 +12677,8 @@ function runSelfTest() {
       path.join(ntscProj, 'src', 'data', 'timeline.ts'),
       [
         'export const FPS = 23.976;',
-        'export const WIDTH = 1920;',
-        'export const HEIGHT = 1080;',
+        'export const WIDTH = 160;',
+        'export const HEIGHT = 90;',
         `export const ${durKey} = 4;`,
         "export const SCENES = [{ id: 'act-1', startSec: 0, endSec: 2 }, { id: 'act-2', startSec: 2, endSec: 4 }];",
         `export const ${cuesKey} = [{ startSec: 0.2, endSec: 1.5, text: '测试片段' }];`,
@@ -6341,7 +12743,25 @@ function runSelfTest() {
         '-frames:v', '96', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest',
         ntscMasterOut,
       ], { stdio: 'ignore' });
+      const ntscManifestPre = resolveRenderManifest(ntscProj, 'MainComposition', {});
       const ntscNleMasterDir = path.join(ntscProj, 'out', 'nle_master');
+      if (runExportNle('MainComposition', ntscProj, { 'out-dir': ntscNleMasterDir, 'require-media': true, 'ffprobe-bin': testFfprobe }) === 0) {
+        throw new Error('Expected export-nle --require-media to reject untracked output.mp4 without .master_render_state.json');
+      }
+      writeMasterRenderStateEntry(ntscMasterOut, {
+        renderRunId: 'ntsc-test-run-1',
+        compId: ntscManifestPre.compId,
+        entry: ntscManifestPre.entry,
+        entryHash: ntscManifestPre.entryHash,
+        width: ntscManifestPre.width,
+        height: ntscManifestPre.height,
+        fps: ntscManifestPre.fps,
+        durationInFrames: ntscManifestPre.durationInFrames,
+        propsHash: ntscManifestPre.propsHash,
+        assetHash: ntscManifestPre.assetHash,
+        status: 'completed',
+        sha256: sha256File(ntscMasterOut),
+      });
       if (runExportNle('MainComposition', ntscProj, { 'out-dir': ntscNleMasterDir, 'require-media': true, 'ffprobe-bin': testFfprobe }) !== 0) {
         throw new Error('Expected export-nle --require-media to succeed with verified 96f 23.976fps output.mp4 + valid WAV stem');
       }
@@ -6353,6 +12773,43 @@ function runSelfTest() {
           masterNleMeta.missingMedia.length !== 0 ||
           masterNleMeta.invalidMedia.length !== 0) {
         throw new Error(`Expected master fallback asset slicing in FCPXML: ${masterFcpxml}`);
+      }
+      const ntscManifest = resolveRenderManifest(ntscProj, 'MainComposition', {});
+      const ntscPlan = buildSegmentPlan(ntscManifest, {});
+      const ntscSegDir = path.join(ntscProj, 'out', '.segments_MainComposition');
+      fs.mkdirSync(ntscSegDir, { recursive: true });
+      for (const seg of ntscPlan) {
+        fs.copyFileSync(ntscMasterOut, path.join(ntscSegDir, seg.fileName));
+      }
+      fs.writeFileSync(
+        path.join(ntscSegDir, 'segments_state.json'),
+        JSON.stringify({
+          version: '3.27.0',
+          manifest: {
+            compId: ntscManifest.compId,
+            width: ntscManifest.width,
+            height: ntscManifest.height,
+            fps: ntscManifest.fps,
+            durationInFrames: ntscManifest.durationInFrames,
+            propsHash: 'stale_props_hash',
+            assetHash: ntscManifest.assetHash,
+          },
+          segments: {},
+        }, null, 2),
+        'utf8'
+      );
+      const staleSegNleDir = path.join(ntscProj, 'out', 'nle_stale_segs');
+      if (runExportNle('MainComposition', ntscProj, { 'out-dir': staleSegNleDir, 'require-media': true, 'ffprobe-bin': testFfprobe }) === 0) {
+        throw new Error('Expected export-nle --require-media to reject stale segments_state.json cache');
+      }
+      const explicitMasterNleDir = path.join(ntscProj, 'out', 'nle_explicit_master');
+      if (runExportNle('MainComposition', ntscProj, { 'out-dir': explicitMasterNleDir, master: ntscMasterOut, 'require-media': true, 'ffprobe-bin': testFfprobe }) !== 0) {
+        throw new Error('Expected export-nle --master to override existing segments directory');
+      }
+      const explicitFcpxml = fs.readFileSync(path.join(explicitMasterNleDir, 'timeline.fcpxml'), 'utf8');
+      const explicitMeta = JSON.parse(fs.readFileSync(path.join(explicitMasterNleDir, 'nle_relay_manifest.json'), 'utf8'));
+      if (explicitMeta.mediaMode !== 'master-explicit' || !explicitFcpxml.includes('output.mp4')) {
+        throw new Error(`Expected master-explicit NLE export to use output.mp4: meta=${JSON.stringify(explicitMeta)}`);
       }
     }
 
@@ -6389,14 +12846,18 @@ function runSelfTest() {
       throw new Error(`Expected --fps and --duration before --props in buildSegmentRenderArgs: ${fpsSegArgs.join(' ')}`);
     }
     const probe30 = { video: { codecName: 'h264', profile: 'High', pixFmt: 'yuv420p', width: 1920, height: 1080, timeBase: '1/15360', fps: 30 } };
+    const probe2997 = { video: { codecName: 'h264', profile: 'High', pixFmt: 'yuv420p', width: 1920, height: 1080, timeBase: '1/15360', fps: 29.97 } };
+    const probe23976 = { video: { codecName: 'h264', profile: 'High', pixFmt: 'yuv420p', width: 1920, height: 1080, timeBase: '1/15360', fps: 24000 / 1001 } };
     if (!canStreamCopySegments([probe30, probe30], ['rendered', 'rendered'], 30) ||
-        canStreamCopySegments([probe30, probe30], ['rendered', 'rendered'], 60)) {
-      throw new Error('canStreamCopySegments must reject fps deviation > 0.05 against targetFps');
+        canStreamCopySegments([probe30, probe30], ['rendered', 'rendered'], 60) ||
+        canStreamCopySegments([probe2997, probe2997], ['rendered', 'rendered'], 30) ||
+        !canStreamCopySegments([probe23976, probe23976], ['rendered', 'rendered'], 23.976)) {
+      throw new Error('canStreamCopySegments must reject fps deviation > 0.01 against targetFps (including 29.97 vs 30)');
     }
     const patchIsoSeg = { id: 'act-1', startFrame: 0, endFrame: 29, frameCount: 30, signature: 'sig-current' };
     const patchIsoFile = path.join(td, 'patched_seg.mp4');
     fs.writeFileSync(patchIsoFile, 'patched-bytes', 'utf8');
-    const patchPrevState = {
+    const patchPrevRec = {
       fileName: 'seg_01_act-1.mp4',
       compId: 'MainComposition',
       width: 1920,
@@ -6409,12 +12870,23 @@ function runSelfTest() {
       signature: null,
       source: 'patched-from-mp4',
       sha256: sha256File(patchIsoFile),
+      status: 'ready',
+      renderRunId: 'run-patch-iso',
+    };
+    const patchPrevFullState = {
+      version: resolveRuntimePluginVersion(),
+      status: 'completed',
+      renderRunId: 'run-patch-iso',
+      pendingSegments: [],
+      manifest: { compId: 'MainComposition', width: 1920, height: 1080, fps: 30 },
+      segments: { 'act-1': patchPrevRec },
     };
     const isoAutoAction = evaluateSegmentReuseDecision({
       seg: patchIsoSeg,
       segFile: patchIsoFile,
-      previous: patchPrevState,
-      prevManifest: { compId: 'MainComposition', width: 1920, height: 1080, fps: 30 },
+      previous: patchPrevRec,
+      prevState: patchPrevFullState,
+      prevManifest: patchPrevFullState.manifest,
       manifest: { compId: 'MainComposition', width: 1920, height: 1080, fps: 30 },
       mutedSegments: true,
       surgicalMode: false,
@@ -6423,8 +12895,9 @@ function runSelfTest() {
     const isoSurgicalAction = evaluateSegmentReuseDecision({
       seg: patchIsoSeg,
       segFile: patchIsoFile,
-      previous: patchPrevState,
-      prevManifest: { compId: 'MainComposition', width: 1920, height: 1080, fps: 30 },
+      previous: patchPrevRec,
+      prevState: patchPrevFullState,
+      prevManifest: patchPrevFullState.manifest,
       manifest: { compId: 'MainComposition', width: 1920, height: 1080, fps: 30 },
       mutedSegments: true,
       surgicalMode: true,
@@ -6446,7 +12919,7 @@ function runSelfTest() {
     const dirtyScratchProj = path.join(td, 'proj_dirty_scratch');
     fs.mkdirSync(path.join(dirtyScratchProj, 'scratch'), { recursive: true });
     fs.writeFileSync(path.join(dirtyScratchProj, 'scratch', 'leftover.mp4'), 'dirty', 'utf8');
-    if (analyzeGate4Probe(fakeVideo, '1.00', nanProbe, dirtyScratchProj, { 'allow-silent': true, 'skip-flash-scan': true, 'min-bitrate-mbps': '1' }) !== 1 ||
+    if (analyzeGate4Probe(fakeVideo, '1.00', { ...fakeProbe, streams: [fakeProbe.streams[0]] }, dirtyScratchProj, { 'allow-silent': true, 'skip-flash-scan': true, 'min-bitrate-mbps': '10' }) !== 1 ||
         analyzeGate4Probe(fakeVideo, '1.00', { ...fakeProbe, streams: [fakeProbe.streams[0]] }, dirtyScratchProj, { 'allow-silent': true, 'skip-flash-scan': true, 'allow-dirty-scratch': true, 'min-bitrate-mbps': '10' }) !== 0) {
       throw new Error('Gate 4 dirty scratch dir must fail unless --allow-dirty-scratch is passed');
     }
@@ -6574,24 +13047,41 @@ function runSelfTest() {
       ], { stdio: 'ignore' });
       fs.writeFileSync(
         path.join(verifyProj, 'node_modules', '@remotion', 'cli', 'remotion-cli.js'),
-        "const fs = require('fs'); fs.copyFileSync(process.env.MOCK_SRC, process.argv[5]);\n",
+        "const fs = require('fs'); if (process.env.MOCK_ACTION === 'noop') process.exit(0); if (process.env.MOCK_TEXT !== undefined) { fs.writeFileSync(process.argv[5], process.env.MOCK_TEXT); process.exit(0); } fs.copyFileSync(process.env.MOCK_SRC, process.argv[5]);\n",
         'utf8'
       );
       process.env.MOCK_SRC = badVideoSrc;
       const badOut = path.join(verifyProj, 'out', 'bad_out.mp4');
-      if (runRenderMaster('MainComposition', verifyProj, { out: badOut }) === 0) {
-        throw new Error('runRenderMaster must fail ffprobe verification when output frame count/fps mismatches manifest');
+      const verifyManifestPath = path.join(verifyProj, 'out', 'render_manifest.json');
+      if ((await runRenderMaster('MainComposition', verifyProj, { out: badOut })) === 0 ||
+          fs.existsSync(badOut) ||
+          fs.existsSync(verifyManifestPath)) {
+        throw new Error('runRenderMaster must fail ffprobe verification cleanly without leaving bad mp4 or render_manifest.json');
       }
       process.env.MOCK_SRC = goodVideoSrc;
       const goodOut = path.join(verifyProj, 'out', 'good_out.mp4');
-      if (runRenderMaster('MainComposition', verifyProj, { out: goodOut }) !== 0) {
+      if ((await runRenderMaster('MainComposition', verifyProj, { out: goodOut })) !== 0) {
         throw new Error('runRenderMaster expected to pass when output matches manifest frames/fps/duration');
       }
       const rmJson = JSON.parse(fs.readFileSync(path.join(verifyProj, 'out', 'render_manifest.json'), 'utf8'));
       if ('projectDir' in rmJson || rmJson.projectName !== path.basename(verifyProj)) {
         throw new Error(`Expected sanitized render_manifest.json with projectName and no projectDir: ${JSON.stringify(rmJson)}`);
       }
+      // #05: runRenderMaster must fail cleanly and preserve existing output when CLI exits 0 with no file or ffprobe is unavailable
+      const keepBytes = fs.readFileSync(goodOut);
       delete process.env.MOCK_SRC;
+      process.env.MOCK_ACTION = 'noop';
+      if ((await runRenderMaster('MainComposition', verifyProj, { out: goodOut })) === 0 ||
+          !fs.readFileSync(goodOut).equals(keepBytes)) {
+        throw new Error('runRenderMaster must fail and preserve prior output when subprocess exits 0 without writing output');
+      }
+      delete process.env.MOCK_ACTION;
+      process.env.MOCK_TEXT = 'Not MP4';
+      if ((await runRenderMaster('MainComposition', verifyProj, { out: goodOut, 'ffprobe-bin': 'none' })) === 0 ||
+          !fs.readFileSync(goodOut).equals(keepBytes)) {
+        throw new Error('runRenderMaster must fail and preserve prior output when ffprobe is unavailable with manifest');
+      }
+      delete process.env.MOCK_TEXT;
     }
 
     // 16. Multi-module stripTsAndRunTimeline + <CinemaShot>/<CinemaTransitionDirector> overlap expansion + --no-overlap-expand
@@ -6629,11 +13119,11 @@ function runSelfTest() {
     fs.mkdirSync(ovSegDir, { recursive: true });
     const ovRenderOpts = { compId: 'MainComposition', bitrate: '12M', audioBitrate: '256k', mutedSegments: false, propsJson: null, glBackend: process.platform === 'win32' ? 'angle' : null, segBrowser: null };
     const ovPlanBase = buildSegmentPlan(overlapMf, {}, { entry: 'src/index.ts', entryHash: null, preBundle: true, ...ovRenderOpts });
-    const ovState = { version: '3.18.0', manifest: { compId: 'MainComposition', width: 1920, height: 1080, fps: 24 }, segments: {} };
+    const ovState = { version: resolveRuntimePluginVersion(), status: 'completed', renderRunId: 'run-ov-base', pendingSegments: [], manifest: { compId: 'MainComposition', entry: overlapMf.entry, entryHash: overlapMf.entryHash, width: 1920, height: 1080, fps: 24 }, segments: {} };
     for (const seg of ovPlanBase) {
       const fp = path.join(ovSegDir, seg.fileName);
       fs.writeFileSync(fp, `cached-${seg.id}`, 'utf8');
-      ovState.segments[seg.id] = { fileName: seg.fileName, compId: 'MainComposition', width: 1920, height: 1080, fps: 24, startFrame: seg.startFrame, endFrame: seg.endFrame, frameCount: seg.frameCount, mutedSegments: false, signature: seg.signature, sha256: sha256File(fp), source: 'rendered' };
+      ovState.segments[seg.id] = { fileName: seg.fileName, compId: 'MainComposition', width: 1920, height: 1080, fps: 24, startFrame: seg.startFrame, endFrame: seg.endFrame, frameCount: seg.frameCount, mutedSegments: false, signature: seg.signature, sha256: sha256File(fp), source: 'rendered', status: 'ready', renderRunId: 'run-ov-base' };
     }
     fs.writeFileSync(path.join(ovSegDir, 'segments_state.json'), JSON.stringify(ovState), 'utf8');
     const ovExpandRun = spawnSync(
@@ -6757,7 +13247,7 @@ function runSelfTest() {
       fs.mkdirSync(path.join(fbRangeProj, 'src', 'data'), { recursive: true });
       fs.mkdirSync(path.join(fbRangeProj, 'scratch'), { recursive: true });
       fs.writeFileSync(path.join(fbRangeProj, 'src', 'data', 'timeline.ts'), goodTl, 'utf8');
-      fs.writeFileSync(path.join(fbRangeProj, 'src', 'index.tsx'), 'import { Composition } from "remotion"; export const Reg = () => (<Composition id="AltComp" fps={60} durationInFrames={120} width={320} height={180} />);', 'utf8');
+      fs.writeFileSync(path.join(fbRangeProj, 'src', 'index.tsx'), 'import { Composition } from "remotion"; export const Reg = () => (<><Composition id="MainComposition" fps={24} durationInFrames={240} width={1920} height={1080} /><Composition id="AltComp" fps={60} durationInFrames={120} width={320} height={180} /></>);', 'utf8');
       const idxSpecs = parseRootCompositionSpecs(fbRangeProj, { width: 1920, height: 1080, fps: 24 }, 'src/index.tsx');
       if (idxSpecs.AltComp?.fps !== 60 || idxSpecs.AltComp?.durationInFrames !== 120 || idxSpecs.AltComp?.width !== 320) {
         throw new Error(`Expected parseRootCompositionSpecs to parse src/index.tsx: ${JSON.stringify(idxSpecs)}`);
@@ -6767,6 +13257,25 @@ function runSelfTest() {
         '-y', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=red:s=160x90:r=24:d=0.625',
         '-frames:v', '15', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', scratch24Path,
       ], { stdio: 'ignore' });
+      const fbRangeMf = resolveRenderManifest(fbRangeProj, 'MainComposition', {});
+      fs.writeFileSync(
+        `${scratch24Path}.meta.json`,
+        JSON.stringify({
+          version: 1,
+          compId: 'MainComposition',
+          entry: fbRangeMf.entry,
+          entryHash: fbRangeMf.entryHash,
+          startSec: 0.11,
+          endSec: 0.71,
+          fps: 24,
+          scale: 0.5,
+          everyNthFrame: 1,
+          propsHash: fbRangeMf.propsHash,
+          assetHash: fbRangeMf.assetHash,
+          sha256: sha256File(scratch24Path),
+        }, null, 2) + '\n',
+        'utf8'
+      );
       if (runFeedbackCommand(fbRangeProj, { at: '0.41', pad: '0.3', note: '24fps red flash' }) !== 0) {
         throw new Error('Expected feedback without --fps to auto-match 24fps scratch preview');
       }
@@ -6780,7 +13289,7 @@ function runSelfTest() {
         throw new Error('Expected feedback --replay 1 to restore 24fps archived file after timeline FPS change');
       }
       const fb24Probe = probeSegmentMedia(testFfprobe, fb24RestoredOut, true);
-      if (fb24Probe.frames !== 15 || Math.abs((fb24Probe.video?.fps || 0) - 24) > 0.05) {
+      if (fb24Probe.frames !== 15 || Math.abs((fb24Probe.video?.fps || 0) - 24) > 0.01) {
         throw new Error(`Expected restored replay file to stay 24fps/15f, got ${JSON.stringify(fb24Probe)}`);
       }
       fs.rmSync(scratch24Path, { force: true });
@@ -6877,6 +13386,3270 @@ function runSelfTest() {
     if (runGate1(g1Proj, { 'no-tsc': true }) !== 0) {
       throw new Error('Expected Gate 1 to pass once active font includes Ext-G codepoint <= 0x323af');
     }
+    const strippedUrlCheck = stripJsComments('const u = "http://a/*b*/"; // Math.random()\n/* multi\nline */ const x = 1;');
+    if (!strippedUrlCheck.includes('"http://a/*b*/"') || strippedUrlCheck.includes('Math.random') || (strippedUrlCheck.match(/\n/g) || []).length !== 2) {
+      throw new Error(`stripJsComments failed string preservation or line-count parity: ${strippedUrlCheck}`);
+    }
+
+    // 20. v3.28.1 Regressions: Gate 4 corrupted video & probeSegmentMedia countFrames (#01/S2), interrupted segment state (#02),
+    //     --patch-from sha256 cache check (#03), and NLE strict frames / zero-scene / short-audio EDL / multi-scene markers (#06-#09)
+    const patchChangeSeg = { id: 'act-1', startFrame: 0, endFrame: 29, frameCount: 30, signature: 'sig-current' };
+    const patchChangeFile = path.join(td, 'patched_hash_seg.mp4');
+    fs.writeFileSync(patchChangeFile, 'patched-bytes-red', 'utf8');
+    const patchHashPrev = {
+      fileName: 'seg_01_act-1.mp4',
+      compId: 'MainComposition',
+      width: 1920,
+      height: 1080,
+      fps: 30,
+      startFrame: 0,
+      endFrame: 29,
+      frameCount: 30,
+      mutedSegments: true,
+      signature: null,
+      source: 'patched-from-mp4',
+      patchFromSha256: 'sha_red_master',
+      sha256: sha256File(patchChangeFile),
+      status: 'ready',
+      renderRunId: 'run-a',
+    };
+    const patchHashPrevState = {
+      version: resolveRuntimePluginVersion(),
+      status: 'completed',
+      renderRunId: 'run-a',
+      pendingSegments: [],
+      manifest: { compId: 'MainComposition', width: 1920, height: 1080, fps: 30 },
+      segments: { 'act-1': patchHashPrev },
+    };
+    const samePatchAction = evaluateSegmentReuseDecision({
+      seg: patchChangeSeg,
+      segFile: patchChangeFile,
+      previous: patchHashPrev,
+      prevState: patchHashPrevState,
+      prevManifest: patchHashPrevState.manifest,
+      manifest: { compId: 'MainComposition', width: 1920, height: 1080, fps: 30 },
+      mutedSegments: true,
+      surgicalMode: true,
+      hasPatchFrom: true,
+      patchFromSha256: 'sha_red_master',
+    });
+    const switchedPatchAction = evaluateSegmentReuseDecision({
+      seg: patchChangeSeg,
+      segFile: patchChangeFile,
+      previous: patchHashPrev,
+      prevState: patchHashPrevState,
+      prevManifest: patchHashPrevState.manifest,
+      manifest: { compId: 'MainComposition', width: 1920, height: 1080, fps: 30 },
+      mutedSegments: true,
+      surgicalMode: true,
+      hasPatchFrom: true,
+      patchFromSha256: 'sha_blue_master',
+    });
+    const pendingReuseAction = evaluateSegmentReuseDecision({
+      seg: patchChangeSeg,
+      segFile: patchChangeFile,
+      previous: { ...patchHashPrev, status: 'pending' },
+      prevState: patchHashPrevState,
+      prevManifest: patchHashPrevState.manifest,
+      manifest: { compId: 'MainComposition', width: 1920, height: 1080, fps: 30 },
+      mutedSegments: true,
+      surgicalMode: true,
+      hasPatchFrom: false,
+    });
+    if (samePatchAction !== 'REUSED_PATCH' || switchedPatchAction !== 'EXTRACT_PATCH' || pendingReuseAction !== 'RENDER') {
+      throw new Error(`Unexpected patch-from hash / pending reuse decisions: same=${samePatchAction}, switched=${switchedPatchAction}, pending=${pendingReuseAction}`);
+    }
+
+    if (testFfmpeg && testFfprobe) {
+      const v328Dir = path.join(td, 'proj_v328_reg');
+      fs.mkdirSync(path.join(v328Dir, 'src', 'data'), { recursive: true });
+      fs.mkdirSync(path.join(v328Dir, 'out', 'stems'), { recursive: true });
+      const tlTwoAct = [
+        'export const FPS = 30;',
+        'export const WIDTH = 160;',
+        'export const HEIGHT = 90;',
+        `export const ${durKey} = 2;`,
+        "export const SCENES = [{ id: 'a', startSec: 0, endSec: 1 }, { id: 'b', startSec: 1, endSec: 2 }];",
+        `export const ${cuesKey} = [{ startSec: 0.5, endSec: 0.8, text: 'first' }, { startSec: 1.2, endSec: 1.8, text: 'last' }];`,
+      ].join('\n');
+      fs.writeFileSync(path.join(v328Dir, 'src', 'data', 'timeline.ts'), tlTwoAct, 'utf8');
+
+      // #01 & S2: Build 60-frame MP4 with intact AAC audio and zero out video samples 30..59 in mdat
+      const avFull = path.join(v328Dir, 'avfull.mp4');
+      const avDamaged = path.join(v328Dir, 'avdamaged.mp4');
+      execFileSync(testFfmpeg, [
+        '-y', '-v', 'error',
+        '-f', 'lavfi', '-i', 'color=c=red:s=160x90:r=30:d=2',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=2',
+        '-af', 'volume=-14dB',
+        '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '128k',
+        '-movflags', '+faststart',
+        avFull,
+      ], { stdio: 'ignore' });
+
+      const corruptTailVideoSamples = (srcFile, dstFile, keepSamples = 30) => {
+        const buf = Buffer.from(fs.readFileSync(srcFile));
+        const iterBoxes = (start, end) => {
+          const list = [];
+          let pos = start;
+          while (pos + 8 <= end) {
+            let size = buf.readUInt32BE(pos);
+            const type = buf.toString('ascii', pos + 4, pos + 8);
+            let hdr = 8;
+            if (size === 1 && pos + 16 <= end) {
+              size = Number(buf.readBigUInt64BE(pos + 8));
+              hdr = 16;
+            } else if (size === 0) {
+              size = end - pos;
+            }
+            if (size < hdr || pos + size > end) break;
+            list.push({ type, start: pos, dataStart: pos + hdr, end: pos + size });
+            pos += size;
+          }
+          return list;
+        };
+        const findChild = (start, end, target) => iterBoxes(start, end).find((b) => b.type === target);
+        const moov = findChild(0, buf.length, 'moov');
+        if (!moov) throw new Error('Test MP4 missing moov box');
+        for (const trak of iterBoxes(moov.dataStart, moov.end).filter((b) => b.type === 'trak')) {
+          const mdia = findChild(trak.dataStart, trak.end, 'mdia');
+          const hdlr = mdia && findChild(mdia.dataStart, mdia.end, 'hdlr');
+          if (!hdlr || buf.toString('ascii', hdlr.dataStart + 8, hdlr.dataStart + 12) !== 'vide') continue;
+          const minf = findChild(mdia.dataStart, mdia.end, 'minf');
+          const stbl = minf && findChild(minf.dataStart, minf.end, 'stbl');
+          const stsz = stbl && findChild(stbl.dataStart, stbl.end, 'stsz');
+          const stsc = stbl && findChild(stbl.dataStart, stbl.end, 'stsc');
+          const stco = stbl && findChild(stbl.dataStart, stbl.end, 'stco');
+          if (!stsz || !stsc || !stco) continue;
+          const uniformSize = buf.readUInt32BE(stsz.dataStart + 4);
+          const sampleCount = buf.readUInt32BE(stsz.dataStart + 8);
+          const sampleSizes = [];
+          for (let i = 0; i < sampleCount; i++) {
+            sampleSizes.push(uniformSize !== 0 ? uniformSize : buf.readUInt32BE(stsz.dataStart + 12 + i * 4));
+          }
+          const scCount = buf.readUInt32BE(stsc.dataStart + 4);
+          const scEntries = [];
+          for (let i = 0; i < scCount; i++) {
+            scEntries.push({
+              firstChunk: buf.readUInt32BE(stsc.dataStart + 8 + i * 12),
+              samplesPerChunk: buf.readUInt32BE(stsc.dataStart + 12 + i * 12),
+            });
+          }
+          const coCount = buf.readUInt32BE(stco.dataStart + 4);
+          let sIdx = 0;
+          for (let c = 0; c < coCount && sIdx < sampleCount; c++) {
+            const chunkNum = c + 1;
+            let spc = scEntries[0].samplesPerChunk;
+            for (const entry of scEntries) {
+              if (chunkNum >= entry.firstChunk) spc = entry.samplesPerChunk;
+            }
+            let off = buf.readUInt32BE(stco.dataStart + 8 + c * 4);
+            for (let k = 0; k < spc && sIdx < sampleCount; k++, sIdx++) {
+              const sz = sampleSizes[sIdx];
+              if (sIdx >= keepSamples && off + sz <= buf.length) {
+                buf.fill(0, off, off + sz);
+              }
+              off += sz;
+            }
+          }
+        }
+        fs.writeFileSync(dstFile, buf);
+      };
+      corruptTailVideoSamples(avFull, avDamaged, 30);
+
+      if (runGate4(avFull, v328Dir, { 'from-manifest': 'MainComposition', 'min-bitrate-mbps': '0.001', 'ffmpeg-bin': testFfmpeg, 'ffprobe-bin': testFfprobe }) !== 0) {
+        throw new Error('Expected intact 60f MP4 to pass Gate 4');
+      }
+      const damagedProbe = probeSegmentMedia(testFfprobe, avDamaged, true);
+      if (damagedProbe.frames >= 60 || damagedProbe.containerFrames !== 60) {
+        throw new Error(`Expected probeSegmentMedia(..., true) on damaged MP4 not to fall back to container 60 frames: ${JSON.stringify(damagedProbe)}`);
+      }
+      if (runGate4(avDamaged, v328Dir, { 'from-manifest': 'MainComposition', 'min-bitrate-mbps': '0.001', 'ffmpeg-bin': testFfmpeg, 'ffprobe-bin': testFfprobe }) === 0 ||
+          runGate4(avDamaged, v328Dir, { 'from-manifest': 'MainComposition', 'min-bitrate-mbps': '0.001', 'allow-flash-frames': true, 'skip-flash-scan': true, 'ffmpeg-bin': testFfmpeg, 'ffprobe-bin': testFfprobe }) === 0) {
+        throw new Error('Gate 4 must reject corrupted half-decoded MP4 even with --allow-flash-frames / --skip-flash-scan');
+      }
+      console.log('GATE4_CORRUPT_VIDEO_BLOCKED=1');
+
+      // #03 end-to-end --patch-from MP4 switch (red -> blue)
+      const redMaster = path.join(v328Dir, 'red_master.mp4');
+      const blueMaster = path.join(v328Dir, 'blue_master.mp4');
+      execFileSync(testFfmpeg, [
+        '-y', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=red:s=160x90:r=30:d=2',
+        '-c:v', 'libx264', '-pix_fmt', 'yuv420p', redMaster,
+      ], { stdio: 'ignore' });
+      execFileSync(testFfmpeg, [
+        '-y', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=blue:s=160x90:r=30:d=2',
+        '-c:v', 'libx264', '-pix_fmt', 'yuv420p', blueMaster,
+      ], { stdio: 'ignore' });
+      const mfTwo = resolveRenderManifest(v328Dir, 'MainComposition', {});
+      const planTwo = buildSegmentPlan(mfTwo, { 'only-scenes': 'a' }, {});
+      const segDirTwo = resolveDefaultSegDir(v328Dir, 'MainComposition', {});
+      fs.mkdirSync(segDirTwo, { recursive: true });
+      const segAFile = path.join(segDirTwo, planTwo[0].fileName);
+      const segBFile = path.join(segDirTwo, planTwo[1].fileName);
+      execFileSync(testFfmpeg, [
+        '-y', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=green:s=160x90:r=30:d=1',
+        '-c:v', 'libx264', '-pix_fmt', 'yuv420p', segAFile,
+      ], { stdio: 'ignore' });
+      const redSlice = extractPatchSegmentsFromMp4({
+        patchFromPath: redMaster,
+        extractSegs: [{ ...planTwo[1], segFile: segBFile }],
+        manifest: mfTwo,
+        ffmpeg: testFfmpeg,
+        ffprobe: testFfprobe,
+        bitrate: '2M',
+        audioBitrate: '128k',
+        mutedSegments: true,
+      });
+      const prevPatchState = {
+        version: resolveRuntimePluginVersion(),
+        status: 'completed',
+        renderRunId: 'run-patch-1',
+        pendingSegments: [],
+        manifest: { compId: mfTwo.compId, entry: mfTwo.entry, entryHash: mfTwo.entryHash, width: mfTwo.width, height: mfTwo.height, fps: mfTwo.fps, durationInFrames: mfTwo.durationInFrames, propsHash: mfTwo.propsHash, assetHash: mfTwo.assetHash },
+        segments: {
+          a: { fileName: planTwo[0].fileName, compId: mfTwo.compId, width: mfTwo.width, height: mfTwo.height, fps: mfTwo.fps, startFrame: 0, endFrame: 29, frameCount: 30, mutedSegments: true, signature: planTwo[0].signature, sha256: sha256File(segAFile), source: 'rendered', status: 'ready', renderRunId: 'run-patch-1' },
+          b: { fileName: planTwo[1].fileName, compId: mfTwo.compId, width: mfTwo.width, height: mfTwo.height, fps: mfTwo.fps, startFrame: 30, endFrame: 59, frameCount: 30, mutedSegments: true, signature: null, patchFromSha256: sha256File(redMaster), sha256: redSlice.get('b').sha256, source: 'patched-from-mp4', status: 'ready', renderRunId: 'run-patch-1' },
+        },
+      };
+      const switchAct = evaluateSegmentReuseDecision({
+        seg: planTwo[1],
+        segFile: segBFile,
+        previous: prevPatchState.segments.b,
+        prevState: prevPatchState,
+        prevManifest: prevPatchState.manifest,
+        manifest: mfTwo,
+        mutedSegments: true,
+        surgicalMode: true,
+        hasPatchFrom: true,
+        patchFromSha256: sha256File(blueMaster),
+      });
+      if (switchAct !== 'EXTRACT_PATCH') {
+        throw new Error(`Expected switching --patch-from from red to blue MP4 to re-extract, got ${switchAct}`);
+      }
+
+      // #02: Interrupted render state must be rejected by export-nle --require-media even with matching manifest & valid mp4 files
+      const interruptedState = {
+        ...prevPatchState,
+        status: 'in_progress',
+        renderRunId: 'run-interrupted-2',
+        pendingSegments: ['b'],
+        segments: {
+          a: { ...prevPatchState.segments.a, renderRunId: 'run-interrupted-2', status: 'ready' },
+          b: { ...prevPatchState.segments.b, renderRunId: 'run-patch-1', status: 'pending' },
+        },
+      };
+      fs.writeFileSync(path.join(segDirTwo, 'segments_state.json'), JSON.stringify(interruptedState, null, 2), 'utf8');
+      if (runExportNle('MainComposition', v328Dir, { 'out-dir': path.join(v328Dir, 'nle_interrupted'), 'require-media': true, 'ffprobe-bin': testFfprobe }) === 0) {
+        throw new Error('Expected export-nle --require-media to reject interrupted in_progress / mixed-run segments');
+      }
+
+      // #09 (segment mode): completing segments allows export-nle and places 'last' marker (frame 36) inside segment b at start=6/30s
+      const completedSegState = {
+        ...prevPatchState,
+        status: 'completed',
+        renderRunId: 'run-patch-1',
+        pendingSegments: [],
+        segments: {
+          a: { ...prevPatchState.segments.a, renderRunId: 'run-patch-1', status: 'ready' },
+          b: { ...prevPatchState.segments.b, renderRunId: 'run-patch-1', status: 'ready' },
+        },
+      };
+      fs.writeFileSync(path.join(segDirTwo, 'segments_state.json'), JSON.stringify(completedSegState, null, 2), 'utf8');
+      const segNleDir = path.join(v328Dir, 'nle_seg_markers');
+      if (runExportNle('MainComposition', v328Dir, { 'out-dir': segNleDir, 'require-media': true, 'ffprobe-bin': testFfprobe }) !== 0) {
+        throw new Error('Expected export-nle --require-media on completed two-segment project to pass');
+      }
+      const segFcpxml = fs.readFileSync(path.join(segNleDir, 'timeline.fcpxml'), 'utf8');
+      const segBClipMatch = segFcpxml.match(/<asset-clip[^>]*name="b"[^>]*>([\s\S]*?)<\/asset-clip>/);
+      if (!segBClipMatch || !segBClipMatch[1].includes('start="6/30s"') || !segBClipMatch[1].includes('value="last"')) {
+        throw new Error(`Expected second-scene cue marker at 6/30s inside segment b clip:\n${segFcpxml}`);
+      }
+      const badMarkerFcpxml = segFcpxml
+        .replace(/<asset-clip[^>]*name="b"[^>]*>[\s\S]*?<\/asset-clip>/, '<asset-clip ref="r_v2" offset="30/30s" name="b" start="0s" duration="30/30s"/>')
+        .replace('value="first"/>', 'value="first"/>\n            <marker start="36/30s" duration="18/30s" value="last"/>');
+      const badMarkerCheck = validateNleTimelineRoundTrip(
+        badMarkerFcpxml,
+        fs.readFileSync(path.join(segNleDir, 'timeline.edl'), 'utf8'),
+        { fps: 30, totalFrames: 60, segmentCount: 2, stemCount: 0 }
+      );
+      if (badMarkerCheck.ok || !badMarkerCheck.errors.some((e) => e.includes('outside parent clip'))) {
+        throw new Error('Expected validateNleTimelineRoundTrip to catch out-of-bounds marker inside clip a');
+      }
+
+      // #06: 59-frame complete MP4 & damaged 30/60 MP4 must fail export-nle --require-media
+      const red59 = path.join(v328Dir, 'red59.mp4');
+      execFileSync(testFfmpeg, [
+        '-y', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=red:s=160x90:r=30:d=2',
+        '-frames:v', '59', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', red59,
+      ], { stdio: 'ignore' });
+      if (runExportNle('MainComposition', v328Dir, { 'out-dir': path.join(v328Dir, 'nle_59'), master: red59, 'require-media': true, 'ffprobe-bin': testFfprobe }) === 0 ||
+          runExportNle('MainComposition', v328Dir, { 'out-dir': path.join(v328Dir, 'nle_dmg'), master: avDamaged, 'require-media': true, 'ffprobe-bin': testFfprobe }) === 0) {
+        throw new Error('Expected export-nle --require-media to reject 59-frame short master and corrupted 30/60 master');
+      }
+
+      // #08: 0.5s short audio stem + --allow-short-audio -> both FCPXML & EDL out points equal 15 frames (00:00:00:15)
+      execFileSync(testFfmpeg, [
+        '-y', '-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=0.5',
+        '-ac', '2', '-c:a', 'pcm_s16le', path.join(v328Dir, 'out', 'stems', 'music.wav'),
+      ], { stdio: 'ignore' });
+      const shortAudNleDir = path.join(v328Dir, 'nle_short_audio');
+      if (runExportNle('MainComposition', v328Dir, { 'out-dir': shortAudNleDir, master: avFull, 'require-media': true, 'allow-short-audio': true, 'ffprobe-bin': testFfprobe }) !== 0) {
+        throw new Error('Expected export-nle --allow-short-audio with intact 60f master to pass');
+      }
+      const shortAudEdl = fs.readFileSync(path.join(shortAudNleDir, 'timeline.edl'), 'utf8');
+      const shortAudFcpxml = fs.readFileSync(path.join(shortAudNleDir, 'timeline.fcpxml'), 'utf8');
+      if (!shortAudEdl.includes('00:00:00:00 00:00:00:15 00:00:00:00 00:00:00:15') ||
+          !shortAudFcpxml.includes('duration="15/30s"') ||
+          !shortAudFcpxml.includes('start="36/30s"')) {
+        throw new Error(`Expected matching 15f audio out point in EDL & master marker at 36/30s:\nEDL:\n${shortAudEdl}\nXML:\n${shortAudFcpxml}`);
+      }
+
+      // #07: zero-scene timeline (SCENES=[]) must fail when no master exists and export single full clip when master provided
+      const zeroSceneProj = path.join(td, 'proj_zero_scenes');
+      fs.mkdirSync(path.join(zeroSceneProj, 'src', 'data'), { recursive: true });
+      fs.writeFileSync(
+        path.join(zeroSceneProj, 'src', 'data', 'timeline.ts'),
+        `export const FPS = 30;\nexport const WIDTH = 160;\nexport const HEIGHT = 90;\nexport const ${durKey} = 2;\nexport const SCENES = [];\n`,
+        'utf8'
+      );
+      if (runExportNle('MainComposition', zeroSceneProj, { 'out-dir': path.join(zeroSceneProj, 'nle_none'), 'ffprobe-bin': testFfprobe }) === 0) {
+        throw new Error('Expected zero-scene export-nle without any master video to fail');
+      }
+      const zeroWithMasterDir = path.join(zeroSceneProj, 'nle_master');
+      if (runExportNle('MainComposition', zeroSceneProj, { 'out-dir': zeroWithMasterDir, master: avFull, 'require-media': true, 'ffprobe-bin': testFfprobe }) !== 0) {
+        throw new Error('Expected zero-scene export-nle with intact 60f master to generate single full clip');
+      }
+      const zeroMeta = JSON.parse(fs.readFileSync(path.join(zeroWithMasterDir, 'nle_relay_manifest.json'), 'utf8'));
+      if (zeroMeta.segments.length !== 1 || zeroMeta.segments[0].startFrame !== 0 || zeroMeta.segments[0].endFrame !== 59) {
+        throw new Error(`Expected single 0..59 clip for zero-scene master export, got ${JSON.stringify(zeroMeta.segments)}`);
+      }
+
+      // #09 regression: two scenes with no audio stems and cues ONLY in scene b (clip a is self-closing <asset-clip .../>)
+      const onlyAct2CueProj = path.join(td, 'proj_only_act2_cue');
+      fs.mkdirSync(path.join(onlyAct2CueProj, 'src', 'data'), { recursive: true });
+      fs.writeFileSync(
+        path.join(onlyAct2CueProj, 'src', 'data', 'timeline.ts'),
+        [
+          'export const FPS = 30;',
+          'export const WIDTH = 160;',
+          'export const HEIGHT = 90;',
+          `export const ${durKey} = 2;`,
+          "export const SCENES = [{ id: 'a', startSec: 0, endSec: 1 }, { id: 'b', startSec: 1, endSec: 2 }];",
+          `export const ${cuesKey} = [{ startSec: 1.2, endSec: 1.8, text: 'only-act2' }];`,
+        ].join('\n'),
+        'utf8'
+      );
+      const onlyAct2OutDir = path.join(onlyAct2CueProj, 'out', 'nle_only_act2');
+      if (runExportNle('MainComposition', onlyAct2CueProj, { 'out-dir': onlyAct2OutDir, master: avFull, 'require-media': true, 'ffprobe-bin': testFfprobe }) !== 0) {
+        throw new Error('Expected export-nle with self-closing clip a and marker-bearing clip b to pass round-trip validation');
+      }
+      const onlyAct2Xml = fs.readFileSync(path.join(onlyAct2OutDir, 'timeline.fcpxml'), 'utf8');
+      const act2SelfCloseCheck = onlyAct2Xml.match(/<asset-clip[^>]*name="a"[^>]*\/>/);
+      const act2MarkerCheck = onlyAct2Xml.match(/<asset-clip[^>]*name="b"[^>]*>([\s\S]*?)<\/asset-clip>/);
+      if (!act2SelfCloseCheck || !act2MarkerCheck || !act2MarkerCheck[1].includes('start="36/30s"') || !act2MarkerCheck[1].includes('value="only-act2"')) {
+        throw new Error(`Unexpected FCPXML for self-closing clip a + marker in clip b:\n${onlyAct2Xml}`);
+      }
+
+      // 21. v3.28.1 recheck regressions: legacy untracked cache (#1), failed-first-render no fallback (#2),
+      //     dimension mismatch (#3), fragmented MP4 decoded frame fallback (#4), custom render decodability guard (#5)
+      // #1: Legacy v3.28.0 segments_state.json missing status/renderRunId must be rejected under --require-media
+      const legacySegDir = path.join(td, 'legacy_seg_cache');
+      fs.mkdirSync(legacySegDir, { recursive: true });
+      const legacyAFile = path.join(legacySegDir, planTwo[0].fileName);
+      const legacyBFile = path.join(legacySegDir, planTwo[1].fileName);
+      fs.copyFileSync(segAFile, legacyAFile);
+      fs.copyFileSync(segBFile, legacyBFile);
+      const legacyState = {
+        version: '3.28.0',
+        manifest: { compId: mfTwo.compId, entry: mfTwo.entry, entryHash: mfTwo.entryHash, width: mfTwo.width, height: mfTwo.height, fps: mfTwo.fps, durationInFrames: mfTwo.durationInFrames, propsHash: mfTwo.propsHash, assetHash: mfTwo.assetHash },
+        segments: {
+          a: { fileName: planTwo[0].fileName, compId: mfTwo.compId, width: mfTwo.width, height: mfTwo.height, fps: mfTwo.fps, startFrame: 0, endFrame: 29, frameCount: 30, mutedSegments: true, signature: planTwo[0].signature, sha256: sha256File(legacyAFile), source: 'rendered' },
+          b: { fileName: planTwo[1].fileName, compId: mfTwo.compId, width: mfTwo.width, height: mfTwo.height, fps: mfTwo.fps, startFrame: 30, endFrame: 59, frameCount: 30, mutedSegments: true, signature: planTwo[1].signature, sha256: sha256File(legacyBFile), source: 'rendered' },
+        },
+      };
+      fs.writeFileSync(path.join(legacySegDir, 'segments_state.json'), JSON.stringify(legacyState, null, 2), 'utf8');
+      if (runExportNle('MainComposition', v328Dir, { 'seg-dir': legacySegDir, 'out-dir': path.join(v328Dir, 'nle_legacy'), 'require-media': true, 'ffprobe-bin': testFfprobe }) === 0) {
+        throw new Error('Expected export-nle --require-media to reject legacy segments_state.json lacking status/renderRunId');
+      }
+
+      // #2: Incomplete segments_state.json with 0 segment MP4s must NOT silently fall back to stale out/output.mp4
+      const staleMasterPath = path.join(v328Dir, 'out', 'output.mp4');
+      fs.copyFileSync(avFull, staleMasterPath);
+      const failedFirstSegDir = path.join(td, 'failed_first_seg');
+      fs.mkdirSync(failedFirstSegDir, { recursive: true });
+      const failedFirstState = {
+        version: resolveRuntimePluginVersion(),
+        status: 'in_progress',
+        renderRunId: 'run-failed-first',
+        manifest: { compId: mfTwo.compId, entry: mfTwo.entry, entryHash: mfTwo.entryHash, width: mfTwo.width, height: mfTwo.height, fps: mfTwo.fps, durationInFrames: mfTwo.durationInFrames, propsHash: mfTwo.propsHash, assetHash: mfTwo.assetHash },
+        pendingSegments: ['a', 'b'],
+        segments: {
+          a: { fileName: planTwo[0].fileName, compId: mfTwo.compId, width: mfTwo.width, height: mfTwo.height, fps: mfTwo.fps, startFrame: 0, endFrame: 29, frameCount: 30, renderRunId: null, status: 'pending' },
+          b: { fileName: planTwo[1].fileName, compId: mfTwo.compId, width: mfTwo.width, height: mfTwo.height, fps: mfTwo.fps, startFrame: 30, endFrame: 59, frameCount: 30, renderRunId: null, status: 'pending' },
+        },
+      };
+      fs.writeFileSync(path.join(failedFirstSegDir, 'segments_state.json'), JSON.stringify(failedFirstState, null, 2), 'utf8');
+      if (runExportNle('MainComposition', v328Dir, { 'seg-dir': failedFirstSegDir, 'out-dir': path.join(v328Dir, 'nle_failed_first'), 'require-media': true, 'ffprobe-bin': testFfprobe }) === 0) {
+        throw new Error('Expected export-nle --require-media with pending segments_state.json (0 seg files) to fail instead of delivering stale out/output.mp4');
+      }
+      fs.rmSync(staleMasterPath, { force: true });
+
+      // #3: Dynamic dimensions mismatch (manifest 90x160 vs actual 160x90) must fail both runRenderMaster & export-nle
+      const dimProj = path.join(td, 'proj_dim_mismatch');
+      fs.mkdirSync(path.join(dimProj, 'src', 'data'), { recursive: true });
+      fs.mkdirSync(path.join(dimProj, 'node_modules', '@remotion', 'cli'), { recursive: true });
+      fs.writeFileSync(path.join(dimProj, 'node_modules', '@remotion', 'cli', 'package.json'), JSON.stringify({ name: '@remotion/cli', version: '4.0.500' }), 'utf8');
+      fs.writeFileSync(
+        path.join(dimProj, 'node_modules', '@remotion', 'cli', 'remotion-cli.js'),
+        `const fs = require('fs'); fs.copyFileSync(${JSON.stringify(avFull)}, process.argv[5]);\n`,
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(dimProj, 'src', 'data', 'timeline.ts'),
+        [
+          'export const FPS = 30;',
+          'export const WIDTH = 90;',
+          'export const HEIGHT = 160;',
+          `export const ${durKey} = 2;`,
+          "export const SCENES = [{ id: 'a', startSec: 0, endSec: 1 }, { id: 'b', startSec: 1, endSec: 2 }];",
+        ].join('\n'),
+        'utf8'
+      );
+      const dimOut = path.join(dimProj, 'out', 'output.mp4');
+      fs.mkdirSync(path.dirname(dimOut), { recursive: true });
+      fs.writeFileSync(dimOut, 'PRESERVE_ORIGINAL', 'utf8');
+      if ((await runRenderMaster('MainComposition', dimProj, { entry: 'src/index.tsx', out: dimOut, 'ffprobe-bin': testFfprobe })) === 0) {
+        throw new Error('Expected runRenderMaster to reject 160x90 output against 90x160 manifest');
+      }
+      if (fs.readFileSync(dimOut, 'utf8') !== 'PRESERVE_ORIGINAL') {
+        throw new Error('Expected failed runRenderMaster dimension check to preserve existing output');
+      }
+      if (runExportNle('MainComposition', dimProj, { 'out-dir': path.join(dimProj, 'nle_master'), master: avFull, 'require-media': true, 'ffprobe-bin': testFfprobe }) === 0) {
+        throw new Error('Expected export-nle --require-media to reject 160x90 master against 90x160 manifest');
+      }
+      const dimMf = resolveRenderManifest(dimProj, 'MainComposition', {});
+      const dimSegDir = path.join(dimProj, 'out', '.segments_MainComposition');
+      fs.mkdirSync(dimSegDir, { recursive: true });
+      const dimPlan = buildSegmentPlan(dimMf, {});
+      fs.copyFileSync(segAFile, path.join(dimSegDir, dimPlan[0].fileName));
+      fs.copyFileSync(segBFile, path.join(dimSegDir, dimPlan[1].fileName));
+      fs.writeFileSync(
+        path.join(dimSegDir, 'segments_state.json'),
+        JSON.stringify({
+          version: resolveRuntimePluginVersion(),
+          status: 'completed',
+          renderRunId: 'run-dim',
+          manifest: { compId: dimMf.compId, entry: dimMf.entry, entryHash: dimMf.entryHash, width: dimMf.width, height: dimMf.height, fps: dimMf.fps, durationInFrames: dimMf.durationInFrames, propsHash: dimMf.propsHash, assetHash: dimMf.assetHash },
+          pendingSegments: [],
+          segments: {
+            a: { fileName: dimPlan[0].fileName, compId: dimMf.compId, width: dimMf.width, height: dimMf.height, fps: dimMf.fps, startFrame: 0, endFrame: 29, frameCount: 30, signature: dimPlan[0].signature, sha256: sha256File(path.join(dimSegDir, dimPlan[0].fileName)), renderRunId: 'run-dim', status: 'ready' },
+            b: { fileName: dimPlan[1].fileName, compId: dimMf.compId, width: dimMf.width, height: dimMf.height, fps: dimMf.fps, startFrame: 30, endFrame: 59, frameCount: 30, signature: dimPlan[1].signature, sha256: sha256File(path.join(dimSegDir, dimPlan[1].fileName)), renderRunId: 'run-dim', status: 'ready' },
+          },
+        }, null, 2),
+        'utf8'
+      );
+      if (runExportNle('MainComposition', dimProj, { 'out-dir': path.join(dimProj, 'nle_segs'), 'require-media': true, 'ffprobe-bin': testFfprobe }) === 0) {
+        throw new Error('Expected export-nle --require-media to reject 160x90 segment files against 90x160 manifest');
+      }
+
+      // #4: Fragmented MP4 (no nb_frames + >2.016s padded AAC duration, exact 60 decoded frames) must pass Gate 4
+      const fragMp4 = path.join(v328Dir, 'frag_60f.mp4');
+      execFileSync(testFfmpeg, [
+        '-y', '-v', 'error',
+        '-f', 'lavfi', '-i', 'color=c=blue:s=160x90:r=30:d=2',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=2.12',
+        '-af', 'volume=-14dB',
+        '-frames:v', '60', '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac', '-b:a', '128k',
+        '-movflags', '+frag_keyframe+empty_moov',
+        fragMp4,
+      ], { stdio: 'ignore' });
+      const fragProbe = probeSegmentMedia(testFfprobe, fragMp4, true);
+      if (fragProbe.decodedFrames !== 60) {
+        throw new Error(`Expected fragmented MP4 fixture to have 60 decoded frames, got ${fragProbe.decodedFrames}`);
+      }
+      if (runGate4(fragMp4, v328Dir, { 'from-manifest': 'MainComposition', 'min-bitrate-mbps': '0.001', 'ffmpeg-bin': testFfmpeg, 'ffprobe-bin': testFfprobe }) !== 0) {
+        throw new Error('Expected Gate 4 to pass valid 60-frame fragmented MP4 using decodedFrames');
+      }
+
+      // #5: Custom project without src/data/timeline.ts must reject undecodable output and preserve existing MP4
+      const customProj = path.join(td, 'proj_custom_no_manifest');
+      fs.mkdirSync(path.join(customProj, 'node_modules', '@remotion', 'cli'), { recursive: true });
+      fs.writeFileSync(path.join(customProj, 'node_modules', '@remotion', 'cli', 'package.json'), JSON.stringify({ name: '@remotion/cli', version: '4.0.500' }), 'utf8');
+      fs.writeFileSync(
+        path.join(customProj, 'node_modules', '@remotion', 'cli', 'remotion-cli.js'),
+        "require('fs').writeFileSync(process.argv[5], 'invalid video');\n",
+        'utf8'
+      );
+      const customOut = path.join(customProj, 'out', 'existing.mp4');
+      fs.mkdirSync(path.dirname(customOut), { recursive: true });
+      fs.copyFileSync(avFull, customOut);
+      const origCustomSha = sha256File(customOut);
+      if ((await runRenderMaster('MainComposition', customProj, { entry: 'src/index.tsx', out: customOut, 'ffprobe-bin': testFfprobe })) === 0) {
+        throw new Error('Expected runRenderMaster without manifest to reject plain-text garbage output when ffprobe is available');
+      }
+      if (sha256File(customOut) !== origCustomSha) {
+        throw new Error('Expected rejected custom render to preserve valid existing output file');
+      }
+
+      // 22. v3.28.1 five audit regressions:
+      //     #4 block overwrite when !manifest & !ffprobe, #1 block stale/failed master fallback,
+      //     #2 multi-comp prefers CompId.mp4 and rejects wrong-comp output.mp4,
+      //     #3 null / non-object segments_state.json bypass, #5 display rotation swapped width/height
+
+      // #4: Custom project without src/data/timeline.ts AND without ffprobe must refuse overwrite and keep existing MP4 intact
+      if ((await runRenderMaster('MainComposition', customProj, { entry: 'src/index.tsx', out: customOut, 'ffprobe-bin': 'none' })) === 0) {
+        throw new Error('Expected runRenderMaster without manifest AND without ffprobe to refuse overwriting existing MP4');
+      }
+      if (sha256File(customOut) !== origCustomSha) {
+        throw new Error('Expected custom render without ffprobe to preserve valid existing output bytes');
+      }
+
+      // #1 & #2: Master provenance tracking (failed/stale render rejection + multi-composition isolation)
+      const provProj = path.join(td, 'proj_master_provenance');
+      fs.mkdirSync(path.join(provProj, 'src', 'data'), { recursive: true });
+      fs.mkdirSync(path.join(provProj, 'node_modules', '@remotion', 'cli'), { recursive: true });
+      fs.writeFileSync(path.join(provProj, 'node_modules', '@remotion', 'cli', 'package.json'), JSON.stringify({ name: '@remotion/cli', version: '4.0.547' }), 'utf8');
+      const provBlueMaster = path.join(provProj, 'blue_src.mp4');
+      execFileSync(testFfmpeg, [
+        '-y', '-v', 'error',
+        '-f', 'lavfi', '-i', 'color=c=blue:s=160x90:r=30:d=2',
+        '-f', 'lavfi', '-i', 'sine=frequency=520:sample_rate=48000:duration=2',
+        '-af', 'volume=-14dB',
+        '-frames:v', '60', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '128k',
+        provBlueMaster,
+      ], { stdio: 'ignore' });
+      fs.writeFileSync(
+        path.join(provProj, 'node_modules', '@remotion', 'cli', 'remotion-cli.js'),
+        "const fs = require('fs'); if (process.env.PROV_FAIL === '1') process.exit(1); fs.copyFileSync(process.env.PROV_SRC, process.argv[5]);\n",
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(provProj, 'src', 'data', 'timeline.ts'),
+        [
+          'export const FPS = 30;',
+          'export const WIDTH = 160;',
+          'export const HEIGHT = 90;',
+          `export const ${durKey} = 2;`,
+          "export const SCENES = [{ id: 'a', startSec: 0, endSec: 1 }, { id: 'b', startSec: 1, endSec: 2 }];",
+        ].join('\n'),
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(provProj, 'src', 'Root.tsx'),
+        [
+          "import React from 'react';",
+          "import { Composition } from 'remotion';",
+          'export const Root = () => (',
+          '  <>',
+          '    <Composition id="MainComposition" width={160} height={90} fps={30} durationInFrames={60} component={() => null} />',
+          '    <Composition id="Alternate" width={160} height={90} fps={30} durationInFrames={60} component={() => null} />',
+          '  </>',
+          ');',
+        ].join('\n'),
+        'utf8'
+      );
+      fs.writeFileSync(path.join(provProj, 'src', 'index.tsx'), "export const VER = 'v1';\n", 'utf8');
+      const assertReleaseFrameColor = (file, sec, expected, label) => {
+        const rgb = Array.from(execFileSync(testFfmpeg, [
+          '-v', 'error', '-i', file, '-ss', String(sec), '-map', '0:v:0',
+          '-frames:v', '1', '-vf', 'scale=1:1', '-pix_fmt', 'rgb24',
+          '-threads', '1', '-f', 'rawvideo', 'pipe:1',
+        ], { timeout: 30_000, maxBuffer: 1024 * 1024 }));
+        const wanted = expected === 'red' ? 0 : 2;
+        if (rgb.length !== 3 || rgb[wanted] < 175 || rgb.some((v, i) => i !== wanted && v > 80)) {
+          throw new Error(label + ': expected ' + expected + ' frame at ' + sec + 's, received RGB ' + rgb.join(','));
+        }
+      };
+      const assertNoExportTimeline = (dir, label) => {
+        for (const file of ['timeline.fcpxml', 'timeline.edl']) {
+          if (fs.existsSync(path.join(dir, file))) {
+            throw new Error(label + ': strict export left behind ' + file);
+          }
+        }
+      };
+      try {
+        // Render MainComposition (red) to default out/output.mp4
+        process.env.PROV_SRC = avFull;
+        delete process.env.PROV_FAIL;
+        if ((await runRenderMaster('MainComposition', provProj, { entry: 'src/index.tsx', 'ffprobe-bin': testFfprobe })) !== 0) {
+          throw new Error('Expected initial MainComposition render to succeed');
+        }
+        if (runExportNle('MainComposition', provProj, { 'out-dir': path.join(provProj, 'out', 'nle_main_v1'), 'require-media': true, 'ffprobe-bin': testFfprobe }) !== 0) {
+          throw new Error('Expected export-nle for freshly rendered MainComposition to pass');
+        }
+        const defaultRedMaster = path.join(provProj, 'out', 'output.mp4');
+        const defaultRedSha = sha256File(defaultRedMaster);
+        assertReleaseFrameColor(defaultRedMaster, 0.5, 'red', 'Default master control');
+        // #2a: Export Alternate when only MainComposition (out/output.mp4) was rendered -> MUST FAIL
+        if (runExportNle('Alternate', provProj, { 'out-dir': path.join(provProj, 'out', 'nle_alt_wrong'), 'require-media': true, 'ffprobe-bin': testFfprobe }) === 0) {
+          throw new Error('Expected export-nle Alternate --require-media to reject MainComposition out/output.mp4');
+        }
+        assertNoExportTimeline(path.join(provProj, 'out', 'nle_alt_wrong'), 'Wrong composition');
+        // #2b: Render Alternate (blue) to out/Alternate.mp4 -> MUST pick Alternate.mp4 over out/output.mp4
+        process.env.PROV_SRC = provBlueMaster;
+        const altOutPath = path.join(provProj, 'out', 'Alternate.mp4');
+        if ((await runRenderMaster('Alternate', provProj, { entry: 'src/index.tsx', out: altOutPath, 'ffprobe-bin': testFfprobe })) !== 0) {
+          throw new Error('Expected Alternate render to out/Alternate.mp4 to succeed');
+        }
+        const altNleDir = path.join(provProj, 'out', 'nle_alt_blue');
+        if (runExportNle('Alternate', provProj, { 'out-dir': altNleDir, 'require-media': true, 'ffprobe-bin': testFfprobe }) !== 0) {
+          throw new Error('Expected export-nle Alternate --require-media to succeed with out/Alternate.mp4');
+        }
+        const altFcpxml = fs.readFileSync(path.join(altNleDir, 'timeline.fcpxml'), 'utf8');
+        if (!altFcpxml.includes('Alternate.mp4') || altFcpxml.includes('output.mp4')) {
+          throw new Error(`Expected Alternate NLE export to reference Alternate.mp4 rather than output.mp4:\n${altFcpxml}`);
+        }
+        const altRelay = JSON.parse(fs.readFileSync(path.join(altNleDir, 'nle_relay_manifest.json'), 'utf8'));
+        if (!Array.isArray(altRelay.segments) || altRelay.segments.length !== 2) {
+          throw new Error('Alternate export must reference two test scenes');
+        }
+        for (const segment of altRelay.segments) {
+          const file = path.resolve(altNleDir, segment.filePath);
+          if (file !== altOutPath) throw new Error('Alternate scene references the wrong source video');
+          assertReleaseFrameColor(file, (segment.startFrame + 15) / 30, 'blue', 'Alternate exported source');
+        }
+        console.log('RELEASE_MEDIA_MULTI_COMP_OK=1');
+        // #1: Mutate source -> stale before re-render -> subsequent failed render preserves file on disk but MUST block export-nle --require-media
+        fs.writeFileSync(path.join(provProj, 'src', 'index.tsx'), "export const VER = 'v2_broken';\n", 'utf8');
+        if (runExportNle('MainComposition', provProj, { 'out-dir': path.join(provProj, 'out', 'nle_stale'), 'require-media': true, 'ffprobe-bin': testFfprobe }) === 0) {
+          throw new Error('Expected export-nle --require-media to reject stale out/output.mp4 after project source edit');
+        }
+        process.env.PROV_FAIL = '1';
+        let renderThrew = false;
+        try {
+          await runRenderMaster('MainComposition', provProj, { entry: 'src/index.tsx', 'ffprobe-bin': testFfprobe });
+        } catch {
+          renderThrew = true;
+        }
+        if (!renderThrew) {
+          throw new Error('Expected failed re-render subprocess to reject');
+        }
+        if (runExportNle('MainComposition', provProj, { 'out-dir': path.join(provProj, 'out', 'nle_after_fail'), 'require-media': true, 'ffprobe-bin': testFfprobe }) === 0) {
+          throw new Error('Expected export-nle --require-media to block delivering prior out/output.mp4 after failed render');
+        }
+        assertNoExportTimeline(path.join(provProj, 'out', 'nle_stale'), 'Changed project');
+        assertNoExportTimeline(path.join(provProj, 'out', 'nle_after_fail'), 'Failed render');
+        if (sha256File(defaultRedMaster) !== defaultRedSha) {
+          throw new Error('Failed render unexpectedly changed the preserved prior master');
+        }
+        assertReleaseFrameColor(defaultRedMaster, 0.5, 'red', 'Preserved prior master');
+        // Even if source is reverted back to match stale hash, failed status still blocks until a clean render completes
+        fs.writeFileSync(path.join(provProj, 'src', 'index.tsx'), "export const VER = 'v1';\n", 'utf8');
+        if (runExportNle('MainComposition', provProj, { 'out-dir': path.join(provProj, 'out', 'nle_still_failed'), 'require-media': true, 'ffprobe-bin': testFfprobe }) === 0) {
+          throw new Error('Expected failed master render status to block export-nle --require-media even if files match prior code');
+        }
+        assertNoExportTimeline(path.join(provProj, 'out', 'nle_still_failed'), 'Reverted project with failed render status');
+        console.log('RELEASE_MEDIA_STALE_MASTER_OK=1');
+      } finally {
+        delete process.env.PROV_SRC;
+        delete process.env.PROV_FAIL;
+      }
+
+      // #3: Null / non-object / missing-manifest segments_state.json must never bypass segment checks under --require-media
+      const nullSegProj = path.join(td, 'proj_null_seg_clean');
+      fs.mkdirSync(path.join(nullSegProj, 'src', 'data'), { recursive: true });
+      fs.writeFileSync(path.join(nullSegProj, 'src', 'data', 'timeline.ts'), tlTwoAct, 'utf8');
+      const nullSegDir = resolveDefaultSegDir(nullSegProj, 'MainComposition', {});
+      fs.mkdirSync(nullSegDir, { recursive: true });
+      fs.copyFileSync(segAFile, path.join(nullSegDir, planTwo[0].fileName));
+      fs.copyFileSync(segBFile, path.join(nullSegDir, planTwo[1].fileName));
+      const nullPayloads = [
+        'null',
+        '[]',
+        'false',
+        '123',
+        '"ok"',
+        JSON.stringify({ version: resolveRuntimePluginVersion(), status: 'completed', renderRunId: 'run-null-mf', manifest: null, segments: completedSegState.segments }),
+        JSON.stringify({ version: resolveRuntimePluginVersion(), status: 'completed', renderRunId: 'run-null-rec', manifest: completedSegState.manifest, segments: { a: null, b: completedSegState.segments.b } }),
+      ];
+      for (let i = 0; i < nullPayloads.length; i++) {
+        fs.writeFileSync(path.join(nullSegDir, 'segments_state.json'), nullPayloads[i], 'utf8');
+        if (runExportNle('MainComposition', nullSegProj, { 'out-dir': path.join(nullSegProj, `nle_null_${i}`), 'require-media': true, 'ffprobe-bin': testFfprobe }) === 0) {
+          throw new Error(`Expected export-nle --require-media to reject invalid segments_state.json payload #${i}: ${nullPayloads[i]}`);
+        }
+      }
+
+      // #5: Rotated video (coded 160x90 + display_rotation +/-90/270 -> display 90x160; 180 -> display 160x90)
+      const makeRotated = (deg, name) => {
+        const outFile = path.join(v328Dir, name);
+        execFileSync(testFfmpeg, [
+          '-y', '-v', 'error', '-display_rotation', String(deg), '-i', avFull, '-c', 'copy', outFile,
+        ], { stdio: 'ignore' });
+        return outFile;
+      };
+      const rot90 = makeRotated(90, 'rot90_portrait.mp4');
+      const rotNeg90 = makeRotated(-90, 'rot_neg90_portrait.mp4');
+      const rot270 = makeRotated(270, 'rot270_portrait.mp4');
+      const rot180 = makeRotated(180, 'rot180_landscape.mp4');
+      for (const rf of [rot90, rotNeg90, rot270]) {
+        const np = probeNleMediaFile(testFfprobe, rf, 'video');
+        const sp = probeSegmentMedia(testFfprobe, rf, true).video;
+        if (!np.ok || np.width !== 90 || np.height !== 160 || np.codedWidth !== 160 || np.codedHeight !== 90 ||
+            !sp || sp.width !== 90 || sp.height !== 160) {
+          throw new Error(`Expected rotated portrait ${path.basename(rf)} to probe as display 90x160 (coded 160x90): nle=${JSON.stringify(np)}, seg=${JSON.stringify(sp)}`);
+        }
+      }
+      const n180 = probeNleMediaFile(testFfprobe, rot180, 'video');
+      if (!n180.ok || n180.width !== 160 || n180.height !== 90) {
+        throw new Error(`Expected 180-deg rotated video to probe as display 160x90, got ${JSON.stringify(n180)}`);
+      }
+      // Landscape 160x90 project must REJECT 90x160-display rotated video, while Portrait 90x160 project (dimProj) MUST PASS
+      if (runExportNle('MainComposition', v328Dir, { 'out-dir': path.join(v328Dir, 'nle_rot90_landscape_fail'), master: rot90, 'require-media': true, 'ffprobe-bin': testFfprobe }) === 0) {
+        throw new Error('Expected 160x90 landscape project to reject coded 160x90 / display 90x160 rotated video');
+      }
+      if (runExportNle('MainComposition', dimProj, { 'out-dir': path.join(dimProj, 'nle_rot90_portrait_ok'), master: rot90, 'require-media': true, 'ffprobe-bin': testFfprobe }) !== 0) {
+        throw new Error('Expected 90x160 portrait project to accept coded 160x90 / display 90x160 rotated video');
+      }
+      if (runGate4(rot90, v328Dir, { 'expected-width': '90', 'expected-height': '160', 'expected-fps': '30', 'expected-frames': '60', 'min-bitrate-mbps': '0.001', 'ffmpeg-bin': testFfmpeg }) !== 0) {
+        throw new Error('Expected Gate 4 to pass rotated video with expected display dimensions 90x160');
+      }
+      if (runGate4(rot90, v328Dir, { 'expected-width': '160', 'expected-height': '90', 'expected-fps': '30', 'expected-frames': '60', 'min-bitrate-mbps': '0.001', 'ffmpeg-bin': testFfmpeg }) === 0) {
+        throw new Error('Expected Gate 4 to reject rotated 90x160-display video when 160x90 is expected');
+      }
+      const rotSegProbe = probeSegmentMedia(testFfprobe, rot90, true);
+      const rawSegProbe = probeSegmentMedia(testFfprobe, avFull, true);
+      if (canStreamCopySegments([rotSegProbe, rawSegProbe], ['rendered', 'rendered'], 30) ||
+          canStreamCopySegments([rotSegProbe, rotSegProbe], ['rendered', 'rendered'], 30)) {
+        throw new Error('canStreamCopySegments must disable stream copy for rotated segments');
+      }
+
+      // 23. Block surgical (--only-scenes) reuse of legacy/untracked, interrupted, or cross-run segments (#mixed-batch guard)
+      {
+        const guardSeg = { id: 'b', startFrame: 30, endFrame: 59, frameCount: 30, signature: 'sig-b-cur', forceRebuild: false };
+        const guardFile = path.join(td, 'guard_seg_b.mp4');
+        fs.writeFileSync(guardFile, 'guard-seg-b-bytes', 'utf8');
+        const guardSha = sha256File(guardFile);
+        const guardMf = { compId: 'MainComposition', width: 160, height: 90, fps: 30 };
+        const validRec = {
+          fileName: 'seg_02_b.mp4',
+          compId: 'MainComposition',
+          width: 160,
+          height: 90,
+          fps: 30,
+          startFrame: 30,
+          endFrame: 59,
+          frameCount: 30,
+          mutedSegments: true,
+          signature: 'sig-b-old',
+          sha256: guardSha,
+          source: 'rendered',
+          status: 'ready',
+          renderRunId: 'run-cur',
+        };
+        const badSurgicalCases = [
+          { label: 'legacy-no-status-or-run', st: { version: '3.28.0', manifest: guardMf }, rec: { ...validRec, status: undefined, renderRunId: undefined } },
+          { label: 'in_progress-state', st: { status: 'in_progress', renderRunId: 'run-cur', manifest: guardMf }, rec: validRec },
+          { label: 'pending-list-nonempty', st: { status: 'completed', renderRunId: 'run-cur', pendingSegments: ['b'], manifest: guardMf }, rec: validRec },
+          { label: 'cross-run-segment', st: { status: 'completed', renderRunId: 'run-cur', pendingSegments: [], manifest: guardMf }, rec: { ...validRec, renderRunId: 'run-old' } },
+          { label: 'segment-not-ready', st: { status: 'completed', renderRunId: 'run-cur', pendingSegments: [], manifest: guardMf }, rec: { ...validRec, status: 'failed' } },
+        ];
+        for (const c of badSurgicalCases) {
+          const dec = evaluateSegmentReuseDecision({
+            seg: guardSeg,
+            segFile: guardFile,
+            previous: c.rec,
+            prevState: c.st,
+            prevManifest: guardMf,
+            manifest: guardMf,
+            mutedSegments: true,
+            surgicalMode: true,
+            hasPatchFrom: false,
+          });
+          if (dec !== 'RENDER') {
+            throw new Error(`Expected surgical reuse guard (${c.label}) to return RENDER, got ${dec}`);
+          }
+        }
+        // Legitimate same-run in_progress exact signature match still resumes under full mode; completed prior batch allows surgical REUSED_PATCH
+        const exactResumeDec = evaluateSegmentReuseDecision({
+          seg: { ...guardSeg, signature: 'sig-b-same' },
+          segFile: guardFile,
+          previous: { ...validRec, signature: 'sig-b-same' },
+          prevState: { status: 'in_progress', renderRunId: 'run-cur', manifest: guardMf },
+          prevManifest: guardMf,
+          manifest: guardMf,
+          mutedSegments: true,
+          surgicalMode: false,
+          hasPatchFrom: false,
+        });
+        const validSurgicalDec = evaluateSegmentReuseDecision({
+          seg: guardSeg,
+          segFile: guardFile,
+          previous: validRec,
+          prevState: { status: 'completed', renderRunId: 'run-cur', pendingSegments: [], manifest: guardMf },
+          prevManifest: guardMf,
+          manifest: guardMf,
+          mutedSegments: true,
+          surgicalMode: true,
+          hasPatchFrom: false,
+        });
+        if (exactResumeDec !== 'REUSED' || validSurgicalDec !== 'REUSED_PATCH') {
+          throw new Error(`Unexpected valid resume decisions: exactResume=${exactResumeDec}, validSurgical=${validSurgicalDec}`);
+        }
+
+        // E2E runRenderSegments --only-scenes a on legacy v3.28.0 & cross-run interrupted mixed caches (a=blue, b=red -> b MUST re-render blue)
+        const mixProj = path.join(td, 'proj_surgical_mix_guard');
+        fs.mkdirSync(path.join(mixProj, 'src', 'data'), { recursive: true });
+        fs.mkdirSync(path.join(mixProj, 'node_modules', '@remotion', 'cli'), { recursive: true });
+        fs.writeFileSync(path.join(mixProj, 'node_modules', '@remotion', 'cli', 'package.json'), JSON.stringify({ name: '@remotion/cli', version: '4.0.547' }), 'utf8');
+        fs.writeFileSync(
+          path.join(mixProj, 'node_modules', '@remotion', 'cli', 'remotion-cli.js'),
+          "const fs = require('fs'); fs.copyFileSync(process.env.MIX_SEG_SRC, process.argv[5]);\n",
+          'utf8'
+        );
+        fs.writeFileSync(
+          path.join(mixProj, 'src', 'data', 'timeline.ts'),
+          [
+            'export const FPS = 30;',
+            'export const WIDTH = 160;',
+            'export const HEIGHT = 90;',
+            `export const ${durKey} = 2;`,
+            "export const SCENES = [{ id: 'a', startSec: 0, endSec: 1 }, { id: 'b', startSec: 1, endSec: 2 }];",
+          ].join('\n'),
+          'utf8'
+        );
+        fs.writeFileSync(path.join(mixProj, 'src', 'index.tsx'), "export const COLOR = 'blue';\n", 'utf8');
+
+        const segRed30 = path.join(mixProj, 'src_red_30f.mp4');
+        const segBlue30 = path.join(mixProj, 'src_blue_30f.mp4');
+        execFileSync(testFfmpeg, [
+          '-y', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=red:s=160x90:r=30:d=1',
+          '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=1',
+          '-af', 'volume=-14dB', '-frames:v', '30', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '128k',
+          segRed30,
+        ], { stdio: 'ignore' });
+        execFileSync(testFfmpeg, [
+          '-y', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=blue:s=160x90:r=30:d=1',
+          '-f', 'lavfi', '-i', 'sine=frequency=520:sample_rate=48000:duration=1',
+          '-af', 'volume=-14dB', '-frames:v', '30', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '128k',
+          segBlue30,
+        ], { stdio: 'ignore' });
+        const redSegSha = sha256File(segRed30);
+        const blueSegSha = sha256File(segBlue30);
+
+        const mixMf = resolveRenderManifest(mixProj, 'MainComposition', {});
+        const mixSegDir = resolveDefaultSegDir(mixProj, 'MainComposition', {});
+        fs.mkdirSync(mixSegDir, { recursive: true });
+        const mixPlan = buildSegmentPlan(mixMf, {}, {});
+        const mixSegA = path.join(mixSegDir, mixPlan[0].fileName);
+        const mixSegB = path.join(mixSegDir, mixPlan[1].fileName);
+
+        // Scenario A: Legacy v3.28.0 state missing status & renderRunId (seg a is blue, seg b is old red)
+        fs.copyFileSync(segBlue30, mixSegA);
+        fs.copyFileSync(segRed30, mixSegB);
+        fs.writeFileSync(
+          path.join(mixSegDir, 'segments_state.json'),
+          JSON.stringify({
+            version: '3.28.0',
+            manifest: { compId: mixMf.compId, width: mixMf.width, height: mixMf.height, fps: mixMf.fps, durationInFrames: mixMf.durationInFrames, propsHash: mixMf.propsHash, assetHash: mixMf.assetHash },
+            segments: {
+              a: { fileName: mixPlan[0].fileName, compId: mixMf.compId, width: mixMf.width, height: mixMf.height, fps: mixMf.fps, startFrame: 0, endFrame: 29, frameCount: 30, mutedSegments: false, signature: mixPlan[0].signature, sha256: blueSegSha, source: 'rendered' },
+              b: { fileName: mixPlan[1].fileName, compId: mixMf.compId, width: mixMf.width, height: mixMf.height, fps: mixMf.fps, startFrame: 30, endFrame: 59, frameCount: 30, mutedSegments: false, signature: 'old-red-sig', sha256: redSegSha, source: 'rendered' },
+            },
+          }, null, 2),
+          'utf8'
+        );
+        const mixDryLegacy = spawnSync(
+          process.execPath,
+          [process.argv[1], 'render-segments', 'MainComposition', '--project', mixProj, '--entry', 'src/index.tsx', '--only-scenes', 'a', '--no-prebundle', '--dry-run'],
+          { encoding: 'utf8' }
+        );
+        if (mixDryLegacy.status !== 0 || !mixDryLegacy.stdout.includes('renderCount=2, reusedCount=0')) {
+          throw new Error(`Expected legacy untracked cache under --only-scenes a to invalidate both segments:\n${mixDryLegacy.stdout}`);
+        }
+        try {
+          process.env.MIX_SEG_SRC = segBlue30;
+          const outLegacy = path.join(mixProj, 'out', 'legacy_repaired.mp4');
+          if ((await runRenderSegments('MainComposition', mixProj, { entry: 'src/index.tsx', 'only-scenes': 'a', workers: '1', concurrency: '1', 'stagger-ms': '0', 'no-prebundle': true, out: outLegacy })) !== 0) {
+            throw new Error('Expected runRenderSegments --only-scenes a on legacy cache to re-render both segments cleanly');
+          }
+          if (sha256File(mixSegA) !== blueSegSha || sha256File(mixSegB) !== blueSegSha) {
+            throw new Error(`Expected stale red seg b to be overwritten with freshly rendered blue segment (a=${sha256File(mixSegA)}, b=${sha256File(mixSegB)}, blue=${blueSegSha}, red=${redSegSha})`);
+          }
+          if (runExportNle('MainComposition', mixProj, { 'out-dir': path.join(mixProj, 'out', 'nle_legacy_fixed'), 'require-media': true, 'ffprobe-bin': testFfprobe }) !== 0) {
+            throw new Error('Expected export-nle --require-media to pass after surgical repair re-rendered all unverified segments');
+          }
+
+          const legacyDelivery = JSON.parse(fs.readFileSync(path.join(mixProj, 'out', 'nle_legacy_fixed', 'nle_relay_manifest.json'), 'utf8'));
+          const legacyDeliveryB = legacyDelivery.segments.find((s) => s.id === 'b')?.provenance;
+          if (legacyDelivery.provenanceSummary?.counts?.rendered !== 2 ||
+              legacyDelivery.provenanceSummary?.rerenderedUntrustedPriorBatch !== 1 ||
+              legacyDeliveryB?.kind !== 'rendered' || legacyDeliveryB.reason !== 'untrusted_prior_batch') {
+            throw new Error('Legacy repair report must identify freshly rendered B and its untrusted prior batch');
+          }
+          assertReleaseFrameColor(outLegacy, 0.5, 'blue', 'Legacy repair first half');
+          assertReleaseFrameColor(outLegacy, 1.5, 'blue', 'Legacy repair second half');
+
+          // Scenario B: Cross-run interrupted state (status=in_progress, a=run-cur blue, b=run-old red) -> MUST re-render b blue
+          fs.copyFileSync(segBlue30, mixSegA);
+          fs.copyFileSync(segRed30, mixSegB);
+          fs.writeFileSync(
+            path.join(mixSegDir, 'segments_state.json'),
+            JSON.stringify({
+              version: resolveRuntimePluginVersion(),
+              status: 'in_progress',
+              renderRunId: 'run-cur',
+              pendingSegments: [],
+              manifest: { compId: mixMf.compId, entry: mixMf.entry, entryHash: mixMf.entryHash, width: mixMf.width, height: mixMf.height, fps: mixMf.fps, durationInFrames: mixMf.durationInFrames, propsHash: mixMf.propsHash, assetHash: mixMf.assetHash },
+              segments: {
+                a: { fileName: mixPlan[0].fileName, compId: mixMf.compId, width: mixMf.width, height: mixMf.height, fps: mixMf.fps, startFrame: 0, endFrame: 29, frameCount: 30, mutedSegments: false, signature: mixPlan[0].signature, sha256: blueSegSha, source: 'rendered', status: 'ready', renderRunId: 'run-cur' },
+                b: { fileName: mixPlan[1].fileName, compId: mixMf.compId, width: mixMf.width, height: mixMf.height, fps: mixMf.fps, startFrame: 30, endFrame: 59, frameCount: 30, mutedSegments: false, signature: 'old-sig', sha256: redSegSha, source: 'rendered', status: 'ready', renderRunId: 'run-old' },
+              },
+            }, null, 2),
+            'utf8'
+          );
+          const outCrossRun = path.join(mixProj, 'out', 'cross_run_repaired.mp4');
+          if ((await runRenderSegments('MainComposition', mixProj, { entry: 'src/index.tsx', 'only-scenes': 'a', workers: '1', concurrency: '1', 'stagger-ms': '0', 'no-prebundle': true, out: outCrossRun })) !== 0) {
+            throw new Error('Expected runRenderSegments --only-scenes a on cross-run interrupted cache to succeed by re-rendering unverified segment b');
+          }
+          if (sha256File(mixSegB) !== blueSegSha) {
+            throw new Error('Expected cross-run stale red seg b to be replaced by fresh blue render');
+          }
+
+          assertReleaseFrameColor(outCrossRun, 0.5, 'blue', 'Interrupted repair first half');
+          assertReleaseFrameColor(outCrossRun, 1.5, 'blue', 'Interrupted repair second half');
+
+          // Scenario C: Completed verified cache + source edit + --only-scenes a MUST genuinely reuse verified segment b (rendered=1, reused=1)
+          fs.writeFileSync(path.join(mixProj, 'src', 'index.tsx'), "export const COLOR = 'red-act-a';\n", 'utf8');
+          process.env.MIX_SEG_SRC = segRed30;
+          const outPartial = path.join(mixProj, 'out', 'partial_ok.mp4');
+          if ((await runRenderSegments('MainComposition', mixProj, { entry: 'src/index.tsx', 'only-scenes': 'a', workers: '1', concurrency: '1', 'stagger-ms': '0', 'no-prebundle': true, out: outPartial })) !== 0) {
+            throw new Error('Expected runRenderSegments --only-scenes a on completed batch to succeed');
+          }
+          if (sha256File(mixSegA) !== redSegSha || sha256File(mixSegB) !== blueSegSha) {
+            throw new Error('Expected completed prior batch --only-scenes a to re-render only a and genuinely reuse b');
+          }
+          const partialNleDir = path.join(mixProj, 'out', 'nle_partial_provenance');
+          if (runExportNle('MainComposition', mixProj, { entry: 'src/index.tsx', 'out-dir': partialNleDir, 'require-media': true, 'ffprobe-bin': testFfprobe }) !== 0) {
+            throw new Error('Expected strict NLE export from verified partial rebuild to pass');
+          }
+          const partialDelivery = JSON.parse(fs.readFileSync(path.join(partialNleDir, 'nle_relay_manifest.json'), 'utf8'));
+          const partialDeliveryB = partialDelivery.segments.find((s) => s.id === 'b')?.provenance;
+          if (partialDelivery.provenanceSummary?.counts?.rendered !== 1 ||
+              partialDelivery.provenanceSummary?.counts?.verified_cache !== 1 ||
+              partialDeliveryB?.kind !== 'verified_cache' || partialDeliveryB.reason !== 'verified_partial_cache') {
+            throw new Error('Verified partial report must identify freshly rendered A and verified cached B');
+          }
+          assertReleaseFrameColor(outPartial, 0.5, 'red', 'Verified partial rebuild first half');
+          assertReleaseFrameColor(outPartial, 1.5, 'blue', 'Verified partial reuse second half');
+          console.log('RELEASE_MEDIA_LEGACY_MIX_OK=1');
+        } finally {
+          delete process.env.MIX_SEG_SRC;
+        }
+
+        // #4: export-nle must NOT sweep public/audio/*.wav (voice samples / SFX) as full-length audio stems
+        const sampleProj = path.join(td, 'proj_public_audio_isolated');
+        fs.mkdirSync(path.join(sampleProj, 'src', 'data'), { recursive: true });
+        fs.mkdirSync(path.join(sampleProj, 'public', 'audio'), { recursive: true });
+        fs.writeFileSync(
+          path.join(sampleProj, 'src', 'data', 'timeline.ts'),
+          [
+            'export const FPS = 30;',
+            'export const WIDTH = 160;',
+            'export const HEIGHT = 90;',
+            `export const ${durKey} = 2;`,
+            "export const SCENES = [{ id: 'a', startSec: 0, endSec: 2 }];",
+          ].join('\n'),
+          'utf8'
+        );
+        execFileSync(testFfmpeg, [
+          '-y', '-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=320:sample_rate=24000:duration=1',
+          '-c:a', 'pcm_s16le', path.join(sampleProj, 'public', 'audio', 'short_sample.wav'),
+        ], { stdio: 'ignore' });
+        execFileSync(testFfmpeg, [
+          '-y', '-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=320:sample_rate=24000:duration=2',
+          '-c:a', 'pcm_s16le', path.join(sampleProj, 'public', 'audio', 'same_len_sample.wav'),
+        ], { stdio: 'ignore' });
+        const sampleNleDir = path.join(sampleProj, 'out', 'nle_no_sweep');
+        if (runExportNle('MainComposition', sampleProj, { 'out-dir': sampleNleDir, master: avFull, 'require-media': true, 'ffprobe-bin': testFfprobe }) !== 0) {
+          throw new Error('export-nle --require-media must ignore public/audio/*.wav when out/stems is absent');
+        }
+        const sampleMeta = JSON.parse(fs.readFileSync(path.join(sampleNleDir, 'nle_relay_manifest.json'), 'utf8'));
+        const sampleFcpxml = fs.readFileSync(path.join(sampleNleDir, 'timeline.fcpxml'), 'utf8');
+        if (sampleMeta.audioStems.length !== 0 || sampleFcpxml.includes('short_sample') || sampleFcpxml.includes('same_len_sample')) {
+          throw new Error(`public/audio voice samples leaked into NLE stems: ${JSON.stringify(sampleMeta.audioStems)}`);
+        }
+
+        // #5: runRenderMaster rename error cleans temp file, preserves destination, and marks master state failed
+        const rmErrProj = path.join(td, 'proj_master_rename_fail');
+        fs.mkdirSync(path.join(rmErrProj, 'src', 'data'), { recursive: true });
+        fs.mkdirSync(path.join(rmErrProj, 'node_modules', '@remotion', 'cli'), { recursive: true });
+        const blockedMasterDest = path.join(rmErrProj, 'out', 'output.mp4');
+        fs.mkdirSync(blockedMasterDest, { recursive: true });
+        fs.writeFileSync(path.join(blockedMasterDest, 'keep.txt'), 'keep', 'utf8');
+        fs.writeFileSync(path.join(rmErrProj, 'src', 'index.tsx'), 'export const V = 1;\n', 'utf8');
+        fs.writeFileSync(
+          path.join(rmErrProj, 'src', 'data', 'timeline.ts'),
+          [
+            'export const FPS = 30;',
+            'export const WIDTH = 160;',
+            'export const HEIGHT = 90;',
+            `export const ${durKey} = 2;`,
+            "export const SCENES = [{ id: 'a', startSec: 0, endSec: 2 }];",
+          ].join('\n'),
+          'utf8'
+        );
+        fs.writeFileSync(path.join(rmErrProj, 'node_modules', '@remotion', 'cli', 'package.json'), JSON.stringify({ name: '@remotion/cli', version: '4.0.547' }), 'utf8');
+        fs.writeFileSync(
+          path.join(rmErrProj, 'node_modules', '@remotion', 'cli', 'remotion-cli.js'),
+          `const fs = require('fs'); fs.copyFileSync(${JSON.stringify(avFull)}, process.argv[5]);\n`,
+          'utf8'
+        );
+        let renameThrew = false;
+        try {
+          await runRenderMaster('MainComposition', rmErrProj, { entry: 'src/index.tsx', out: blockedMasterDest, 'ffprobe-bin': testFfprobe });
+        } catch {
+          renameThrew = true;
+        }
+        const rmOutEntries = fs.readdirSync(path.join(rmErrProj, 'out'));
+        const rmErrState = readMasterRenderState(blockedMasterDest);
+        if (!renameThrew || rmOutEntries.some((f) => f.includes('.tmp_')) || rmErrState.data?.outputs?.['output.mp4']?.status !== 'failed') {
+          throw new Error(`runRenderMaster error recovery failed: threw=${renameThrew}, out=${JSON.stringify(rmOutEntries)}, status=${rmErrState.data?.outputs?.['output.mp4']?.status}`);
+        }
+
+        // #6: consistent --ffprobe-bin none handling across gate4 and export-nle
+        if (runGate4(avFull, sampleProj, { 'ffprobe-bin': 'none' }) !== 1 ||
+            runExportNle('MainComposition', sampleProj, { 'out-dir': path.join(sampleProj, 'out', 'nle_noprobe'), master: avFull, 'require-media': true, 'ffprobe-bin': 'none' }) !== 1) {
+          throw new Error('Expected --ffprobe-bin none to cleanly fail gate4 and export-nle --require-media');
+        }
+      }
+
+      // 24. Deep audit 16-item regressions (#01 deps hash, #02 multi-entry provenance, #04 stem mute & --keep-video-audio,
+      //     #05 newer master recovery after failed segments, #06 '#' filename URI encoding, #07 short comp cue intersection, #10 unregistered compId guard)
+      {
+        // #01: External-to-src imported dataset/color.json must invalidate assetHash and segment cache
+        const extDepProj = path.join(td, 'proj_ext_dep_hash');
+        fs.mkdirSync(path.join(extDepProj, 'src', 'data'), { recursive: true });
+        fs.mkdirSync(path.join(extDepProj, 'dataset'), { recursive: true });
+        fs.writeFileSync(path.join(extDepProj, 'src', 'index.tsx'), "import c from '../dataset/color.json'; export const C = c.val;\n", 'utf8');
+        fs.writeFileSync(path.join(extDepProj, 'dataset', 'color.json'), '{"val":"red"}\n', 'utf8');
+        fs.writeFileSync(
+          path.join(extDepProj, 'src', 'data', 'timeline.ts'),
+          `export const FPS = 30;\nexport const WIDTH = 160;\nexport const HEIGHT = 90;\nexport const ${durKey} = 2;\nexport const SCENES = [{ id: 'a', startSec: 0, endSec: 2 }];\n`,
+          'utf8'
+        );
+        const mfExtRed = resolveRenderManifest(extDepProj, 'MainComposition', {});
+        const planExtRed = buildSegmentPlan(mfExtRed, {}, {});
+        const extSegDir = resolveDefaultSegDir(extDepProj, 'MainComposition', {});
+        fs.mkdirSync(extSegDir, { recursive: true });
+        const extSegFile = path.join(extSegDir, planExtRed[0].fileName);
+        fs.writeFileSync(extSegFile, 'red-bytes', 'utf8');
+        const extState = {
+          version: resolveRuntimePluginVersion(),
+          status: 'completed',
+          renderRunId: 'run-ext-1',
+          pendingSegments: [],
+          manifest: { compId: mfExtRed.compId, entry: mfExtRed.entry, entryHash: mfExtRed.entryHash, width: mfExtRed.width, height: mfExtRed.height, fps: mfExtRed.fps, durationInFrames: mfExtRed.durationInFrames, propsHash: mfExtRed.propsHash, assetHash: mfExtRed.assetHash },
+          segments: {
+            a: { fileName: planExtRed[0].fileName, compId: mfExtRed.compId, width: mfExtRed.width, height: mfExtRed.height, fps: mfExtRed.fps, startFrame: 0, endFrame: 59, frameCount: 60, signature: planExtRed[0].signature, sha256: sha256File(extSegFile), source: 'rendered', status: 'ready', renderRunId: 'run-ext-1' },
+          },
+        };
+        fs.writeFileSync(path.join(extSegDir, 'segments_state.json'), JSON.stringify(extState), 'utf8');
+        fs.writeFileSync(path.join(extDepProj, 'dataset', 'color.json'), '{"val":"blue"}\n', 'utf8');
+        const mfExtBlue = resolveRenderManifest(extDepProj, 'MainComposition', {});
+        if (mfExtRed.assetHash === mfExtBlue.assetHash) {
+          throw new Error('Modifying ../dataset/color.json imported from src/index.tsx must invalidate assetHash');
+        }
+        const planExtBlue = buildSegmentPlan(mfExtBlue, {}, {});
+        const extAct = evaluateSegmentReuseDecision({
+          seg: planExtBlue[0],
+          segFile: extSegFile,
+          previous: extState.segments.a,
+          prevState: extState,
+          prevManifest: extState.manifest,
+          manifest: mfExtBlue,
+          mutedSegments: false,
+          surgicalMode: false,
+          hasPatchFrom: false,
+        });
+        if (extAct !== 'RENDER') {
+          throw new Error(`Expected changed ../dataset/color.json to invalidate segment reuse, got ${extAct}`);
+        }
+
+        // #02: Dual entry projects with identical CompId and specs must isolate master provenance
+        if (testFfmpeg && testFfprobe) {
+          const dualEntryProj = path.join(td, 'proj_dual_entry');
+          fs.mkdirSync(path.join(dualEntryProj, 'src', 'data'), { recursive: true });
+          fs.mkdirSync(path.join(dualEntryProj, 'node_modules', '@remotion', 'cli'), { recursive: true });
+          fs.writeFileSync(path.join(dualEntryProj, 'node_modules', '@remotion', 'cli', 'package.json'), JSON.stringify({ name: '@remotion/cli', version: '4.0.547' }), 'utf8');
+          fs.writeFileSync(
+            path.join(dualEntryProj, 'node_modules', '@remotion', 'cli', 'remotion-cli.js'),
+            "const fs = require('fs'); fs.copyFileSync(process.env.DUAL_MASTER_SRC, process.argv[5]);\n",
+            'utf8'
+          );
+          fs.writeFileSync(
+            path.join(dualEntryProj, 'src', 'data', 'timeline.ts'),
+            `export const FPS = 30;\nexport const WIDTH = 160;\nexport const HEIGHT = 90;\nexport const ${durKey} = 2;\nexport const SCENES = [{ id: 'a', startSec: 0, endSec: 2 }];\n`,
+            'utf8'
+          );
+          fs.writeFileSync(path.join(dualEntryProj, 'src', 'entryRed.tsx'), 'import { Composition } from "remotion"; export const R = () => <Composition id="MainComposition" width={160} height={90} fps={30} durationInFrames={60} />;', 'utf8');
+          fs.writeFileSync(path.join(dualEntryProj, 'src', 'entryGreen.tsx'), 'import { Composition } from "remotion"; export const G = () => <Composition id="MainComposition" width={160} height={90} fps={30} durationInFrames={60} />;', 'utf8');
+          const dualRedSrc = path.join(dualEntryProj, 'red_in.mp4');
+          execFileSync(testFfmpeg, ['-y', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=red:s=160x90:r=30:d=2', '-frames:v', '60', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', dualRedSrc], { stdio: 'ignore' });
+          process.env.DUAL_MASTER_SRC = dualRedSrc;
+          try {
+            if ((await runRenderMaster('MainComposition', dualEntryProj, { entry: 'src/entryRed.tsx', 'ffprobe-bin': testFfprobe })) !== 0) {
+              throw new Error('Expected dual-entry red master render to succeed');
+            }
+          } finally {
+            delete process.env.DUAL_MASTER_SRC;
+          }
+          if (runExportNle('MainComposition', dualEntryProj, { entry: 'src/entryGreen.tsx', 'out-dir': path.join(dualEntryProj, 'out', 'nle_wrong_entry'), 'require-media': true, 'ffprobe-bin': testFfprobe }) === 0) {
+            throw new Error('Expected export-nle --entry src/entryGreen.tsx --require-media to reject red master built from src/entryRed.tsx');
+          }
+          if (runExportNle('MainComposition', dualEntryProj, { entry: 'src/entryRed.tsx', 'out-dir': path.join(dualEntryProj, 'out', 'nle_right_entry'), 'require-media': true, 'ffprobe-bin': testFfprobe }) !== 0) {
+            throw new Error('Expected export-nle --entry src/entryRed.tsx --require-media to accept its matching master');
+          }
+
+          // #04 & #06: Attached stems mute video audio by default (with DTD element order), --keep-video-audio preserves it, and '#' filename encodes/decodes cleanly
+          const stemProj = path.join(td, 'proj_stem_mute_hash');
+          fs.mkdirSync(path.join(stemProj, 'src', 'data'), { recursive: true });
+          fs.mkdirSync(path.join(stemProj, 'out', 'stems'), { recursive: true });
+          fs.writeFileSync(
+            path.join(stemProj, 'src', 'data', 'timeline.ts'),
+            `export const FPS = 30;\nexport const WIDTH = 160;\nexport const HEIGHT = 90;\nexport const ${durKey} = 2;\nexport const SCENES = [{ id: 'a', startSec: 0, endSec: 1 }, { id: 'b', startSec: 1, endSec: 2 }];\nexport const ${cuesKey} = [{ startSec: 0.2, endSec: 0.8, text: 'cue1' }];\n`,
+            'utf8'
+          );
+          const hashMaster = path.join(stemProj, 'cut#02.mp4');
+          execFileSync(
+            testFfmpeg,
+            [
+              '-y', '-v', 'error',
+              '-f', 'lavfi', '-i', 'color=c=red:s=160x90:r=30:d=2',
+              '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=2',
+              '-af', 'volume=-18dB',
+              '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest',
+              hashMaster,
+            ],
+            { stdio: 'ignore' }
+          );
+          execFileSync(testFfmpeg, ['-y', '-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=2', '-ac', '2', '-c:a', 'pcm_s16le', path.join(stemProj, 'out', 'stems', 'music.wav')], { stdio: 'ignore' });
+          const nleMuteDir = path.join(stemProj, 'out', 'nle_muted');
+          if (runExportNle('MainComposition', stemProj, { 'out-dir': nleMuteDir, master: hashMaster, 'require-media': true, 'ffprobe-bin': testFfprobe }) !== 0) {
+            throw new Error('Expected export-nle with stem + cut#02.mp4 master to pass');
+          }
+          const muteXml = fs.readFileSync(path.join(nleMuteDir, 'timeline.fcpxml'), 'utf8');
+          const muteMeta = JSON.parse(fs.readFileSync(path.join(nleMuteDir, 'nle_relay_manifest.json'), 'utf8'));
+          const muteClipA = muteXml.match(/<asset-clip[^>]*name="a"[^>]*>([\s\S]*?)<\/asset-clip>/);
+          const muteClipB = muteXml.match(/<asset-clip[^>]*name="b"[^>]*>([\s\S]*?)<\/asset-clip>/);
+          if (!muteXml.includes('cut%2302.mp4') || muteXml.includes('cut#02.mp4') ||
+              !muteClipA || !muteClipA[1].includes('<adjust-volume amount="-96dB"/>') ||
+              !muteClipB || !muteClipB[1].includes('<adjust-volume amount="-96dB"/>') ||
+              muteClipB[1].includes('<marker') ||
+              muteClipA[1].indexOf('<adjust-volume') > muteClipA[1].indexOf('<marker') ||
+              muteXml.indexOf('<adjust-volume') > muteXml.indexOf('lane="-1"') ||
+              muteMeta.videoAudioMuted !== true) {
+            throw new Error(`Expected muted video audio on both clips a & b (before stems & markers) + %23 encoded filename:\n${muteXml}`);
+          }
+          const nleKeepDir = path.join(stemProj, 'out', 'nle_keep_audio');
+          if (runExportNle('MainComposition', stemProj, { 'out-dir': nleKeepDir, master: hashMaster, 'require-media': true, 'keep-video-audio': true, 'ffprobe-bin': testFfprobe }) !== 0) {
+            throw new Error('Expected export-nle --keep-video-audio to pass');
+          }
+          const keepXml = fs.readFileSync(path.join(nleKeepDir, 'timeline.fcpxml'), 'utf8');
+          const keepMeta = JSON.parse(fs.readFileSync(path.join(nleKeepDir, 'nle_relay_manifest.json'), 'utf8'));
+          if (keepXml.includes('<adjust-volume') || keepMeta.videoAudioMuted !== false) {
+            throw new Error(`Expected --keep-video-audio to omit <adjust-volume>:\n${keepXml}`);
+          }
+
+          // #05: Single-pass render strictly newer than failed segment state recovers auto export-nle, while older master stays blocked
+          const recProj = path.join(td, 'proj_master_recovery');
+          fs.mkdirSync(path.join(recProj, 'src', 'data'), { recursive: true });
+          fs.writeFileSync(
+            path.join(recProj, 'src', 'data', 'timeline.ts'),
+            `export const FPS = 30;\nexport const WIDTH = 160;\nexport const HEIGHT = 90;\nexport const ${durKey} = 2;\nexport const SCENES = [{ id: 'a', startSec: 0, endSec: 1 }, { id: 'b', startSec: 1, endSec: 2 }];\n`,
+            'utf8'
+          );
+          const recMf = resolveRenderManifest(recProj, 'MainComposition', {});
+          const recSegDir = resolveDefaultSegDir(recProj, 'MainComposition', {});
+          fs.mkdirSync(recSegDir, { recursive: true });
+          const recOutMp4 = path.join(recProj, 'out', 'output.mp4');
+          fs.copyFileSync(dualRedSrc, recOutMp4);
+          // Older master before failed segment state -> MUST STILL FAIL
+          writeMasterRenderStateEntry(recOutMp4, {
+            renderRunId: 'rec-run-1',
+            compId: recMf.compId,
+            entry: recMf.entry,
+            entryHash: recMf.entryHash,
+            width: recMf.width,
+            height: recMf.height,
+            fps: recMf.fps,
+            durationInFrames: recMf.durationInFrames,
+            propsHash: recMf.propsHash,
+            assetHash: recMf.assetHash,
+            status: 'completed',
+            sha256: sha256File(recOutMp4),
+          });
+          const masterStateObj = JSON.parse(fs.readFileSync(getMasterRenderStatePath(recOutMp4), 'utf8'));
+          const masterMs = masterStateObj.outputs['output.mp4'].updatedAtMs;
+          const failSegTime = masterMs + 5000;
+          fs.writeFileSync(
+            path.join(recSegDir, 'segments_state.json'),
+            JSON.stringify({
+              version: resolveRuntimePluginVersion(),
+              status: 'in_progress',
+              renderRunId: 'seg-fail-newer',
+              manifest: { compId: recMf.compId, entry: recMf.entry, entryHash: recMf.entryHash, width: recMf.width, height: recMf.height, fps: recMf.fps, durationInFrames: recMf.durationInFrames, propsHash: recMf.propsHash, assetHash: recMf.assetHash },
+              pendingSegments: ['a', 'b'],
+              segments: {},
+              updatedAtMs: failSegTime,
+              updatedAtIso: new Date(failSegTime).toISOString(),
+            }, null, 2),
+            'utf8'
+          );
+          if (runExportNle('MainComposition', recProj, { 'out-dir': path.join(recProj, 'out', 'nle_fail_older_master'), 'require-media': true, 'ffprobe-bin': testFfprobe }) === 0) {
+            throw new Error('Expected export-nle to reject older master when a newer segment render failed');
+          }
+          // Now simulate newer single-pass render completed AFTER the failed segment run -> MUST RECOVER
+          masterStateObj.outputs['output.mp4'].updatedAtMs = failSegTime + 5000;
+          masterStateObj.outputs['output.mp4'].updatedAtIso = new Date(failSegTime + 5000).toISOString();
+          fs.writeFileSync(getMasterRenderStatePath(recOutMp4), JSON.stringify(masterStateObj, null, 2) + '\n', 'utf8');
+          const recOkDir = path.join(recProj, 'out', 'nle_recovered_ok');
+          if (runExportNle('MainComposition', recProj, { 'out-dir': recOkDir, 'require-media': true, 'ffprobe-bin': testFfprobe }) !== 0) {
+            throw new Error('Expected export-nle to recover using verified master completed after failed segments_state.json');
+          }
+          const recOkMeta = JSON.parse(fs.readFileSync(path.join(recOkDir, 'nle_relay_manifest.json'), 'utf8'));
+          if (recOkMeta.mediaMode !== 'master-fallback') {
+            throw new Error(`Expected master-fallback after recovery, got ${recOkMeta.mediaMode}`);
+          }
+        }
+
+        // #07 & #10: Short derived composition intersects subtitle cues to [0, contentDurationSec] & rejects typo compId (keeps dynamic id={...})
+        const shortCueProj = path.join(td, 'proj_short_comp_cues');
+        fs.mkdirSync(path.join(shortCueProj, 'src', 'data'), { recursive: true });
+        fs.writeFileSync(
+          path.join(shortCueProj, 'src', 'data', 'timeline.ts'),
+          `export const FPS = 30;\nexport const WIDTH = 160;\nexport const HEIGHT = 90;\nexport const ${durKey} = 4;\nexport const SCENES = [{ id: 'a', startSec: 0, endSec: 4 }];\nexport const ${cuesKey} = [\n  { startSec: 0.2, endSec: 0.8, text: 'in-range' },\n  { startSec: 0.7, endSec: 1.5, text: 'clamped-edge' },\n  { startSec: 2.1, endSec: 3.2, text: 'out-of-range' },\n];\n`,
+          'utf8'
+        );
+        fs.writeFileSync(
+          path.join(shortCueProj, 'src', 'Root.tsx'),
+          'import { Composition } from "remotion"; export const Root = () => (<><Composition id="MainComposition" width={160} height={90} fps={30} durationInFrames={120} /><Composition id="ShortOneSec" width={160} height={90} fps={30} durationInFrames={30} /></>);',
+          'utf8'
+        );
+        fs.writeFileSync(path.join(shortCueProj, 'src', 'index.tsx'), "import './Root';\n", 'utf8');
+        const shortDelivDir = path.join(shortCueProj, 'out', 'deliv_short');
+        if (runDeliverables(shortCueProj, { comp: 'ShortOneSec', 'out-dir': shortDelivDir }) !== 0) {
+          throw new Error('Expected runDeliverables on ShortOneSec to succeed');
+        }
+        const shortSrt = fs.readFileSync(path.join(shortDelivDir, 'subtitles.primary.srt'), 'utf8');
+        const shortMf = JSON.parse(fs.readFileSync(path.join(shortDelivDir, 'render_manifest.json'), 'utf8'));
+        if (shortMf.durationInFrames !== 30 || !shortSrt.includes('in-range') || shortSrt.includes('out-of-range') ||
+            !shortSrt.includes('clamped-edge') || shortMf.cues.find((c) => c.text === 'clamped-edge')?.endSec !== 1) {
+          throw new Error(`Expected ShortOneSec deliverables to clip cues to 1s:\n${shortSrt}`);
+        }
+        let typoThrew = false;
+        try {
+          resolveRenderManifest(shortCueProj, 'TypoDoesNotExist', {});
+        } catch (err) {
+          if (String(err?.message || '').includes("Unknown composition 'TypoDoesNotExist'")) {
+            typoThrew = true;
+          }
+        }
+        if (!typoThrew) {
+          throw new Error('Expected resolveRenderManifest to reject unregistered TypoDoesNotExist on static Root');
+        }
+        // Dynamic composition registration (`id={...}`) must remain compatible
+        fs.writeFileSync(
+          path.join(shortCueProj, 'src', 'Root.tsx'),
+          'import { Composition } from "remotion"; export const Root = () => ["A","B"].map((k) => <Composition key={k} id={k} width={160} height={90} fps={30} durationInFrames={60} />);',
+          'utf8'
+        );
+        const dynMf = resolveRenderManifest(shortCueProj, 'DynB', {});
+        if (!dynMf || dynMf.compId !== 'DynB') {
+          throw new Error('Expected dynamic <Composition id={...}> project to remain compatible');
+        }
+
+        // Regression tests for P1-2, P1-3, P2-1, P2-3, P2-6, P2-8
+        // 24b (P2-3): Bare CSS @import '../shared/theme.css'; must invalidate assetHash
+        const bareCssProj = path.join(td, 'proj_bare_css_import');
+        fs.mkdirSync(path.join(bareCssProj, 'src', 'data'), { recursive: true });
+        fs.mkdirSync(path.join(bareCssProj, 'shared'), { recursive: true });
+        fs.writeFileSync(path.join(bareCssProj, 'src', 'data', 'timeline.ts'), `export const FPS=30;\nexport const WIDTH=160;\nexport const HEIGHT=90;\nexport const ${durKey}=2;\nexport const SCENES=[{id:'a',startSec:0,endSec:2}];\n`, 'utf8');
+        fs.writeFileSync(path.join(bareCssProj, 'src', 'index.ts'), "import './app.css';\nexport const X = 1;\n", 'utf8');
+        fs.writeFileSync(path.join(bareCssProj, 'src', 'app.css'), "@import '../shared/theme.css';\nbody { color: red; }\n", 'utf8');
+        fs.writeFileSync(path.join(bareCssProj, 'shared', 'theme.css'), ':root { --c: red; }\n', 'utf8');
+        const cssHash1 = resolveRenderManifest(bareCssProj, 'MainComposition', {}).assetHash;
+        fs.writeFileSync(path.join(bareCssProj, 'shared', 'theme.css'), ':root { --c: blue; }\n', 'utf8');
+        const cssHash2 = resolveRenderManifest(bareCssProj, 'MainComposition', {}).assetHash;
+        if (cssHash1 === cssHash2) {
+          throw new Error('Modifying CSS file imported via bare @import "../shared/theme.css" must invalidate assetHash');
+        }
+
+        // 24c (P1-3): <Composition> with inline JSX prop `component={() => <div />}` + custom React.createElement entry isolation
+        const jsxCompProj = path.join(td, 'proj_jsx_comp_parser');
+        fs.mkdirSync(path.join(jsxCompProj, 'src', 'data'), { recursive: true });
+        fs.writeFileSync(path.join(jsxCompProj, 'src', 'data', 'timeline.ts'), `export const FPS=30;\nexport const WIDTH=1920;\nexport const HEIGHT=1080;\nexport const ${durKey}=4;\nexport const SCENES=[{id:'a',startSec:0,endSec:2},{id:'b',startSec:2,endSec:4}];\n`, 'utf8');
+        fs.writeFileSync(path.join(jsxCompProj, 'src', 'Root.tsx'), 'import { Composition } from "remotion";\nexport const Root = () => <Composition id="MainComposition" component={() => <div />} width={1080} height={1920} fps={60} durationInFrames={120} />;\n', 'utf8');
+        fs.writeFileSync(path.join(jsxCompProj, 'src', 'index.tsx'), 'import { registerRoot } from "remotion"; import { Root } from "./Root"; registerRoot(Root);\n', 'utf8');
+        const jsxMf = resolveRenderManifest(jsxCompProj, 'MainComposition', {});
+        if (jsxMf.width !== 1080 || jsxMf.height !== 1920 || jsxMf.fps !== 60 || jsxMf.durationInFrames !== 120) {
+          throw new Error(`Inline JSX <Composition component={() => <div />} /> misparsed: ${JSON.stringify({ w: jsxMf.width, h: jsxMf.height, fps: jsxMf.fps, f: jsxMf.durationInFrames })}`);
+        }
+        fs.writeFileSync(path.join(jsxCompProj, 'src', 'customEntry.tsx'), 'import React from "react"; import { Composition, registerRoot } from "remotion";\nregisterRoot(() => React.createElement(Composition, { id: "CustomOnly", width: 160, height: 90, fps: 30, durationInFrames: 60, component: () => null }));\n', 'utf8');
+        const customEntryMf = resolveRenderManifest(jsxCompProj, 'CustomOnly', { entry: 'src/customEntry.tsx' });
+        if (customEntryMf.compId !== 'CustomOnly' || customEntryMf.entry !== 'src/customEntry.tsx') {
+          throw new Error(`Expected --entry src/customEntry.tsx using React.createElement not to fallback to Root.tsx: ${JSON.stringify(customEntryMf)}`);
+        }
+
+        // 24d (P2-6): Derived shorter composition clips scenes in deliverables shot_sheet.json / shot_sheet.csv
+        fs.writeFileSync(path.join(jsxCompProj, 'src', 'Root.tsx'), 'import { Composition } from "remotion"; export const Root = () => (<><Composition id="MainComposition" width={160} height={90} fps={30} durationInFrames={120} /><Composition id="ShortOneSec" width={160} height={90} fps={30} durationInFrames={30} /></>);', 'utf8');
+        const shortClampDir = path.join(jsxCompProj, 'out', 'deliv_clamp');
+        if (runDeliverables(jsxCompProj, { comp: 'ShortOneSec', 'out-dir': shortClampDir }) !== 0) {
+          throw new Error('Expected runDeliverables on ShortOneSec multi-scene proj to pass');
+        }
+        const clampSheet = JSON.parse(fs.readFileSync(path.join(shortClampDir, 'shot_sheet.json'), 'utf8'));
+        if (clampSheet.totalFrames !== 30 || clampSheet.scenes.length !== 1 || clampSheet.scenes[0].id !== 'a' || clampSheet.scenes[0].endFrame !== 30) {
+          throw new Error(`Expected ShortOneSec deliverables scenes clipped to [a:0..30], got ${JSON.stringify(clampSheet.scenes)}`);
+        }
+
+        // 24e (P1-2 & P2-1 & P2-8): Gate4 rejects 1sV+2sA; export-nle rejects corrupt truncated WAV & picks newest valid master even rapidly
+        if (testFfmpeg && testFfprobe) {
+          const avBadMp4 = path.join(td, 'v1s_a2s_bad.mp4');
+          execFileSync(testFfmpeg, ['-y', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=blue:s=160x90:r=30:d=1', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-ar', '48000', '-ac', '2', avBadMp4], { stdio: 'ignore' });
+          if (runGate4(avBadMp4, td, { 'allow-dirty-scratch': true, 'ffmpeg-bin': testFfmpeg, 'ffprobe-bin': testFfprobe }) === 0) {
+            throw new Error('Expected Gate 4 to reject 1s video paired with 2s audio stream');
+          }
+
+          const truncWavProj = path.join(td, 'proj_trunc_wav_nle');
+          fs.mkdirSync(path.join(truncWavProj, 'src', 'data'), { recursive: true });
+          fs.mkdirSync(path.join(truncWavProj, 'out', 'stems'), { recursive: true });
+          fs.writeFileSync(path.join(truncWavProj, 'src', 'data', 'timeline.ts'), `export const FPS=30;\nexport const WIDTH=160;\nexport const HEIGHT=90;\nexport const ${durKey}=2;\nexport const SCENES=[{id:'a',startSec:0,endSec:1},{id:'b',startSec:1,endSec:2}];\n`, 'utf8');
+          const m2WavProj = path.join(truncWavProj, 'master.mp4');
+          execFileSync(testFfmpeg, ['-y', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=red:s=160x90:r=30:d=2', '-frames:v', '60', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', m2WavProj], { stdio: 'ignore' });
+          const fullWavNle = path.join(truncWavProj, 'full_tmp.wav');
+          execFileSync(testFfmpeg, ['-y', '-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=2', '-ac', '2', '-c:a', 'pcm_s16le', fullWavNle], { stdio: 'ignore' });
+          const fullWavBuf = fs.readFileSync(fullWavNle);
+          fs.writeFileSync(path.join(truncWavProj, 'out', 'stems', 'music.wav'), fullWavBuf.subarray(0, fullWavBuf.length - 4000));
+          if (runExportNle('MainComposition', truncWavProj, { 'out-dir': path.join(truncWavProj, 'out', 'nle_bad_wav'), master: m2WavProj, 'require-media': true, 'ffprobe-bin': testFfprobe }) === 0) {
+            throw new Error('Expected export-nle --require-media to reject WAV truncated at tail by 4000 bytes');
+          }
+
+          // P2-8: Rapid monotonic recovery after failed segment checkpoint + newest master candidate selection
+          const monoProj = path.join(td, 'proj_monotonic_master_pick');
+          fs.mkdirSync(path.join(monoProj, 'src', 'data'), { recursive: true });
+          fs.mkdirSync(path.join(monoProj, 'out', '.segments_MainComposition'), { recursive: true });
+          fs.writeFileSync(path.join(monoProj, 'src', 'data', 'timeline.ts'), `export const FPS=30;\nexport const WIDTH=160;\nexport const HEIGHT=90;\nexport const ${durKey}=2;\nexport const SCENES=[{id:'a',startSec:0,endSec:1},{id:'b',startSec:1,endSec:2}];\n`, 'utf8');
+          const monoMf = resolveRenderManifest(monoProj, 'MainComposition', {});
+          const nowSyncTs = Date.now();
+          fs.writeFileSync(
+            path.join(monoProj, 'out', '.segments_MainComposition', 'segments_state.json'),
+            JSON.stringify({
+              version: resolveRuntimePluginVersion(), status: 'in_progress', renderRunId: 'seg-fail-fast',
+              manifest: { compId: monoMf.compId, entry: monoMf.entry, entryHash: monoMf.entryHash, width: monoMf.width, height: monoMf.height, fps: monoMf.fps, durationInFrames: monoMf.durationInFrames, propsHash: monoMf.propsHash, assetHash: monoMf.assetHash },
+              pendingSegments: ['a', 'b'], segments: {}, updatedAtMs: nowSyncTs, updatedAtIso: new Date(nowSyncTs).toISOString(),
+            }, null, 2),
+            'utf8'
+          );
+          const cand1 = path.join(monoProj, 'out', 'MainComposition.mp4');
+          const cand2 = path.join(monoProj, 'out', 'output.mp4');
+          fs.copyFileSync(m2WavProj, cand1);
+          fs.copyFileSync(m2WavProj, cand2);
+          const candSha = sha256File(cand1);
+          // Write cand1 first, then cand2 immediately -> writeMasterRenderStateEntry guarantees strictly monotonic timestamps > seg_state & cand2 > cand1
+          writeMasterRenderStateEntry(cand1, { renderRunId: 'm1', compId: monoMf.compId, entry: monoMf.entry, entryHash: monoMf.entryHash, width: monoMf.width, height: monoMf.height, fps: monoMf.fps, durationInFrames: monoMf.durationInFrames, propsHash: monoMf.propsHash, assetHash: monoMf.assetHash, status: 'completed', sha256: candSha });
+          writeMasterRenderStateEntry(cand2, { renderRunId: 'm2', compId: monoMf.compId, entry: monoMf.entry, entryHash: monoMf.entryHash, width: monoMf.width, height: monoMf.height, fps: monoMf.fps, durationInFrames: monoMf.durationInFrames, propsHash: monoMf.propsHash, assetHash: monoMf.assetHash, status: 'completed', sha256: candSha });
+          const monoNleDir = path.join(monoProj, 'out', 'nle_mono_ok');
+          if (runExportNle('MainComposition', monoProj, { 'out-dir': monoNleDir, 'require-media': true, 'ffprobe-bin': testFfprobe }) !== 0) {
+            throw new Error('Expected rapid monotonic single-pass master after failed segment checkpoint to recover export-nle');
+          }
+          const monoRelMf = JSON.parse(fs.readFileSync(path.join(monoNleDir, 'nle_relay_manifest.json'), 'utf8'));
+          if (path.basename(monoRelMf.segments[0].filePath) !== 'output.mp4') {
+            throw new Error(`Expected newest completed master 'output.mp4', got ${monoRelMf.segments[0].filePath}`);
+          }
+
+          // 24f: TypeScript generic <Composition<MyProps>> & regex apostrophe /'/ before Composition
+          const genCompProj = path.join(td, 'proj_generic_comp');
+          fs.mkdirSync(path.join(genCompProj, 'src', 'data'), { recursive: true });
+          fs.writeFileSync(path.join(genCompProj, 'package.json'), '{"name":"gen-comp","private":true}', 'utf8');
+          fs.writeFileSync(path.join(genCompProj, 'src', 'index.ts'), "import { RemotionRoot } from './Root'; export default RemotionRoot;\n", 'utf8');
+          fs.writeFileSync(
+            path.join(genCompProj, 'src', 'Root.tsx'),
+            [
+              "const stripApos = /'/g;",
+              'export const RemotionRoot = () => (<>',
+              '  <Composition id="MainComposition" width={1920} height={1080} fps={30} durationInFrames={120} />',
+              '  <Composition<Record<string, unknown>> id="TypedHero" component={() => null} width={1280} height={720} fps={24} durationInFrames={96} />',
+              '  <Composition id="AfterRegex" width={640} height={360} fps={30} durationInFrames={60} />',
+              '</>);',
+            ].join('\n'),
+            'utf8'
+          );
+          fs.writeFileSync(
+            path.join(genCompProj, 'src', 'data', 'timeline.ts'),
+            `export const FPS=30;\nexport const WIDTH=1920;\nexport const HEIGHT=1080;\nexport const ${durKey}=4;\nexport const SCENES=[{id:'a',startSec:0,endSec:4}];\n`,
+            'utf8'
+          );
+          const typedMf = resolveRenderManifest(genCompProj, 'TypedHero', {});
+          const afterRegexMf = resolveRenderManifest(genCompProj, 'AfterRegex', {});
+          if (!typedMf || typedMf.width !== 1280 || typedMf.fps !== 24 || typedMf.durationInFrames !== 96 ||
+              !afterRegexMf || afterRegexMf.width !== 640 || afterRegexMf.durationInFrames !== 60) {
+            throw new Error(`Expected generic <Composition<...>> & post-regex specs, got typed=${JSON.stringify(typedMf)} after=${JSON.stringify(afterRegexMf)}`);
+          }
+
+          // 24g: JS regex char class /[/*]/ must NOT blind gate1 Math.random() detection; commented GLSL loop must NOT false-positive
+          const regexProj = path.join(td, 'proj_regex_gate1');
+          fs.mkdirSync(path.join(regexProj, 'src'), { recursive: true });
+          fs.writeFileSync(
+            path.join(regexProj, 'src', 'index.ts'),
+            [
+              'export const slashOrStar = (s) => /[/*]/.test(s);',
+              'export const badRnd = Math.random();',
+            ].join('\n'),
+            'utf8'
+          );
+          if (runGate1(regexProj, { 'no-tsc': true }) === 0) {
+            throw new Error('Expected gate1 to catch Math.random() after /[/*]/ regex literal');
+          }
+          const commentedGlslProj = path.join(td, 'proj_glsl_comment_only');
+          fs.mkdirSync(path.join(commentedGlslProj, 'src'), { recursive: true });
+          fs.writeFileSync(
+            path.join(commentedGlslProj, 'src', 'shader.ts'),
+            [
+              'const FRAG = `#version 300 es',
+              'precision highp float;',
+              'float fbm3(vec3 p) { return p.x; }',
+              '// for (int i = 0; i < 64; i++) { }',
+              'void main() {}`;',
+            ].join('\n'),
+            'utf8'
+          );
+          if (runGate1(commentedGlslProj, { 'no-tsc': true }) !== 0) {
+            throw new Error('Expected commented-out GLSL loop in gate1 not to trigger false positive');
+          }
+
+          // 24h: Bare relative CSS @import "theme.css" & url("tile.png") change assetHash
+          const bareCssProj = path.join(td, 'proj_bare_css_rel');
+          fs.mkdirSync(path.join(bareCssProj, 'src', 'data'), { recursive: true });
+          fs.mkdirSync(path.join(bareCssProj, 'shared'), { recursive: true });
+          fs.writeFileSync(path.join(bareCssProj, 'src', 'index.ts'), "import '../shared/main.css';\n", 'utf8');
+          fs.writeFileSync(path.join(bareCssProj, 'shared', 'main.css'), '@import "theme.css";\n.bg { background: url("tile.png"); }\n', 'utf8');
+          fs.writeFileSync(path.join(bareCssProj, 'shared', 'theme.css'), ':root { --c: red; }\n', 'utf8');
+          fs.writeFileSync(path.join(bareCssProj, 'shared', 'tile.png'), Buffer.from('V1'));
+          fs.writeFileSync(
+            path.join(bareCssProj, 'src', 'data', 'timeline.ts'),
+            `export const FPS=30;\nexport const WIDTH=160;\nexport const HEIGHT=90;\nexport const ${durKey}=1;\nexport const SCENES=[{id:'a',startSec:0,endSec:1}];\n`,
+            'utf8'
+          );
+          const cssHash1 = resolveRenderManifest(bareCssProj, 'MainComposition', {}).assetHash;
+          fs.writeFileSync(path.join(bareCssProj, 'shared', 'theme.css'), ':root { --c: blue; }\n', 'utf8');
+          const cssHash2 = resolveRenderManifest(bareCssProj, 'MainComposition', {}).assetHash;
+          fs.writeFileSync(path.join(bareCssProj, 'shared', 'tile.png'), Buffer.from('V2_BIN'));
+          const cssHash3 = resolveRenderManifest(bareCssProj, 'MainComposition', {}).assetHash;
+          if (cssHash1 === cssHash2 || cssHash2 === cssHash3) {
+            throw new Error(`Expected bare relative CSS @import/url changes to bust assetHash: ${cssHash1} / ${cssHash2} / ${cssHash3}`);
+          }
+
+          // 24i: Mismatched AV master rejected by export-nle & runRenderMaster; bad blockAlign WAV rejected; quoted shorthand & blank SRT folded
+          const fmp4BadAv = path.join(td, 'frag_v1s_a2s_bad.mp4');
+          execFileSync(testFfmpeg, [
+            '-y', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=red:s=160x90:r=30:d=1',
+            '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=2',
+            '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-ar', '48000', '-ac', '2',
+            '-movflags', 'frag_keyframe+empty_moov', fmp4BadAv,
+          ], { stdio: 'ignore' });
+          if (runExportNle('MainComposition', bareCssProj, { 'out-dir': path.join(bareCssProj, 'nle_v1_a2_std'), master: avBadMp4, 'require-media': true, 'ffprobe-bin': testFfprobe }) === 0 ||
+              runExportNle('MainComposition', bareCssProj, { 'out-dir': path.join(bareCssProj, 'nle_v1_a2_fmp4'), master: fmp4BadAv, 'require-media': true, 'ffprobe-bin': testFfprobe }) === 0) {
+            throw new Error('Expected export-nle --require-media to reject 1s-video + 2s-audio MP4 and fMP4');
+          }
+          const rmBadAvProj = path.join(td, 'proj_render_bad_av');
+          fs.mkdirSync(path.join(rmBadAvProj, 'src', 'data'), { recursive: true });
+          fs.mkdirSync(path.join(rmBadAvProj, 'node_modules', '@remotion', 'cli'), { recursive: true });
+          fs.writeFileSync(path.join(rmBadAvProj, 'package.json'), '{"name":"rm-bad-av","private":true}', 'utf8');
+          fs.writeFileSync(path.join(rmBadAvProj, 'src', 'index.ts'), 'export const x = 1;\n', 'utf8');
+          fs.writeFileSync(path.join(rmBadAvProj, 'src', 'Root.tsx'), '<Composition id="MainComposition" width={160} height={90} fps={30} durationInFrames={30} />\n', 'utf8');
+          fs.writeFileSync(path.join(rmBadAvProj, 'src', 'data', 'timeline.ts'), `export const FPS=30;\nexport const WIDTH=160;\nexport const HEIGHT=90;\nexport const ${durKey}=1;\nexport const SCENES=[{id:'a',startSec:0,endSec:1}];\n`, 'utf8');
+          fs.writeFileSync(path.join(rmBadAvProj, 'node_modules', '@remotion', 'cli', 'package.json'), '{"name":"@remotion/cli","version":"4.0.547"}', 'utf8');
+          fs.writeFileSync(path.join(rmBadAvProj, 'node_modules', '@remotion', 'cli', 'remotion-cli.js'), `const fs=require('fs'); fs.copyFileSync(${JSON.stringify(avBadMp4)}, process.argv[5]);`, 'utf8');
+          const rmBadCode = await runRenderMaster('MainComposition', rmBadAvProj, { out: path.join(rmBadAvProj, 'out', 'bad_av.mp4'), 'ffprobe-bin': testFfprobe });
+          if (rmBadCode === 0) {
+            throw new Error('Expected runRenderMaster to reject 1s-video + 2s-audio mismatched MP4');
+          }
+
+          const baProj = path.join(td, 'proj_bad_ba_nle');
+          fs.mkdirSync(path.join(baProj, 'src', 'data'), { recursive: true });
+          fs.mkdirSync(path.join(baProj, 'out', 'stems'), { recursive: true });
+          fs.writeFileSync(path.join(baProj, 'src', 'data', 'timeline.ts'), `export const FPS=30;\nexport const WIDTH=160;\nexport const HEIGHT=90;\nexport const ${durKey}=1;\nexport const SCENES=[{id:'a',startSec:0,endSec:1}];\n`, 'utf8');
+          const badBaData = 192010; // divisible by 10, misaligned for 2ch 16-bit PCM (%4 === 2)
+          const badBaBuf = Buffer.alloc(44 + badBaData);
+          badBaBuf.write('RIFF'); badBaBuf.writeUInt32LE(badBaBuf.length - 8, 4); badBaBuf.write('WAVEfmt ', 8);
+          badBaBuf.writeUInt32LE(16, 16); badBaBuf.writeUInt16LE(1, 20); badBaBuf.writeUInt16LE(2, 22);
+          badBaBuf.writeUInt32LE(48000, 24); badBaBuf.writeUInt32LE(48000 * 4, 28);
+          badBaBuf.writeUInt16LE(10, 32); badBaBuf.writeUInt16LE(16, 34); badBaBuf.write('data', 36); badBaBuf.writeUInt32LE(badBaData, 40);
+          fs.writeFileSync(path.join(baProj, 'out', 'stems', 'music.wav'), badBaBuf);
+          const baMaster = path.join(baProj, 'out', 'ok1s.mp4');
+          execFileSync(testFfmpeg, [
+            '-y', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=blue:s=160x90:r=30:d=1',
+            '-c:v', 'libx264', '-pix_fmt', 'yuv420p', baMaster,
+          ], { stdio: 'ignore' });
+          if (runExportNle('MainComposition', baProj, { 'out-dir': path.join(baProj, 'out', 'nle_ba'), master: baMaster, 'require-media': true, 'ffprobe-bin': testFfprobe }) === 0) {
+            throw new Error('Expected export-nle --require-media to reject WAV with corrupt blockAlign=10');
+          }
+
+          const chQ = parseChoiceShorthandNode('act-1.fontPreset="brush-monument",act-1.variant="B",sub=', ['act-1']);
+          const chBadProp = parseChoiceShorthandNode('act-1.bogusProp=1', ['act-1']);
+          if (chQ.sceneOverrides['act-1']?.fontPreset !== 'brush-monument' ||
+              chQ.sceneOverrides['act-1']?.variant !== 'B' ||
+              chQ.subtitleBottomPx !== undefined ||
+              !chQ.errors.some((e) => /subtitleBottomPx/i.test(e)) ||
+              Object.hasOwn(chBadProp.sceneOverrides, 'act-1')) {
+            throw new Error(`Unexpected parseChoiceShorthandNode edge behavior: ${JSON.stringify({ chQ, chBadProp })}`);
+          }
+          const foldedSrt = formatSrtTrackNode([{ startSec: 0, endSec: 2, text: '第一行\n\n第二行' }], 'primary');
+          if (!foldedSrt.includes('第一行\n第二行') || foldedSrt.includes('第一行\n\n第二行')) {
+            throw new Error(`Expected formatSrtTrackNode to collapse blank lines inside cue block:\n${foldedSrt}`);
+          }
+
+          // 24j (media): Multi-audio truncated secondary stream rejected; 24kHz mono WAV stem metadata in FCPXML
+          const multiTruncAv = path.join(td, 'v2s_a2s_a03s_trunc.mp4');
+          execFileSync(testFfmpeg, [
+            '-y', '-v', 'error',
+            '-f', 'lavfi', '-i', 'color=c=blue:s=160x90:r=30:d=2',
+            '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=2',
+            '-f', 'lavfi', '-i', 'sine=frequency=660:sample_rate=48000:duration=0.3',
+            '-map', '0:v:0', '-map', '1:a:0', '-map', '2:a:0',
+            '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-ar', '48000', '-ac', '2',
+            multiTruncAv,
+          ], { stdio: 'ignore' });
+          if (analyzeGate4Probe(
+            multiTruncAv,
+            '0.10',
+            JSON.parse(execFileSync(testFfprobe, ['-v', 'error', '-show_format', '-show_streams', '-count_frames', '-of', 'json', multiTruncAv], { encoding: 'utf8' })),
+            td,
+            { 'ffmpeg-bin': testFfmpeg, 'skip-flash-scan': true }
+          ) === 0) {
+            throw new Error('Expected Gate 4 to reject MP4 with truncated secondary audio stream');
+          }
+          if (runExportNle('MainComposition', baProj, { 'out-dir': path.join(baProj, 'out', 'nle_trunc2'), master: multiTruncAv, 'require-media': true, 'ffprobe-bin': testFfprobe }) === 0) {
+            throw new Error('Expected export-nle --require-media to reject MP4 with truncated secondary audio stream');
+          }
+
+          const mono24Proj = path.join(td, 'proj_mono_24k_nle');
+          fs.mkdirSync(path.join(mono24Proj, 'src', 'data'), { recursive: true });
+          fs.mkdirSync(path.join(mono24Proj, 'out', 'stems'), { recursive: true });
+          fs.writeFileSync(path.join(mono24Proj, 'src', 'data', 'timeline.ts'), `export const FPS=30;\nexport const WIDTH=160;\nexport const HEIGHT=90;\nexport const ${durKey}=1;\nexport const SCENES=[{id:'a',startSec:0,endSec:1}];\n`, 'utf8');
+          const mono24Wav = path.join(mono24Proj, 'out', 'stems', 'dialogue.wav');
+          execFileSync(testFfmpeg, [
+            '-y', '-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=330:sample_rate=24000:duration=1',
+            '-ac', '1', '-ar', '24000', '-c:a', 'pcm_s16le', mono24Wav,
+          ], { stdio: 'ignore' });
+          const mono24NleDir = path.join(mono24Proj, 'out', 'nle_mono24');
+          if (runExportNle('MainComposition', mono24Proj, { 'out-dir': mono24NleDir, master: baMaster, 'require-media': true, 'ffprobe-bin': testFfprobe }) !== 0) {
+            throw new Error('Expected export-nle with 24kHz mono WAV stem to succeed');
+          }
+          const mono24Fcpxml = fs.readFileSync(path.join(mono24NleDir, 'timeline.fcpxml'), 'utf8');
+          if (!mono24Fcpxml.includes('audioChannels="1"') || !mono24Fcpxml.includes('audioRate="24000"')) {
+            throw new Error(`Expected FCPXML stem asset to reflect 1ch 24000Hz WAV, got:\n${mono24Fcpxml}`);
+          }
+        }
+      }
+    }
+
+    // 24j (static): JSX regex prop /'/; template ${Math.random()} vs odd-backtick comment; css url(//...) + @import; ext --entry hash; BOM --props
+    {
+      const jProj = path.join(td, 'proj_audit_v3281_r2');
+      const jExtDir = path.join(td, 'ext_audit_v3281_r2');
+      fs.mkdirSync(path.join(jProj, 'src', 'data'), { recursive: true });
+      fs.mkdirSync(path.join(jProj, 'shared'), { recursive: true });
+      fs.mkdirSync(jExtDir, { recursive: true });
+      fs.writeFileSync(path.join(jProj, 'package.json'), '{"name":"audit-r2","private":true}', 'utf8');
+      fs.writeFileSync(
+        path.join(jProj, 'src', 'index.ts'),
+        "import '../shared/app.css';\nexport const OK = 1;\n",
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(jProj, 'shared', 'app.css'),
+        '.a{background:url(//cdn.example.com/bg.png)}@import "theme.css";\n',
+        'utf8'
+      );
+      fs.writeFileSync(path.join(jProj, 'shared', 'theme.css'), ':root{--t:1}\n', 'utf8');
+      fs.writeFileSync(
+        path.join(jProj, 'src', 'Root.tsx'),
+        '<Composition id="MainComposition" defaultProps={{ re: /\'/ }} width={1280} height={720} fps={24} durationInFrames={48} />\n',
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(jProj, 'src', 'data', 'timeline.ts'),
+        `export const FPS=30;\nexport const WIDTH=160;\nexport const HEIGHT=90;\nexport const ${durKey}=2;\nexport const SCENES=[{id:'a',startSec:0,endSec:2}];\n`,
+        'utf8'
+      );
+      const regexAttrMf = resolveRenderManifest(jProj, 'MainComposition', {});
+      if (regexAttrMf.width !== 1280 || regexAttrMf.height !== 720 || regexAttrMf.fps !== 24 || regexAttrMf.durationInFrames !== 48) {
+        throw new Error(`Expected <Composition defaultProps={{ re: /'/ }}> to parse 1280x720@24fps, got ${JSON.stringify(regexAttrMf)}`);
+      }
+      fs.writeFileSync(path.join(jProj, 'shared', 'theme.css'), ':root{--t:2}\n', 'utf8');
+      const regexAttrMfAfterCss = resolveRenderManifest(jProj, 'MainComposition', {});
+      if (regexAttrMf.assetHash === regexAttrMfAfterCss.assetHash) {
+        throw new Error('Expected @import "theme.css" after url(//cdn.example.com/bg.png) to bust assetHash');
+      }
+
+      const extHelperPath = path.join(jExtDir, 'extHelper.ts');
+      const extEntryPath = path.join(jExtDir, 'OutsideEntry.tsx');
+      fs.writeFileSync(extHelperPath, 'export const EXT_VAL = 1;\n', 'utf8');
+      fs.writeFileSync(extEntryPath, "import { EXT_VAL } from './extHelper';\nexport const E = EXT_VAL;\n", 'utf8');
+      const extRelFlag = path.relative(jProj, extEntryPath).replace(/\\/g, '/');
+      const extMf1 = resolveRenderManifest(jProj, 'MainComposition', { entry: extRelFlag });
+      fs.writeFileSync(extEntryPath, "import { EXT_VAL } from './extHelper';\nexport const E = EXT_VAL + 1;\n", 'utf8');
+      const extMf2 = resolveRenderManifest(jProj, 'MainComposition', { entry: extRelFlag });
+      fs.writeFileSync(extHelperPath, 'export const EXT_VAL = 2;\n', 'utf8');
+      const extMf3 = resolveRenderManifest(jProj, 'MainComposition', { entry: extRelFlag });
+      if (!extMf1.entryHash || extMf1.entryHash === extMf2.entryHash || extMf1.assetHash === extMf2.assetHash || extMf2.assetHash === extMf3.assetHash) {
+        throw new Error(`Expected external --entry edits to update entryHash & assetHash: ${JSON.stringify({ extMf1, extMf2, extMf3 })}`);
+      }
+
+      const bomPropsPath = path.join(td, 'bom_props.json');
+      fs.writeFileSync(bomPropsPath, '\uFEFF{"showCredit":false,"theme":"ok"}', 'utf8');
+      const parsedBomProps = parsePropsInput({ props: bomPropsPath });
+      if (parsedBomProps.theme !== 'ok' || parsedBomProps.showCredit !== false) {
+        throw new Error(`Expected UTF-8 BOM --props parsing, got ${JSON.stringify(parsedBomProps)}`);
+      }
+
+      const g1TplBad = path.join(td, 'proj_g1_tpl_rnd');
+      fs.mkdirSync(path.join(g1TplBad, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(g1TplBad, 'src', 'index.ts'), 'export const k = `seed-${' + 'Math' + '.random()}`;\n', 'utf8');
+      if (runGate1(g1TplBad, { 'no-tsc': true }) === 0) {
+        throw new Error('Expected Gate 1 to catch template interpolation Math.random()');
+      }
+      const g1OddBtOk = path.join(td, 'proj_g1_odd_bt');
+      fs.mkdirSync(path.join(g1OddBtOk, 'src'), { recursive: true });
+      fs.writeFileSync(
+        path.join(g1OddBtOk, 'src', 'index.ts'),
+        'export const safe = (x: string) => `v:${x.replace("`", "")}`; // ' + 'Math' + '.random()\n',
+        'utf8'
+      );
+      if (runGate1(g1OddBtOk, { 'no-tsc': true }) !== 0) {
+        throw new Error('Expected Gate 1 not to desync on backtick inside string before // comment');
+      }
+    }
+
+    // 24k: v3.28.1 deep-audit fixes: preview/feedback entry+hash isolation, Gate 1 no-semi/bracket/BOM JSON/leading-slash font, BOM choices, EDL multiline sanitize, --preview-file containment
+    {
+      const auditKProj = path.join(td, 'proj_audit_v3281_k');
+      fs.mkdirSync(path.join(auditKProj, 'src', 'data'), { recursive: true });
+      fs.mkdirSync(path.join(auditKProj, 'public', 'fonts'), { recursive: true });
+      fs.writeFileSync(path.join(auditKProj, 'package.json'), '{"name":"audit-k","private":true}\n', 'utf8');
+      fs.writeFileSync(path.join(auditKProj, 'src', 'index.tsx'), 'export const V = 1;\n', 'utf8');
+      fs.writeFileSync(path.join(auditKProj, 'src', 'alt.tsx'), 'export const V = 2;\n', 'utf8');
+      fs.writeFileSync(
+        path.join(auditKProj, 'src', 'data', 'timeline.ts'),
+        [
+          'export const FPS = 30;',
+          'export const WIDTH = 1920;',
+          'export const HEIGHT = 1080;',
+          `export const ${durKey} = 4;`,
+          'export const DEFAULT_COMPOSITION_PROPS = { variant: "A", showCredit: false };',
+          "export const SCENES = [{ id: 'act-1', startSec: 0, endSec: 4, title: '第一幕\\n换行副题' }];",
+          `export const ${cuesKey} = [{ startSec: 0.5, endSec: 2.0, text: '首行\\n次行字幕' }];`,
+        ].join('\n') + '\n',
+        'utf8'
+      );
+      // 1) runPreview must detect src/index.tsx rather than hardcoding src/index.ts
+      const tsxPrevRes = spawnSync(
+        process.execPath,
+        [process.argv[1], 'preview', 'MainComposition', '0-2', '--project', auditKProj, '--dry-run'],
+        { encoding: 'utf8' }
+      );
+      if (tsxPrevRes.status !== 0 || !tsxPrevRes.stdout.includes('PREVIEW_DRY_RUN_ARGS=render src/index.tsx ')) {
+        throw new Error(`Expected preview to honor src/index.tsx entry, got:\n${tsxPrevRes.stdout}`);
+      }
+      // 2) Stale archived preview from old source/props must NOT bind to feedback after code edit
+      const kMf1 = resolveRenderManifest(auditKProj, 'MainComposition', {});
+      const oldPrevHash = computePreviewMediaHash('src/index.tsx', 'MainComposition', 15, 74, 30, 0.5, 2, kMf1, kMf1.entryHash);
+      const oldPrevMp4 = path.join(auditKProj, 'out', '.previews', `preview_MainComposition_0.5s_2.5s_${oldPrevHash}.mp4`);
+      fs.mkdirSync(path.dirname(oldPrevMp4), { recursive: true });
+      fs.writeFileSync(oldPrevMp4, 'OLD-RED-PREVIEW', 'utf8');
+      fs.writeFileSync(
+        `${oldPrevMp4}.meta.json`,
+        JSON.stringify({
+          version: 1,
+          compId: 'MainComposition',
+          entry: 'src/index.tsx',
+          entryHash: kMf1.entryHash,
+          startSec: 0.5,
+          endSec: 2.5,
+          fps: 30,
+          scale: 0.5,
+          everyNthFrame: 2,
+          propsHash: kMf1.propsHash,
+          assetHash: kMf1.assetHash,
+          sha256: sha256File(oldPrevMp4),
+        }),
+        'utf8'
+      );
+      // Mutate source -> assetHash/entryHash changes
+      fs.writeFileSync(path.join(auditKProj, 'src', 'index.tsx'), 'export const V = 999;\n', 'utf8');
+      if (runFeedbackCommand(auditKProj, { at: '1.5', pad: '1', note: '新源码批注' }) !== 0) {
+        throw new Error('Expected feedback after source edit to succeed');
+      }
+      const kLogAfterMut = loadProjectChoices(auditKProj)?.feedbackLog || [];
+      if (kLogAfterMut[0]?.previewFile) {
+        throw new Error(`Expected stale archived preview NOT to bind after assetHash change, got: ${kLogAfterMut[0].previewFile}`);
+      }
+      // 3) --entry on feedback is persisted, honored by --replay, and mismatched --entry blocks stale archive restore
+      const altMf = resolveRenderManifest(auditKProj, 'MainComposition', { entry: 'src/alt.tsx' });
+      const altHash = computePreviewMediaHash('src/alt.tsx', 'MainComposition', 15, 74, 30, 0.5, 2, altMf, altMf.entryHash);
+      const altMp4 = path.join(auditKProj, 'out', '.previews', `preview_MainComposition_0.5s_2.5s_${altHash}.mp4`);
+      fs.writeFileSync(altMp4, 'ALT-GREEN-PREVIEW', 'utf8');
+      if (runFeedbackCommand(auditKProj, { at: '1.5', pad: '1', entry: 'src/alt.tsx', note: 'alt入口' }) !== 0) {
+        throw new Error('Expected feedback with --entry src/alt.tsx to succeed');
+      }
+      const kLogAlt = loadProjectChoices(auditKProj)?.feedbackLog || [];
+      if (kLogAlt[1]?.entry !== 'src/alt.tsx' || !kLogAlt[1]?.previewFile?.endsWith(`${altHash}.mp4`)) {
+        throw new Error(`Expected feedback #2 to persist entry=src/alt.tsx and match alt archive: ${JSON.stringify(kLogAlt[1])}`);
+      }
+      const altReplayDry = spawnSync(
+        process.execPath,
+        [process.argv[1], 'feedback', '--replay', '2', '--project', auditKProj, '--dry-run'],
+        { encoding: 'utf8' }
+      );
+      if (altReplayDry.status !== 0 || !altReplayDry.stdout.includes('PREVIEW_DRY_RUN_ARGS=render src/alt.tsx ')) {
+        throw new Error(`Expected feedback --replay 2 to keep src/alt.tsx entry, got:\n${altReplayDry.stdout}`);
+      }
+      const switchedEntryReplay = spawnSync(
+        process.execPath,
+        [process.argv[1], 'feedback', '--replay', '2', '--entry', 'src/index.tsx', '--project', auditKProj],
+        { encoding: 'utf8' }
+      );
+      if (switchedEntryReplay.stdout.includes('PREVIEW_REPLAY_MEDIA_RESTORED=1')) {
+        throw new Error('Expected feedback --replay with different --entry NOT to restore old entry archived media');
+      }
+      // 4) Outside-project --preview-file rejected
+      const extPreview = path.join(td, 'outside_preview.mp4');
+      fs.writeFileSync(extPreview, 'OUTSIDE', 'utf8');
+      if (runFeedbackCommand(auditKProj, { at: '1', note: '外链预览应被拒', 'preview-file': extPreview }) === 0) {
+        throw new Error('Expected outside-project --preview-file to be rejected');
+      }
+      // 5) UTF-8 BOM project_choices.json supported by loadProjectChoices & manifest
+      const bomChoiceRaw = Buffer.concat([
+        Buffer.from([0xef, 0xbb, 0xbf]),
+        Buffer.from(JSON.stringify({ version: resolveRuntimePluginVersion(), revision: 1, current: { variant: 'E' }, history: [], feedbackLog: [] }), 'utf8'),
+      ]);
+      fs.writeFileSync(getProjectChoicesPath(auditKProj), bomChoiceRaw);
+      if (loadProjectChoices(auditKProj)?.current?.variant !== 'E') {
+        throw new Error('Expected loadProjectChoices to parse UTF-8 BOM project_choices.json');
+      }
+      // 6) Multiline cues/scenes EDL sanitization + malformed EDL rejection in round-trip check
+      const edlNleDir = path.join(auditKProj, 'out', 'nle_multiline');
+      if (runExportNle('MainComposition', auditKProj, { 'out-dir': edlNleDir }) !== 0) {
+        throw new Error('Expected export-nle with multiline cue/title to sanitize cleanly');
+      }
+      const sanitizedEdl = fs.readFileSync(path.join(edlNleDir, 'timeline.edl'), 'utf8');
+      if (sanitizedEdl.split(/\r?\n/).some((l) => l.trim().length > 0 && !/^(?:TITLE:|FCM:|\d{3}\s|\*\s)/.test(l))) {
+        throw new Error(`Expected sanitized EDL with zero bare non-comment lines:\n${sanitizedEdl}`);
+      }
+      const badEdlRt = validateNleTimelineRoundTrip(
+        fs.readFileSync(path.join(edlNleDir, 'timeline.fcpxml'), 'utf8'),
+        sanitizedEdl + 'BARE_INJECTED_LINE\n',
+        { fps: 30, totalFrames: 120, segmentCount: 1, stemCount: 0 }
+      );
+      if (badEdlRt.ok) {
+        throw new Error('Expected validateNleTimelineRoundTrip to reject bare non-comment lines in EDL');
+      }
+      // 7) Gate 1 bypasses closed: no-semicolon cues, '];' inside string, nested object literal, UTF-8 BOM JSON missing CJK glyph, leading '/fonts/'
+      const g1EdgeCases = [
+        [
+          'no-semi',
+          {
+            'src/data/timeline.ts': `export const ${durKey} = 8\nexport const ${cuesKey} = [\n  { startSec: 2, endSec: 1, text: '倒挂' },\n]\n`,
+          },
+        ],
+        [
+          'bracket-in-str',
+          {
+            'src/data/timeline.ts': `export const ${durKey} = 8;\nexport const ${cuesKey} = [\n  { startSec: 0.5, endSec: 1.5, text: '注[1]; 续' },\n  { startSec: 1.0, endSec: 2.0, text: '重叠' },\n];\n`,
+          },
+        ],
+        [
+          'nested-obj',
+          {
+            'src/data/timeline.ts': `export const ${durKey} = 8;\nexport const ${cuesKey} = [\n  { startSec: 0.5, endSec: 1.5, text: '第一', meta: { a: 1 } },\n  { startSec: 1.0, endSec: 2.0, text: '与嵌套重叠' },\n];\n`,
+          },
+        ],
+        [
+          'leading-slash-font',
+          {
+            'src/components/FontLoader.tsx': "import { delayRender, continueRender, staticFile } from 'remotion';\nexport const F = () => { const h = delayRender('f'); continueRender(h); return `@font-face{font-family:'X';src:url('${staticFile('" + '/fonts/' + "Missing.ttf')}')}`; };\n",
+          },
+        ],
+      ];
+      for (const [edgeLabel, fileMap] of g1EdgeCases) {
+        const ep = path.join(td, `proj_g1_edge_${edgeLabel}`);
+        fs.mkdirSync(path.join(ep, 'src', 'data'), { recursive: true });
+        fs.mkdirSync(path.join(ep, 'public', 'fonts'), { recursive: true });
+        fs.writeFileSync(path.join(ep, 'src', 'index.ts'), 'export const E = 1;\n', 'utf8');
+        if (!fileMap['src/data/timeline.ts']) {
+          fs.writeFileSync(path.join(ep, 'src', 'data', 'timeline.ts'), `export const ${durKey} = 4;\n`, 'utf8');
+        }
+        for (const [rel, body] of Object.entries(fileMap)) {
+          const dst = path.join(ep, rel);
+          fs.mkdirSync(path.dirname(dst), { recursive: true });
+          fs.writeFileSync(dst, body, 'utf8');
+        }
+        if (runGate1(ep, { 'no-tsc': true, 'allow-system-font-fallback': true }) === 0) {
+          throw new Error(`Expected Gate 1 to fail on bypass case: ${edgeLabel}`);
+        }
+      }
+      // UTF-8 BOM JSON missing glyph check
+      const epBomJson = path.join(td, 'proj_g1_edge_bom_json');
+      fs.mkdirSync(path.join(epBomJson, 'src', 'data'), { recursive: true });
+      fs.mkdirSync(path.join(epBomJson, 'public', 'fonts'), { recursive: true });
+      fs.writeFileSync(path.join(epBomJson, 'src', 'index.ts'), 'export const E = 1;\n', 'utf8');
+      fs.writeFileSync(path.join(epBomJson, 'src', 'data', 'timeline.ts'), `export const ${durKey} = 4;\n`, 'utf8');
+      fs.writeFileSync(path.join(epBomJson, 'public', 'fonts', 'MaShanZheng-Regular.ttf'), makeMiniTtf([[0x4e00, 0x4e10]]));
+      fs.writeFileSync(
+        path.join(epBomJson, 'src', 'components_FontLoader.tsx'),
+        "import { delayRender, continueRender, staticFile } from 'remotion';\nexport const F = () => { const h = delayRender('f'); continueRender(h); return `@font-face{font-family:'MaShanZheng';src:url('${staticFile('fonts/MaShanZheng-Regular.ttf')}')}`; };\n",
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(epBomJson, 'src', 'data', 'extra.json'),
+        Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('{"line":"龘靐"}\n', 'utf8')])
+      );
+      if (runGate1(epBomJson, { 'no-tsc': true }) === 0) {
+        throw new Error('Expected Gate 1 to catch missing CJK glyphs inside UTF-8 BOM data/*.json');
+      }
+
+      // Leading '/fonts/' cmap binding, nested-subobject cue overlap detection, feedback --replay containment, --gl flag, tailHold credit frame, & non-null export-nle invalidMedia
+      const rV3281Proj = path.join(td, 'proj_v3281_regressions');
+      fs.mkdirSync(path.join(rV3281Proj, 'src', 'data'), { recursive: true });
+      fs.mkdirSync(path.join(rV3281Proj, 'public', 'fonts'), { recursive: true });
+      fs.writeFileSync(path.join(rV3281Proj, 'src', 'index.ts'), 'export const R = 1;\n', 'utf8');
+      fs.writeFileSync(path.join(rV3281Proj, 'public', 'fonts', 'RareLead-Regular.ttf'), makeMiniTtf([[0x9f98, 0x9f98]]));
+      fs.writeFileSync(path.join(rV3281Proj, 'public', 'fonts', 'ZCOOLXiaoWei-Regular.ttf'), makeMiniTtf([[0x4e00, 0x4e10]]));
+      const rareLeadPath = '/' + 'fonts/' + 'RareLead-Regular.ttf';
+      fs.writeFileSync(
+        path.join(rV3281Proj, 'src', 'FontUser.tsx'),
+        `import { staticFile } from 'remotion';\nexport const F = { family: 'RareLead', publicPath: '${rareLeadPath}' };\nexport const U = staticFile('${rareLeadPath}');\nexport const S = { fontFamily: 'RareLead' };\n`,
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(rV3281Proj, 'src', 'data', 'timeline.ts'),
+        [
+          'export const FPS = 30;',
+          `export const ${durKey} = 5;`,
+          'export const CREDIT_DURATION_SEC = 3;',
+          "export const SCENES = [{ id: 'act-1', startSec: 0, endSec: 3, title: '一' }];",
+          `export const ${cuesKey} = [{ startSec: 0.2, endSec: 1.5, text: '龘' }];`,
+        ].join('\n'),
+        'utf8'
+      );
+      if (runGate1(rV3281Proj, { 'no-tsc': true }) !== 0) {
+        throw new Error('Expected Gate 1 to include leading-slash /fonts/ assets in active cmap check');
+      }
+      fs.writeFileSync(
+        path.join(rV3281Proj, 'src', 'data', 'timeline.ts'),
+        [
+          'export const FPS = 30;',
+          `export const ${durKey} = 5;`,
+          'export const CREDIT_DURATION_SEC = 3;',
+          "export const SCENES = [{ id: 'act-1', startSec: 0, endSec: 3, title: '一' }];",
+          `export const ${cuesKey} = [\n  { meta: { startSec: 0, endSec: 0.4, text: '龘' }, startSec: 0.2, endSec: 2.5, text: '龘' },\n  { startSec: 1.0, endSec: 3.0, text: '龘' },\n];`,
+        ].join('\n'),
+        'utf8'
+      );
+      if (runGate1(rV3281Proj, { 'no-tsc': true }) === 0) {
+        throw new Error('Expected Gate 1 to detect overlap on cues containing nested startSec/endSec metadata');
+      }
+
+      // deliverables credit startFrame aligns with contentDurationSec after tailHold (5s -> frame 150, not act-1 end 90)
+      fs.writeFileSync(
+        path.join(rV3281Proj, 'src', 'data', 'timeline.ts'),
+        [
+          'export const FPS = 30;',
+          `export const ${durKey} = 5;`,
+          'export const CREDIT_DURATION_SEC = 3;',
+          "export const SCENES = [{ id: 'act-1', startSec: 0, endSec: 3, title: '一' }];",
+          `export const ${cuesKey} = [{ startSec: 0.2, endSec: 1.5, text: '龘' }];`,
+        ].join('\n'),
+        'utf8'
+      );
+      const delivRes = spawnSync(
+        process.execPath,
+        [process.argv[1], 'deliverables', '--comp', 'MainComposition', '--project', rV3281Proj, '--show-credit', 'true'],
+        { encoding: 'utf8' }
+      );
+      if (delivRes.status !== 0) {
+        throw new Error(`Expected deliverables to succeed, got:\n${delivRes.stderr}`);
+      }
+      const delivCsv = fs.readFileSync(path.join(rV3281Proj, 'out', 'deliverables', 'shot_sheet.csv'), 'utf8');
+      if (!delivCsv.includes('credit,5,8,3,150,240,90,')) {
+        throw new Error(`Expected credit row in shot_sheet.csv to start at frame 150 after tailHold, got:\n${delivCsv}`);
+      }
+
+      // preview --gl flag honored
+      const prevGlRes = spawnSync(
+        process.execPath,
+        [process.argv[1], 'preview', 'MainComposition', '0-2', '--project', rV3281Proj, '--gl', 'swangle', '--dry-run'],
+        { encoding: 'utf8' }
+      );
+      if (prevGlRes.status !== 0 || !prevGlRes.stdout.includes('--gl=swangle')) {
+        throw new Error(`Expected preview --gl swangle to pass --gl=swangle, got:\n${prevGlRes.stdout}`);
+      }
+
+      // feedback --replay rejects external previewFile path traversal
+      const rOutsideSecret = path.join(td, 'replay_outside_secret.txt');
+      fs.writeFileSync(rOutsideSecret, 'SECRET_NO_COPY', 'utf8');
+      fs.writeFileSync(
+        getProjectChoicesPath(rV3281Proj),
+        JSON.stringify({
+          version: resolveRuntimePluginVersion(),
+          revision: 1,
+          current: { variant: 'A', showCredit: true },
+          history: [],
+          feedbackLog: [
+            {
+              timestamp: '2026-12-10T00:00:00Z',
+              timecode: '00:01.0',
+              note: 'traversal',
+              compId: 'MainComposition',
+              previewRange: '0-2',
+              previewFile: path.relative(rV3281Proj, rOutsideSecret).replace(/\\/g, '/'),
+            },
+          ],
+        }),
+        'utf8'
+      );
+      const exfilTarget = path.join(rV3281Proj, 'out', 'should_not_copy.mp4');
+      const replayTravRes = spawnSync(
+        process.execPath,
+        [process.argv[1], 'feedback', '--replay', '1', '--out', exfilTarget, '--project', rV3281Proj],
+        { encoding: 'utf8' }
+      );
+      if (replayTravRes.status === 0 || fs.existsSync(exfilTarget)) {
+        throw new Error('Expected feedback --replay to block outside-project previewFile path traversal');
+      }
+
+      // export-nle produces non-null descriptive invalidMedia when older completed master is superseded by newer failed render on another filename
+      const nleSuperProj = path.join(td, 'proj_nle_superseded_fail');
+      fs.mkdirSync(path.join(nleSuperProj, 'src', 'data'), { recursive: true });
+      fs.mkdirSync(path.join(nleSuperProj, 'out'), { recursive: true });
+      fs.writeFileSync(path.join(nleSuperProj, 'src', 'index.ts'), 'export const S = 1;\n', 'utf8');
+      fs.writeFileSync(
+        path.join(nleSuperProj, 'src', 'data', 'timeline.ts'),
+        `export const FPS = 30;\nexport const ${durKey} = 2;\nexport const SCENES = [{ id: 'a', startSec: 0, endSec: 2 }];\nexport const ${cuesKey} = [];\n`,
+        'utf8'
+      );
+      const supMf = resolveRenderManifest(nleSuperProj, 'MainComposition', {});
+      const supOutMp4 = path.join(nleSuperProj, 'out', 'output.mp4');
+      execFileSync(testFfmpeg, [
+        '-y', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=blue:s=1920x1080:r=30:d=2',
+        '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo', '-t', '2',
+        '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', supOutMp4,
+      ], { stdio: 'ignore' });
+      fs.writeFileSync(
+        path.join(nleSuperProj, 'out', '.master_render_state.json'),
+        JSON.stringify({
+          version: 1,
+          outputs: {
+            'output.mp4': {
+              fileName: 'output.mp4',
+              status: 'completed',
+              renderRunId: 'run_old',
+              compId: supMf.compId,
+              entry: supMf.entry,
+              entryHash: supMf.entryHash,
+              assetHash: supMf.assetHash,
+              propsHash: supMf.propsHash,
+              width: supMf.width,
+              height: supMf.height,
+              fps: supMf.fps,
+              durationInFrames: supMf.durationInFrames,
+              sha256: sha256File(supOutMp4),
+              updatedAtMs: 1000000,
+            },
+            'alt_failed.mp4': {
+              fileName: 'alt_failed.mp4',
+              status: 'failed',
+              renderRunId: 'run_new_fail',
+              compId: supMf.compId,
+              entry: supMf.entry,
+              entryHash: supMf.entryHash,
+              assetHash: supMf.assetHash,
+              propsHash: supMf.propsHash,
+              updatedAtMs: 2000000,
+            },
+          },
+        }),
+        'utf8'
+      );
+      if (runExportNle('MainComposition', nleSuperProj, {}) !== 0) {
+        throw new Error('Expected export-nle without --require-media to succeed with diagnostic invalidMedia');
+      }
+      const supNleMf = JSON.parse(fs.readFileSync(path.join(nleSuperProj, 'out', 'nle_relay', 'nle_relay_manifest.json'), 'utf8'));
+      if (!Array.isArray(supNleMf.invalidMedia) || supNleMf.invalidMedia.length === 0 || supNleMf.invalidMedia.some((x) => typeof x !== 'string' || !x.trim())) {
+        throw new Error(`Expected non-null descriptive invalidMedia strings, got: ${JSON.stringify(supNleMf.invalidMedia)}`);
+      }
+      // #1/#2/#3/#4a/#5/#6/#13 regressions
+      const plusInfLn = parseAudioAnalysisOutput('loudnorm', 0, '{"input_i":"-14.0","input_tp":"+inf","input_lra":"2.0","input_thresh":"-24.0"}');
+      const plusInfDec = evaluateAudioMetricsDecision(plusInfLn, null, {});
+      if (!plusInfLn || plusInfDec.ok !== false || !String(plusInfDec.reason || '').includes('+inf')) {
+        throw new Error(`Expected loudnorm input_tp=+inf to fail clipping guard, got: ${JSON.stringify(plusInfDec)}`);
+      }
+      const plusInfI = parseAudioAnalysisOutput('loudnorm', 0, '{"input_i":"+inf","input_tp":"-2.0","input_lra":"2.0","input_thresh":"-24.0"}');
+      const plusInfIDec = evaluateAudioMetricsDecision(plusInfI, null, {});
+      if (plusInfIDec.ok !== false || !String(plusInfIDec.reason || '').includes('+inf')) {
+        throw new Error(`Expected loudnorm input_i=+inf to report +inf overflow (not silent), got: ${JSON.stringify(plusInfIDec)}`);
+      }
+
+      const slProj = path.join(td, 'proj_semicolonless_inline');
+      fs.mkdirSync(path.join(slProj, 'src', 'data'), { recursive: true });
+      fs.mkdirSync(path.join(slProj, 'src', 'shaders'), { recursive: true });
+      fs.writeFileSync(path.join(slProj, 'src', 'index.ts'), 'export const S = 1;\n', 'utf8');
+      fs.writeFileSync(
+        path.join(slProj, 'src', 'data', 'timeline.ts'),
+        [
+          "export type VariantId = 'A' | 'B'",
+          'export const FPS = 60',
+          'export const WIDTH = 1080',
+          'export const HEIGHT = 1920',
+          `export const ${durKey} = 4`,
+          'export const CREDIT_DURATION_SEC = 0',
+          "export const SCENES = [{ id: 's1', startSec: 0, endSec: 4, title: '一' }]",
+          `export const ${cuesKey}: Array<{ startSec: number; endSec: number; text: string }> = [`,
+          "  { startSec: 1.5, endSec: 0.5, text: '倒挂' }",
+          ']',
+        ].join('\n') + '\n',
+        'utf8'
+      );
+      const slMf = resolveRenderManifest(slProj, 'MainComposition', {});
+      if (!slMf || slMf.fps !== 60 || slMf.width !== 1080 || slMf.durationInFrames !== 240 || slMf.scenes.length !== 1) {
+        throw new Error(`Expected semicolonless type alias not to eat timeline.ts, got: ${JSON.stringify(slMf)}`);
+      }
+      if (runGate1(slProj, { 'no-tsc': true }) === 0) {
+        throw new Error('Expected Gate 1 to catch inverted cue under Array<{...}> inline type annotation');
+      }
+      fs.writeFileSync(
+        path.join(slProj, 'src', 'data', 'timeline.ts'),
+        [
+          'export const FPS = 60;',
+          'export const WIDTH = 1080;',
+          'export const HEIGHT = 1920;',
+          `export const ${durKey} = 4;`,
+          "export const SCENES = [{ id: 's1', startSec: 0, endSec: 4, title: '一' }];",
+          `export const ${cuesKey}: Array<{ startSec: number; endSec: number; text: string }> = [{ startSec: 0.2, endSec: 1.5, text: '一' }];`,
+        ].join('\n') + '\n',
+        'utf8'
+      );
+      const glslTokenSelf = '#version ' + '300 es';
+      fs.writeFileSync(
+        path.join(slProj, 'src', 'shaders', 'Mix.ts'),
+        [
+          `export const SAFE_S = \`${glslTokenSelf}`,
+          '#define ZERO (min(u_frame, 0))',
+          'void main() { for (int i = ZERO; i < 32; i++) {} }`;',
+          `export const UNSAFE_S = \`${glslTokenSelf}`,
+          'float fbm3(vec3 p) { return p.x; }',
+          'void main() { for (int i = 0; i < 40; i++) { fbm3(vec3(float(i))); } }`;',
+        ].join('\n') + '\n',
+        'utf8'
+      );
+      if (runGate1(slProj, { 'no-tsc': true, 'strict-angle': true }) === 0) {
+        throw new Error('Expected Gate 1 --strict-angle to catch unguarded shader loop even when another shader in the same file has #define ZERO');
+      }
+      fs.writeFileSync(
+        path.join(slProj, 'src', 'shaders', 'Mix.ts'),
+        [
+          `export const UNUSED_ZERO_S = \`${glslTokenSelf}`,
+          '#define ZERO (min(u_frame, 0))',
+          'void main() { for (int i = 0; i < 40; i++) {} }`;',
+        ].join('\n') + '\n',
+        'utf8'
+      );
+      if (runGate1(slProj, { 'no-tsc': true, 'strict-angle': true }) === 0) {
+        throw new Error('Expected Gate 1 --strict-angle to catch loop initialized from 0 even when unused #define ZERO exists in the same shader');
+      }
+      for (const [badLabel, badBody] of [
+        ['lte40', 'void main() { for (int i = 0; i <= 40; i++) {} }'],
+        ['staticZeroMacro', '#define ZERO min(0, 0)\nvoid main() { for (int i = ZERO; i < 40; i++) {} }'],
+        ['inlineConstMin', 'void main() { for (int i = min(int(0), 0); i < 40; i++) {} }'],
+        ['constVarMin', 'const int K = 0;\n#define ZERO min(K, 0)\nvoid main() { for (int i = ZERO; i < 40; i++) {} }'],
+        ['macroAliasMin', '#define K 0\n#define ZERO min(K, 0)\nvoid main() { for (int i = ZERO; i < 40; i++) {} }'],
+        ['constUpperBound', 'const int STEPS = 40;\nvoid main() { for (int i = 0; i < STEPS; i++) {} }'],
+        ['macroUpperBound', '#define STEPS 40\nvoid main() { for (int i = 0; i < STEPS; i++) {} }'],
+        ['condParens', 'void main() { for (int i = 0; (i < 40); i++) {} }'],
+        ['heavyFbmParens', 'float fbm3(vec3 p) { return p.x; }\nvoid main() { for (int i = 0; (i < 40); i++) { fbm3(vec3(float(i))); } }'],
+        ['intDivStep', 'void main() { for (int i = 0; i < 20; i += 3 / 2) {} }'],
+        ['scopeShadow', 'const int N = 20;\nint helper() { const int N = 1; return N; }\nvoid main() { for (int i = 0; i < N; i++) {} }'],
+        ['defOrder', '#define K 40\nconst int N = K;\n#undef K\n#define K 1\nvoid main() { for (int i = 0; i < N; i++) {} }'],
+        ['inactiveElse', '#if 0\nconst int N = 1;\n#else\nconst int N = 40;\n#endif\nvoid main() { for (int i = 0; i < N; i++) {} }'],
+        ['constPrecision', 'const highp int N = 40;\nvoid main() { for (int i = 0; i < N; i++) {} }'],
+        ['loopPrecision', 'void main() { for (highp int i = 0; i < 40; i++) {} }'],
+        ['shiftBound', 'void main() { for (int i = 0; i < (1 << 5); i++) {} }'],
+        ['versionLong', '#if __VERSION__ >= 300\n#define STEPS 24\n#else\n#define STEPS 3\n#endif\nvoid main() { for (int i = 0; i < STEPS; i++) {} }'],
+        ['precHighLong', '#ifdef GL_FRAGMENT_PRECISION_HIGH\n#define STEPS 24\n#else\n#define STEPS 3\n#endif\nvoid main() { for (int i = 0; i < STEPS; i++) {} }'],
+        ['funcMacroLong', '#define DOUBLE_IT(x) ((x)*2)\nvoid main() { for (int i = 0; i < DOUBLE_IT(12); i++) {} }'],
+        ['funcMacroDefined', '#define TAPS(x) (x)\n#ifdef TAPS\n#define STEPS 24\n#else\n#define STEPS 3\n#endif\nvoid main() { for (int i = 0; i < STEPS; i++) {} }'],
+        ['notEqualLong', 'void main() { for (int i = 0; i != 24; i++) {} }'],
+        ['spacedPreIncLong', 'void main() { for (int i = 0; i < 24; ++ i) {} }'],
+        ['ternaryLong', 'const bool HIGH = true; const int N = HIGH ? 24 : 3;\nvoid main() { for (int i = 0; i < N; i++) {} }'],
+        ['constBuiltinSqrt', 'const int N = int(sqrt(576.0));\nvoid main() { for (int i = 0; i < N; i++) {} }'],
+        ['chainedConstDecl', 'const int A = 12, B = A * 2;\nvoid main() { for (int i = 0; i < B; i++) {} }'],
+      ]) {
+        fs.writeFileSync(
+          path.join(slProj, 'src', 'shaders', 'Mix.ts'),
+          `export const BAD_${badLabel} = \`${glslTokenSelf}\n${badBody}\`;\n`,
+          'utf8'
+        );
+        if (runGate1(slProj, { 'no-tsc': true, 'strict-angle': true }) === 0) {
+          throw new Error(`Expected Gate 1 --strict-angle to reject ${badLabel}`);
+        }
+      }
+      // Default mode (non-strict) heavy fbm3 version check
+      fs.writeFileSync(
+        path.join(slProj, 'src', 'shaders', 'Mix.ts'),
+        `export const HEAVY_VER_LONG = \`${glslTokenSelf}\nfloat fbm3(vec3 p) { return dot(p, p); }\n#if __VERSION__ >= 300\n#define N 24\n#else\n#define N 3\n#endif\nvoid main() { for (int i = 0; i < N; i++) { fbm3(vec3(float(i))); } }\`;\n`,
+        'utf8'
+      );
+      if (runGate1(slProj, { 'no-tsc': true }) === 0) {
+        throw new Error('Expected Gate 1 default mode to catch heavy fbm3 #if __VERSION__ >= 300 loop');
+      }
+      fs.writeFileSync(
+        path.join(slProj, 'src', 'shaders', 'Mix.ts'),
+        `export const HEAVY_VER_SHORT = \`${glslTokenSelf}\nfloat fbm3(vec3 p) { return dot(p, p); }\n#if __VERSION__ >= 300\n#define N 3\n#else\n#define N 24\n#endif\nvoid main() { for (int i = 0; i < N; i++) { fbm3(vec3(float(i))); } }\`;\n`,
+        'utf8'
+      );
+      if (runGate1(slProj, { 'no-tsc': true }) !== 0) {
+        throw new Error('Expected Gate 1 default mode to allow short fbm3 #if __VERSION__ >= 300 loop');
+      }
+      for (const [goodLabel, goodBody] of [
+        ['dynZeroLte40', '#define ZERO (min(u_frame, 0))\nvoid main() { for (int i = ZERO; i <= 40; i++) {} }'],
+        ['shortStart39', 'void main() { for (int i = 39; i < 40; i++) {} }'],
+        ['shortStep10', 'void main() { for (int i = 0; i < 40; i += 10) {} }'],
+        ['updateParens', 'void main() { for (int i = 0; i < 40; i += (10)) {} }'],
+        ['updateCast', 'void main() { for (int i = 0; i < 40; i += int(10)) {} }'],
+        ['intDivBound', 'void main() { for (int i = 0; i < 39 / 2; i++) {} }'],
+        ['macroTextExpand', '#define BASE 9+1\nvoid main() { for (int i = 0; i < 2 * BASE; i++) {} }'],
+        ['andTightBound', 'void main() { for (int i = 0; i < 40 && i < 4; i++) {} }'],
+        ['dynZeroConstBound', 'const int STEPS = 40;\n#define ZERO (min(u_frame, 0))\nvoid main() { for (int i = ZERO; i < STEPS; i++) {} }'],
+        ['versionShort', '#if __VERSION__ >= 300\n#define STEPS 3\n#else\n#define STEPS 24\n#endif\nvoid main() { for (int i = 0; i < STEPS; i++) {} }'],
+        ['octal19', 'void main() { for (int i = 0; i < 023; i++) {} }'],
+        ['andNotEqual3', 'void main() { for (int i = 0; i < 24 && i != 3; i++) {} }'],
+        ['spacedPreIncShort', 'void main() { for (int i = 22; i < 24; ++ i) {} }'],
+      ]) {
+        fs.writeFileSync(
+          path.join(slProj, 'src', 'shaders', 'Mix.ts'),
+          `export const GOOD_${goodLabel} = \`${glslTokenSelf}\n${goodBody}\`;\n`,
+          'utf8'
+        );
+        if (runGate1(slProj, { 'no-tsc': true, 'strict-angle': true }) !== 0) {
+          throw new Error(`Expected Gate 1 --strict-angle to allow ${goodLabel}`);
+        }
+      }
+      const badPadPrev = spawnSync(process.execPath, [process.argv[1], 'preview', 'MainComposition', '--scene', 's1', '--pad', '--dry-run', '--project', slProj], { encoding: 'utf8' });
+      const badScalePrev = spawnSync(process.execPath, [process.argv[1], 'preview', 'MainComposition', '0-1', '--scale', '--dry-run', '--project', slProj], { encoding: 'utf8' });
+      if (badPadPrev.status === 0 || badScalePrev.status === 0) {
+        throw new Error('Expected preview to reject bare boolean --pad / --scale flags');
+      }
+
+      if (testFfmpeg && testFfprobe) {
+        const g4OutDir = path.join(slProj, 'out');
+        fs.mkdirSync(g4OutDir, { recursive: true });
+        const g4RepPath = path.join(g4OutDir, 'gate4_rep.json');
+        const g4GoodMp4 = path.join(g4OutDir, 'g4_good.mp4');
+        execFileSync(testFfmpeg, ['-y', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=blue:s=160x90:r=30:d=2', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=2', '-af', 'volume=-18dB', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', g4GoodMp4], { stdio: 'ignore' });
+        if (runGate4(g4GoodMp4, slProj, { report: g4RepPath, 'ffmpeg-bin': testFfmpeg, 'ffprobe-bin': testFfprobe }) !== 0 || JSON.parse(fs.readFileSync(g4RepPath, 'utf8')).pass !== true) {
+          throw new Error('Expected Gate 4 report to record pass=true on valid MP4');
+        }
+        if (runGate4(path.join(slProj, 'out', 'missing_g4.mp4'), slProj, { report: g4RepPath, 'ffprobe-bin': testFfprobe }) === 0 || JSON.parse(fs.readFileSync(g4RepPath, 'utf8')).pass !== false) {
+          throw new Error('Expected Gate 4 early failure on missing file to overwrite report with pass=false');
+        }
+        // #1 follow-up: thrown errors from --from-manifest (corrupt project_choices.json / --fps nope) MUST also overwrite stale pass=true report
+        if (runGate4(g4GoodMp4, slProj, { report: g4RepPath, 'ffmpeg-bin': testFfmpeg, 'ffprobe-bin': testFfprobe }) !== 0 || JSON.parse(fs.readFileSync(g4RepPath, 'utf8')).pass !== true) {
+          throw new Error('Expected Gate 4 to restore pass=true report before thrown-error checks');
+        }
+        if (runGate4(g4GoodMp4, slProj, { 'from-manifest': true, fps: 'nope', report: g4RepPath, 'ffmpeg-bin': testFfmpeg, 'ffprobe-bin': testFfprobe }) === 0 || JSON.parse(fs.readFileSync(g4RepPath, 'utf8')).pass !== false) {
+          throw new Error('Expected Gate 4 --from-manifest --fps nope error to overwrite stale pass=true report with pass=false');
+        }
+        if (runGate4(g4GoodMp4, slProj, { report: g4RepPath, 'ffmpeg-bin': testFfmpeg, 'ffprobe-bin': testFfprobe }) !== 0 || JSON.parse(fs.readFileSync(g4RepPath, 'utf8')).pass !== true) {
+          throw new Error('Expected Gate 4 to restore pass=true report before corrupt choices check');
+        }
+        fs.writeFileSync(getProjectChoicesPath(slProj), '{corrupt choices json', 'utf8');
+        if (runGate4(g4GoodMp4, slProj, { 'from-manifest': true, report: g4RepPath, 'ffmpeg-bin': testFfmpeg, 'ffprobe-bin': testFfprobe }) === 0 || JSON.parse(fs.readFileSync(g4RepPath, 'utf8')).pass !== false) {
+          throw new Error('Expected Gate 4 --from-manifest with corrupt project_choices.json to overwrite stale pass=true report with pass=false');
+        }
+        fs.unlinkSync(getProjectChoicesPath(slProj));
+
+        // #3: export-nle remixGainDb propagation, path traversal block, corrupt manifest block, case-insensitive fallback, video hasAudio="0"
+        const nleStemProj = path.join(td, 'proj_nle_stems_v2');
+        fs.mkdirSync(path.join(nleStemProj, 'src', 'data'), { recursive: true });
+        fs.mkdirSync(path.join(nleStemProj, 'out', 'stems'), { recursive: true });
+        fs.writeFileSync(path.join(nleStemProj, 'src', 'index.ts'), 'export const S = 1;\n', 'utf8');
+        fs.writeFileSync(
+          path.join(nleStemProj, 'src', 'data', 'timeline.ts'),
+          `export const FPS = 30;\nexport const WIDTH = 160;\nexport const HEIGHT = 90;\nexport const ${durKey} = 2;\nexport const SCENES = [{ id: 's1', startSec: 0, endSec: 2 }];\n`,
+          'utf8'
+        );
+        const mutedVid = path.join(nleStemProj, 'out', 'video_only.mp4');
+        execFileSync(testFfmpeg, ['-y', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=red:s=160x90:r=30:d=2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-an', mutedVid], { stdio: 'ignore' });
+        const stWav = path.join(nleStemProj, 'out', 'stems', 'music.wav');
+        execFileSync(testFfmpeg, ['-y', '-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=2', '-ac', '2', '-ar', '48000', stWav], { stdio: 'ignore' });
+        fs.writeFileSync(path.join(nleStemProj, 'out', 'stems', 'stems_manifest.json'), JSON.stringify({ remixGainDb: 4.5, stems: { music: { file: 'music.wav', gainDb: 0 } } }), 'utf8');
+        if (runExportNle('MainComposition', nleStemProj, { 'out-dir': path.join(nleStemProj, 'out', 'nle_gain'), master: mutedVid, 'require-media': true, 'ffprobe-bin': testFfprobe }) !== 0) {
+          throw new Error('Expected export-nle with remixGainDb manifest to succeed');
+        }
+        const gainXml = fs.readFileSync(path.join(nleStemProj, 'out', 'nle_gain', 'timeline.fcpxml'), 'utf8');
+        if (!gainXml.includes('amount="4.5dB"') || !gainXml.includes('hasAudio="0"')) {
+          throw new Error(`Expected FCPXML stem adjust-volume 4.5dB and video-only hasAudio="0":\n${gainXml}`);
+        }
+        fs.copyFileSync(stWav, path.join(nleStemProj, 'outside.wav'));
+        fs.writeFileSync(path.join(nleStemProj, 'out', 'stems', 'stems_manifest.json'), JSON.stringify({ stems: { leak: { file: '../../outside.wav' } } }), 'utf8');
+        if (runExportNle('MainComposition', nleStemProj, { 'out-dir': path.join(nleStemProj, 'out', 'nle_trav'), master: mutedVid, 'require-media': true, 'ffprobe-bin': testFfprobe }) === 0) {
+          throw new Error('Expected export-nle --require-media to block ../ stem path traversal');
+        }
+        fs.writeFileSync(path.join(nleStemProj, 'out', 'stems', 'stems_manifest.json'), '{corrupt', 'utf8');
+        if (runExportNle('MainComposition', nleStemProj, { 'out-dir': path.join(nleStemProj, 'out', 'nle_corrupt'), master: mutedVid, 'require-media': true, 'ffprobe-bin': testFfprobe }) === 0) {
+          throw new Error('Expected export-nle --require-media to block corrupt stems_manifest.json');
+        }
+        fs.writeFileSync(path.join(nleStemProj, 'out', 'stems', 'stems_manifest.json'), 'null', 'utf8');
+        if (runExportNle('MainComposition', nleStemProj, { 'out-dir': path.join(nleStemProj, 'out', 'nle_null_manifest'), master: mutedVid, 'require-media': true, 'ffprobe-bin': testFfprobe }) === 0) {
+          throw new Error('Expected export-nle --require-media to block JSON null stems_manifest.json');
+        }
+        fs.unlinkSync(path.join(nleStemProj, 'out', 'stems', 'stems_manifest.json'));
+        fs.unlinkSync(stWav);
+        fs.copyFileSync(path.join(nleStemProj, 'outside.wav'), path.join(nleStemProj, 'out', 'stems', 'Master_Mix.wav'));
+        fs.copyFileSync(path.join(nleStemProj, 'outside.wav'), path.join(nleStemProj, 'out', 'stems', 'MUSIC.WAV'));
+        if (runExportNle('MainComposition', nleStemProj, { 'out-dir': path.join(nleStemProj, 'out', 'nle_case'), master: mutedVid, 'require-media': true, 'ffprobe-bin': testFfprobe }) !== 0) {
+          throw new Error('Expected export-nle case-insensitive fallback scan to pass');
+        }
+        const caseMeta = JSON.parse(fs.readFileSync(path.join(nleStemProj, 'out', 'nle_case', 'nle_relay_manifest.json'), 'utf8'));
+        if (caseMeta.audioStems.some((s) => /master_mix/i.test(s.role)) || !caseMeta.audioStems.some((s) => s.role === 'MUSIC')) {
+          throw new Error(`Expected case-insensitive fallback to skip Master_Mix.wav and keep MUSIC.WAV, got: ${JSON.stringify(caseMeta.audioStems)}`);
+        }
+
+        // #01 nested dist/build/out inside public/ and src/ must NOT be skipped in computeProjectAssetHash
+        const nestedDistDir = path.join(nleStemProj, 'public', 'art', 'dist');
+        const nestedBuildDir = path.join(nleStemProj, 'src', 'build');
+        fs.mkdirSync(nestedDistDir, { recursive: true });
+        fs.mkdirSync(nestedBuildDir, { recursive: true });
+        fs.writeFileSync(path.join(nestedDistDir, 'cover.bin'), 'nested-red', 'utf8');
+        fs.writeFileSync(path.join(nestedBuildDir, 'palette.ts'), 'export const PAL = "red";\n', 'utf8');
+        fs.writeFileSync(path.join(nleStemProj, 'src', 'index.ts'), 'export { PAL } from "./build/palette";\n', 'utf8');
+        const nh1 = computeProjectAssetHash(nleStemProj, 'src/index.ts');
+        fs.writeFileSync(path.join(nestedDistDir, 'cover.bin'), 'nested-blue', 'utf8');
+        const nh2 = computeProjectAssetHash(nleStemProj, 'src/index.ts');
+        fs.writeFileSync(path.join(nestedBuildDir, 'palette.ts'), 'export const PAL = "blue";\n', 'utf8');
+        const nh3 = computeProjectAssetHash(nleStemProj, 'src/index.ts');
+        if (nh1 === nh2 || nh2 === nh3) {
+          throw new Error(`Expected nested public/art/dist and src/build changes to invalidate projectAssetHash (${nh1} -> ${nh2} -> ${nh3})`);
+        }
+
+        // #02 Gate 4 must reject 1s audio/video start_time desync (even when audio dur == video dur), and allow only with --allow-audio-offset
+        const desyncMp4 = path.join(nleStemProj, 'out', 'desync_1s.mp4');
+        execFileSync(testFfmpeg, [
+          '-y', '-v', 'error',
+          '-f', 'lavfi', '-i', 'color=c=blue:s=160x90:r=30:d=2',
+          '-itsoffset', '1.0',
+          '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=2',
+          '-af', 'volume=-18dB',
+          '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac',
+          desyncMp4,
+        ], { stdio: 'ignore' });
+        const desyncRep = path.join(nleStemProj, 'out', 'desync_rep.json');
+        if (runGate4(desyncMp4, nleStemProj, { report: desyncRep, 'ffmpeg-bin': testFfmpeg, 'ffprobe-bin': testFfprobe }) === 0) {
+          throw new Error('Expected Gate 4 to reject 1s delayed audio stream even when its duration matches video');
+        }
+        const desyncJson = JSON.parse(fs.readFileSync(desyncRep, 'utf8'));
+        if (desyncJson.pass !== false || !(Math.abs(desyncJson.audio?.startOffsetSec || 0) > 0.5)) {
+          throw new Error(`Expected desync report pass=false & |startOffsetSec|>0.5, got: ${JSON.stringify(desyncJson.audio)}`);
+        }
+
+        // #04 Gate 4 must NOT attribute container PCM audio bitrate to low-bitrate video stream
+        const lowVidMkv = path.join(nleStemProj, 'out', 'lowvid_hi_pcm.mkv');
+        execFileSync(testFfmpeg, [
+          '-y', '-v', 'error',
+          '-f', 'lavfi', '-i', 'color=c=black:s=160x90:r=30:d=2',
+          '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=2',
+          '-af', 'volume=-18dB',
+          '-c:v', 'libx264', '-b:v', '10k', '-maxrate', '10k', '-bufsize', '10k', '-pix_fmt', 'yuv420p',
+          '-c:a', 'pcm_s24le',
+          lowVidMkv,
+        ], { stdio: 'ignore' });
+        const brRep = path.join(nleStemProj, 'out', 'mkv_br_rep.json');
+        if (runGate4(lowVidMkv, nleStemProj, { 'min-bitrate-mbps': '1', report: brRep, 'ffmpeg-bin': testFfmpeg, 'ffprobe-bin': testFfprobe }) === 0) {
+          throw new Error('Expected Gate 4 --min-bitrate-mbps 1 to reject low-bitrate MKV video even with 2.3 Mbps PCM audio');
+        }
+        const brJson = JSON.parse(fs.readFileSync(brRep, 'utf8'));
+        if (!(typeof brJson.video?.bitrateMbps === 'number' && brJson.video.bitrateMbps < 0.5)) {
+          throw new Error(`Expected MKV video bitrateMbps < 0.5 Mbps (measured packet bitrate), got: ${JSON.stringify(brJson.video)}`);
+        }
+
+        // #07 EDL must reflect embedded video audio (B when kept, V when muted or video-only)
+        const avMaster2s = path.join(nleStemProj, 'out', 'av_master_2s.mp4');
+        execFileSync(testFfmpeg, [
+          '-y', '-v', 'error',
+          '-f', 'lavfi', '-i', 'color=c=green:s=160x90:r=30:d=2',
+          '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=2',
+          '-af', 'volume=-18dB',
+          '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest',
+          avMaster2s,
+        ], { stdio: 'ignore' });
+        const nleEdlMuteDir = path.join(nleStemProj, 'out', 'nle_edl_mute');
+        const nleEdlKeepDir = path.join(nleStemProj, 'out', 'nle_edl_keep');
+        if (runExportNle('MainComposition', nleStemProj, { 'out-dir': nleEdlMuteDir, master: avMaster2s, 'require-media': true, 'ffprobe-bin': testFfprobe }) !== 0 ||
+            runExportNle('MainComposition', nleStemProj, { 'out-dir': nleEdlKeepDir, master: avMaster2s, 'require-media': true, 'keep-video-audio': true, 'ffprobe-bin': testFfprobe }) !== 0) {
+          throw new Error('Expected EDL mute & keep-video-audio export-nle runs to succeed');
+        }
+        const edlMuteText = fs.readFileSync(path.join(nleEdlMuteDir, 'timeline.edl'), 'utf8');
+        const edlKeepText = fs.readFileSync(path.join(nleEdlKeepDir, 'timeline.edl'), 'utf8');
+        if (!/^\d{3}\s+\S+\s+V\s+C\s+/m.test(edlMuteText) || !/^\d{3}\s+\S+\s+B\s+C\s+/m.test(edlKeepText) || edlMuteText === edlKeepText) {
+          throw new Error(`Expected EDL mute vs --keep-video-audio to emit V vs B tracks:\nMUTE:\n${edlMuteText}\nKEEP:\n${edlKeepText}`);
+        }
+
+        // #08 VFR source with matching average FPS & duration must fail export-nle --require-media while true CFR passes
+        const vfrSeg1 = path.join(nleStemProj, 'out', 'vfr_p1.mp4');
+        const vfrSeg2 = path.join(nleStemProj, 'out', 'vfr_p2.mp4');
+        const vfrMaster = path.join(nleStemProj, 'out', 'vfr_master.mp4');
+        execFileSync(testFfmpeg, ['-y', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=red:s=160x90:r=60:d=0.5', '-frames:v', '30', '-video_track_timescale', '90000', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-an', vfrSeg1], { stdio: 'ignore' });
+        execFileSync(testFfmpeg, ['-y', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=blue:s=160x90:r=20:d=1.5', '-frames:v', '30', '-video_track_timescale', '90000', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-an', vfrSeg2], { stdio: 'ignore' });
+        const concatTxt = path.join(nleStemProj, 'out', 'vfr_concat.txt');
+        fs.writeFileSync(concatTxt, `file '${vfrSeg1.replace(/\\/g, '/')}'\nfile '${vfrSeg2.replace(/\\/g, '/')}'\n`, 'utf8');
+        execFileSync(testFfmpeg, ['-y', '-v', 'error', '-f', 'concat', '-safe', '0', '-i', concatTxt, '-c', 'copy', vfrMaster], { stdio: 'ignore' });
+        if (runExportNle('MainComposition', nleStemProj, { 'out-dir': path.join(nleStemProj, 'out', 'nle_vfr'), master: vfrMaster, 'require-media': true, 'ffprobe-bin': testFfprobe }) === 0) {
+          throw new Error('Expected export-nle --require-media to reject VFR master with 60/20fps switch');
+        }
+
+        // #03 boolean flags validation: invalid --allow-audio-offset=flase/garbage/'' must fail (NOT silently truthy) in CLI & API
+        const g4BoolRep = path.join(nleStemProj, 'out', 'bool_flag_rep.json');
+        const syncGoodMp4 = avMaster2s;
+        if (runGate4(syncGoodMp4, nleStemProj, { report: g4BoolRep, 'ffmpeg-bin': testFfmpeg, 'ffprobe-bin': testFfprobe }) !== 0 || JSON.parse(fs.readFileSync(g4BoolRep, 'utf8')).pass !== true) {
+          throw new Error('Expected baseline Gate 4 report to pass before invalid boolean flag check');
+        }
+        const offset279Mp4 = path.join(nleStemProj, 'out', 'offset_0279s.mp4');
+        execFileSync(testFfmpeg, [
+          '-y', '-v', 'error',
+          '-f', 'lavfi', '-i', 'color=c=blue:s=160x90:r=30:d=2',
+          '-itsoffset', '0.28',
+          '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=1.72',
+          '-af', 'volume=-18dB', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', offset279Mp4,
+        ], { stdio: 'ignore' });
+        for (const badVal of ['flase', 'garbage', '']) {
+          const parsedBad = parseArgs(['gate4', offset279Mp4, `--allow-audio-offset=${badVal}`, '--allow-short-audio', '--project', nleStemProj, '--report', g4BoolRep]);
+          if (runGate4(parsedBad.pos[1], nleStemProj, { ...parsedBad.flags, 'ffmpeg-bin': testFfmpeg, 'ffprobe-bin': testFfprobe }) === 0) {
+            throw new Error(`Expected Gate 4 --allow-audio-offset=${badVal} to fail rather than pass`);
+          }
+          if (JSON.parse(fs.readFileSync(g4BoolRep, 'utf8')).pass !== false) {
+            throw new Error(`Expected Gate 4 --allow-audio-offset=${badVal} to overwrite stale pass=true report with pass=false`);
+          }
+          if (runGate4(syncGoodMp4, nleStemProj, { ...parsedBad.flags, report: g4BoolRep, 'ffmpeg-bin': testFfmpeg, 'ffprobe-bin': testFfprobe }) === 0 ||
+              JSON.parse(fs.readFileSync(g4BoolRep, 'utf8')).pass !== false) {
+            throw new Error(`Expected spread flags with --allow-audio-offset=${badVal} to fail even on valid synced video`);
+          }
+          const nleCliBad = spawnSync(
+            process.execPath,
+            [process.argv[1], 'export-nle', 'MainComposition', '--project', nleStemProj, '--master', offset279Mp4, '--require-media', '--allow-short-audio', `--allow-audio-offset=${badVal}`, '--out-dir', path.join(nleStemProj, 'out', 'nle_bad_bool'), '--ffprobe-bin', testFfprobe],
+            { encoding: 'utf8' }
+          );
+          if (nleCliBad.status === 0) {
+            throw new Error(`Expected CLI export-nle --allow-audio-offset=${badVal} to fail`);
+          }
+        }
+        const g4SpaceBad = spawnSync(
+          process.execPath,
+          [process.argv[1], 'gate4', syncGoodMp4, '--project', nleStemProj, '--report', g4BoolRep, '--allow-audio-offset', 'flase', '--ffmpeg-bin', testFfmpeg, '--ffprobe-bin', testFfprobe],
+          { encoding: 'utf8' }
+        );
+        if (g4SpaceBad.status === 0 || JSON.parse(fs.readFileSync(g4BoolRep, 'utf8')).pass !== false) {
+          throw new Error('Expected space-separated gate4 --allow-audio-offset flase to fail and overwrite report pass=false');
+        }
+        const nleSpaceBad = spawnSync(
+          process.execPath,
+          [process.argv[1], 'export-nle', 'MainComposition', '--project', nleStemProj, '--master', syncGoodMp4, '--require-media', '--allow-audio-offset', 'flase', '--out-dir', path.join(nleStemProj, 'out', 'nle_space_bad'), '--ffprobe-bin', testFfprobe],
+          { encoding: 'utf8' }
+        );
+        if (nleSpaceBad.status === 0) {
+          throw new Error('Expected space-separated export-nle --allow-audio-offset flase to fail');
+        }
+        const selfTestBadEq = spawnSync(process.execPath, [process.argv[1], '--self-test=flase'], { encoding: 'utf8' });
+        if (selfTestBadEq.status === 0) {
+          throw new Error('Expected --self-test=flase to exit non-zero');
+        }
+        for (const denyFlags of [{ 'allow-short-audio': true }, { 'allow-short-audio': true, 'allow-audio-offset': false }]) {
+          if (runGate4(offset279Mp4, nleStemProj, { ...denyFlags, 'ffmpeg-bin': testFfmpeg, 'ffprobe-bin': testFfprobe }) === 0) {
+            throw new Error(`Expected Gate 4 to reject 0.28s offset with ${JSON.stringify(denyFlags)}`);
+          }
+          if (runExportNle('MainComposition', nleStemProj, { ...denyFlags, master: offset279Mp4, 'require-media': true, 'out-dir': path.join(nleStemProj, 'out', 'nle_off_deny'), 'ffprobe-bin': testFfprobe }) === 0) {
+            throw new Error(`Expected export-nle to reject 0.28s offset with ${JSON.stringify(denyFlags)}`);
+          }
+        }
+        if (runGate4(offset279Mp4, nleStemProj, { 'allow-short-audio': true, 'allow-audio-offset': true, 'ffmpeg-bin': testFfmpeg, 'ffprobe-bin': testFfprobe }) !== 0 ||
+            runExportNle('MainComposition', nleStemProj, { 'allow-short-audio': true, 'allow-audio-offset': true, master: offset279Mp4, 'require-media': true, 'out-dir': path.join(nleStemProj, 'out', 'nle_off_allow'), 'ffprobe-bin': testFfprobe }) !== 0) {
+          throw new Error('Expected explicit --allow-audio-offset=true to allow 0.28s offset across Gate 4 and export-nle');
+        }
+        const badHotParsed = parseArgs(['gate4', syncGoodMp4, '--allow-hot-audio=flase']);
+        if (validateBooleanFlags(badHotParsed.flags).ok !== false) {
+          throw new Error('Expected validateBooleanFlags to reject --allow-hot-audio=flase');
+        }
+
+        // Strict numeric Gate 4 flags, space-separated offending blame, and video-only export-nle symmetry
+        const hot04Mp4 = path.join(nleStemProj, 'out', 'hot_04dbtp.mp4');
+        execFileSync(testFfmpeg, [
+          '-y', '-v', 'error',
+          '-f', 'lavfi', '-i', 'color=c=blue:s=160x90:r=30:d=2',
+          '-f', 'lavfi', '-i', 'sine=frequency=997:sample_rate=48000:duration=2',
+          '-af', 'volume=+17.6dB', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k', '-shortest', hot04Mp4,
+        ], { stdio: 'ignore' });
+        if (runGate4(hot04Mp4, nleStemProj, { 'ffmpeg-bin': testFfmpeg, 'ffprobe-bin': testFfprobe }) === 0 ||
+            runGate4(hot04Mp4, nleStemProj, { 'max-true-peak-dbtp': '', 'ffmpeg-bin': testFfmpeg, 'ffprobe-bin': testFfprobe }) === 0 ||
+            runGate4(hot04Mp4, nleStemProj, { 'max-true-peak-dbtp': '   ', 'ffmpeg-bin': testFfmpeg, 'ffprobe-bin': testFfprobe }) === 0) {
+          throw new Error('Expected Gate 4 to reject ~ -0.4 dBTP audio under default and empty/whitespace --max-true-peak-dbtp');
+        }
+        for (const badNumFlags of [
+          { 'allow-hot-audio': true, 'expected-width': '' },
+          { 'allow-hot-audio': true, 'expected-height': '' },
+          { 'allow-hot-audio': true, 'expected-frames': '' },
+          { 'allow-hot-audio': true, 'expected-frames': 'abc' },
+          { 'allow-hot-audio': true, 'min-bitrate-mbps': '' },
+          { 'allow-hot-audio': true, 'min-bitrate-mbps': true },
+        ]) {
+          if (runGate4(syncGoodMp4, nleStemProj, { ...badNumFlags, 'ffmpeg-bin': testFfmpeg, 'ffprobe-bin': testFfprobe }) === 0) {
+            throw new Error(`Expected Gate 4 to reject invalid numeric flag: ${JSON.stringify(badNumFlags)}`);
+          }
+        }
+        const g4BlameRes = spawnSync(
+          process.execPath,
+          [process.argv[1], 'gate4', '--allow-short-audio', syncGoodMp4, '--project', nleStemProj, '--allow-audio-offset', 'flase', '--ffmpeg-bin', testFfmpeg, '--ffprobe-bin', testFfprobe],
+          { encoding: 'utf8' }
+        );
+        if (g4BlameRes.status === 0 || !String(g4BlameRes.stderr || '').includes('--allow-audio-offset')) {
+          throw new Error(`Expected space-separated boolean error to blame '--allow-audio-offset', got: ${g4BlameRes.stderr}`);
+        }
+        const silentVideoOnlyMp4 = path.join(nleStemProj, 'out', 'silent_video_only.mp4');
+        execFileSync(testFfmpeg, [
+          '-y', '-v', 'error',
+          '-f', 'lavfi', '-i', 'color=c=black:s=160x90:r=30:d=2',
+          '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-an', silentVideoOnlyMp4,
+        ], { stdio: 'ignore' });
+        const nleSilentDir = path.join(nleStemProj, 'out', 'nle_silent_master');
+        if (runExportNle('MainComposition', nleStemProj, { master: silentVideoOnlyMp4, 'require-media': true, 'out-dir': nleSilentDir, 'ffprobe-bin': testFfprobe }) !== 0) {
+          throw new Error('Expected export-nle with video-only master and stems to succeed');
+        }
+        const silentNleXml = fs.readFileSync(path.join(nleSilentDir, 'timeline.fcpxml'), 'utf8');
+        if (!silentNleXml.includes('hasAudio="0"') || silentNleXml.includes('amount="-96dB"')) {
+          throw new Error('Expected video-only master export-nle to emit hasAudio="0" without redundant -96dB mute');
+        }
+        const silentNleMf = JSON.parse(fs.readFileSync(path.join(nleSilentDir, 'nle_relay_manifest.json'), 'utf8'));
+        if (silentNleMf.videoHasAudio !== false || silentNleMf.videoAudioMuted !== false) {
+          throw new Error(`Expected silent master NLE manifest videoHasAudio=false & videoAudioMuted=false, got ${JSON.stringify({ videoHasAudio: silentNleMf.videoHasAudio, videoAudioMuted: silentNleMf.videoAudioMuted })}`);
+        }
+
+        // #1: Gate 4 empty --from-manifest= and bare/empty --report must fail without false pass
+        const emptyMfRep = path.join(nleStemProj, 'out', 'empty_mf_rep.json');
+        const g4EmptyMf = spawnSync(
+          process.execPath,
+          [process.argv[1], 'gate4', syncGoodMp4, '--project', nleStemProj, '--from-manifest=', '--report', emptyMfRep, '--ffmpeg-bin', testFfmpeg, '--ffprobe-bin', testFfprobe],
+          { encoding: 'utf8' }
+        );
+        if (g4EmptyMf.status === 0 || !fs.existsSync(emptyMfRep) || JSON.parse(fs.readFileSync(emptyMfRep, 'utf8')).pass !== false) {
+          throw new Error('Expected gate4 --from-manifest= to fail and write pass=false report');
+        }
+        if (runGate4(syncGoodMp4, nleStemProj, { report: '', 'ffmpeg-bin': testFfmpeg, 'ffprobe-bin': testFfprobe }) === 0 ||
+            runGate4(syncGoodMp4, nleStemProj, { report: true, 'ffmpeg-bin': testFfmpeg, 'ffprobe-bin': testFfprobe }) === 0) {
+          throw new Error('Expected gate4 --report= and bare --report to fail');
+        }
+
+        // #2 & #3: render-segments --patch-from must reject VFR source, invalid --invalidate-transitions, and 0-hit boundary
+        let patchVfrRejected = false;
+        try {
+          extractPatchSegmentsFromMp4({
+            patchFromPath: vfrMaster,
+            extractSegs: [{ id: 'act-1', fileName: 'seg_01_act-1.mp4', segFile: path.join(nleStemProj, 'out', 'vfr_patch_seg1.mp4'), startFrame: 0, endFrame: 29 }],
+            manifest: { width: 160, height: 90, fps: 30 },
+            ffmpeg: testFfmpeg,
+            ffprobe: testFfprobe,
+            mutedSegments: true,
+          });
+        } catch (err) {
+          patchVfrRejected = /VFR|fps mismatch/i.test(err?.message || '');
+        }
+        if (!patchVfrRejected) {
+          throw new Error('Expected extractPatchSegmentsFromMp4 to reject VFR --patch-from source');
+        }
+        for (const badInvArgs of [
+          ['--invalidate-transitions=garbage'],
+          ['--invalidate-transitions='],
+          ['--invalidate-transitions'],
+          ['--invalidate-transitions=99'],
+        ]) {
+          const rsBadInv = spawnSync(
+            process.execPath,
+            [process.argv[1], 'render-segments', 'MainComposition', '--project', nleStemProj, '--patch-from', syncGoodMp4, ...badInvArgs],
+            { encoding: 'utf8' }
+          );
+          if (rsBadInv.status === 0) {
+            throw new Error(`Expected render-segments --patch-from ${badInvArgs.join(' ')} to fail`);
+          }
+        }
+
+        // #4a: verifyWavBinaryIntegrityNode rejects WAVE_FORMAT_EXTENSIBLE cbSize overflow / invalid validBits and 17-byte fmt
+        const badWavDir = path.join(nleStemProj, 'out', 'bad_wav_sym');
+        fs.mkdirSync(badWavDir, { recursive: true });
+        const buildRawWav = ({ fmtSize, audioFormat, channels = 2, sr = 48000, bits = 16, cbSize = 0, validBits = 16, frames = 480 }) => {
+          const blockAlign = channels * (bits / 8);
+          const dataSize = frames * blockAlign;
+          const fmtBuf = Buffer.alloc(fmtSize);
+          fmtBuf.writeUInt16LE(audioFormat, 0);
+          fmtBuf.writeUInt16LE(channels, 2);
+          fmtBuf.writeUInt32LE(sr, 4);
+          fmtBuf.writeUInt32LE(sr * blockAlign, 8);
+          fmtBuf.writeUInt16LE(blockAlign, 12);
+          fmtBuf.writeUInt16LE(bits, 14);
+          if (fmtSize >= 18) fmtBuf.writeUInt16LE(cbSize, 16);
+          if (audioFormat === 0xfffe && fmtSize >= 40) {
+            fmtBuf.writeUInt16LE(validBits, 18);
+            fmtBuf.writeUInt32LE(3, 20);
+            fmtBuf.writeUInt16LE(1, 24);
+            Buffer.from('000000001000800000aa00389b71', 'hex').copy(fmtBuf, 26);
+          }
+          const padFmt = fmtSize % 2;
+          const out = Buffer.alloc(12 + 8 + fmtSize + padFmt + 8 + dataSize);
+          out.write('RIFF', 0, 'ascii');
+          out.writeUInt32LE(4 + 8 + fmtSize + padFmt + 8 + dataSize, 4);
+          out.write('WAVE', 8, 'ascii');
+          out.write('fmt ', 12, 'ascii');
+          out.writeUInt32LE(fmtSize, 16);
+          fmtBuf.copy(out, 20);
+          const dataPos = 20 + fmtSize + padFmt;
+          out.write('data', dataPos, 'ascii');
+          out.writeUInt32LE(dataSize, dataPos + 4);
+          return out;
+        };
+        const wavExtBad = path.join(badWavDir, 'ext_bad.wav');
+        const wavFmt17Bad = path.join(badWavDir, 'fmt17_bad.wav');
+        fs.writeFileSync(wavExtBad, buildRawWav({ fmtSize: 40, audioFormat: 0xfffe, cbSize: 40, validBits: 33 }));
+        fs.writeFileSync(wavFmt17Bad, buildRawWav({ fmtSize: 17, audioFormat: 1 }));
+        if (verifyWavBinaryIntegrityNode(wavExtBad).ok || verifyWavBinaryIntegrityNode(wavFmt17Bad).ok) {
+          throw new Error('Expected verifyWavBinaryIntegrityNode to reject malformed extensible cbSize/validBits and 17-byte fmt');
+        }
+
+        // #01: Gate 4 --report colliding with input media must exit 1 without overwriting input video
+        const g4CollideBeforeSha = sha256File(syncGoodMp4);
+        if (runGate4(syncGoodMp4, nleStemProj, { report: syncGoodMp4, 'ffmpeg-bin': testFfmpeg, 'ffprobe-bin': testFfprobe }) !== 1) {
+          throw new Error('Expected Gate 4 to block when --report collides with pass input video');
+        }
+        if (sha256File(syncGoodMp4) !== g4CollideBeforeSha) {
+          throw new Error('Expected Gate 4 --report collision guard not to overwrite pass input video');
+        }
+        const dotSameVideo = path.join(nleStemProj, 'out', '.', path.basename(hot04Mp4));
+        const g4FailCollideSha = sha256File(hot04Mp4);
+        if (!isSameTargetFilePath(hot04Mp4, dotSameVideo) ||
+            runGate4(hot04Mp4, nleStemProj, { report: dotSameVideo, 'ffmpeg-bin': testFfmpeg, 'ffprobe-bin': testFfprobe }) !== 1 ||
+            sha256File(hot04Mp4) !== g4FailCollideSha) {
+          throw new Error('Expected failing Gate 4 branch to refuse overwriting input video via normalized --report path');
+        }
+
+        // #03: Corrupt/truncated external WAV rejected while intact short WAV allowed via apad
+        const wavShortGood = path.join(badWavDir, 'short_good_05s.wav');
+        const wavFullGood = path.join(badWavDir, 'full_good_2s.wav');
+        execFileSync(testFfmpeg, [
+          '-y', '-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=523:sample_rate=48000:duration=0.5',
+          '-af', 'volume=-12dB', '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s16le', wavShortGood,
+        ], { stdio: 'ignore' });
+        execFileSync(testFfmpeg, [
+          '-y', '-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=523:sample_rate=48000:duration=2',
+          '-af', 'volume=-12dB', '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s16le', wavFullGood,
+        ], { stdio: 'ignore' });
+        const fullWavBuf = fs.readFileSync(wavFullGood);
+        const wavTruncAligned = path.join(badWavDir, 'trunc_aligned.wav');
+        const wavTruncOdd = path.join(badWavDir, 'trunc_odd.wav');
+        fs.writeFileSync(wavTruncAligned, fullWavBuf.subarray(0, fullWavBuf.length - 4));
+        fs.writeFileSync(wavTruncOdd, fullWavBuf.subarray(0, fullWavBuf.length - 3));
+        if (!validateExternalAudioSource(wavShortGood, { ffmpeg: testFfmpeg, ffprobe: testFfprobe }).ok) {
+          throw new Error('Expected intact short WAV (0.5s) to pass external audio validation for apad muxing');
+        }
+        if (validateExternalAudioSource(wavTruncAligned, { ffmpeg: testFfmpeg, ffprobe: testFfprobe }).ok ||
+            validateExternalAudioSource(wavTruncOdd, { ffmpeg: testFfmpeg, ffprobe: testFfprobe }).ok) {
+          throw new Error('Expected truncated WAV files (aligned and unaligned) to fail external audio validation');
+        }
+        let badMuxRejected = false;
+        try {
+          assembleSegmentOutput({
+            plan: [{ id: 's0', startFrame: 0, endFrame: 59, frameCount: 60, segFile: silentVideoOnlyMp4 }],
+            manifest: { width: 160, height: 90, fps: 30, durationInFrames: 60 },
+            segmentProbes: [{ audio: null }],
+            segmentSources: [{ file: silentVideoOnlyMp4 }],
+            ffmpeg: testFfmpeg,
+            ffprobe: testFfprobe,
+            finalOut: path.join(badWavDir, 'mux_should_fail.mp4'),
+            audioMuxPath: wavTruncAligned,
+            bitrate: '2M',
+            audioBitrate: '192k',
+            mutedSegments: true,
+          });
+        } catch {
+          badMuxRejected = true;
+        }
+        const goodMuxOut = path.join(badWavDir, 'mux_short_wav_ok.mp4');
+        assembleSegmentOutput({
+          plan: [{ id: 's0', startFrame: 0, endFrame: 59, frameCount: 60, segFile: silentVideoOnlyMp4 }],
+          manifest: { width: 160, height: 90, fps: 30, durationInFrames: 60 },
+          segmentProbes: [{ audio: null }],
+          segmentSources: [{ file: silentVideoOnlyMp4 }],
+          ffmpeg: testFfmpeg,
+          ffprobe: testFfprobe,
+          finalOut: goodMuxOut,
+          audioMuxPath: wavShortGood,
+          bitrate: '2M',
+          audioBitrate: '192k',
+          mutedSegments: true,
+        });
+        if (!badMuxRejected || runGate4(goodMuxOut, nleStemProj, { 'ffmpeg-bin': testFfmpeg, 'ffprobe-bin': testFfprobe }) !== 0) {
+          throw new Error('Expected assembleSegmentOutput to block truncated WAV and allow intact short WAV via apad');
+        }
+
+        // #04: MKV short secondary audio track & MP4/MKV middle audio gap must fail Gate 4 and export-nle unless --allow-short-audio
+        const dualShortMkv = path.join(nleStemProj, 'out', 'dual_short_sec.mkv');
+        execFileSync(testFfmpeg, [
+          '-y', '-v', 'error',
+          '-f', 'lavfi', '-i', 'testsrc2=s=160x90:r=30:d=2',
+          '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=2',
+          '-f', 'lavfi', '-i', 'sine=frequency=660:sample_rate=48000:duration=0.6',
+          '-filter_complex', '[1:a]volume=-12dB[a0];[2:a]volume=-12dB[a1]',
+          '-map', '0:v:0', '-map', '[a0]', '-map', '[a1]',
+          '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '128k', dualShortMkv,
+        ], { stdio: 'ignore' });
+        const singleGapMp4 = path.join(nleStemProj, 'out', 'single_gap_audio.mp4');
+        execFileSync(testFfmpeg, [
+          '-y', '-v', 'error',
+          '-f', 'lavfi', '-i', 'testsrc2=s=160x90:r=30:d=2',
+          '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=2',
+          '-map', '0:v:0', '-map', '1:a:0',
+          '-af', "volume=-12dB,aselect='not(between(t,0.48,1.56))'",
+          '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '128k', singleGapMp4,
+        ], { stdio: 'ignore' });
+        if (runGate4(dualShortMkv, nleStemProj, { 'ffmpeg-bin': testFfmpeg, 'ffprobe-bin': testFfprobe }) !== 1 ||
+            runExportNle('MainComposition', nleStemProj, { master: dualShortMkv, 'require-media': true, 'out-dir': path.join(nleStemProj, 'out', 'nle_dual_short'), 'ffprobe-bin': testFfprobe }) !== 1 ||
+            runGate4(dualShortMkv, nleStemProj, { 'allow-short-audio': true, 'ffmpeg-bin': testFfmpeg, 'ffprobe-bin': testFfprobe }) !== 0 ||
+            runExportNle('MainComposition', nleStemProj, { master: dualShortMkv, 'allow-short-audio': true, 'require-media': true, 'out-dir': path.join(nleStemProj, 'out', 'nle_dual_allow'), 'ffprobe-bin': testFfprobe }) !== 0) {
+          throw new Error('Expected MKV short secondary audio track to fail Gate 4 and export-nle by default and pass with --allow-short-audio');
+        }
+        if (runGate4(singleGapMp4, nleStemProj, { 'ffmpeg-bin': testFfmpeg, 'ffprobe-bin': testFfprobe }) !== 1 ||
+            runExportNle('MainComposition', nleStemProj, { master: singleGapMp4, 'require-media': true, 'out-dir': path.join(nleStemProj, 'out', 'nle_gap_deny'), 'ffprobe-bin': testFfprobe }) !== 1 ||
+            runGate4(singleGapMp4, nleStemProj, { 'allow-short-audio': true, 'ffmpeg-bin': testFfmpeg, 'ffprobe-bin': testFfprobe }) !== 0) {
+          throw new Error('Expected middle audio gap MP4 to fail Gate 4 and export-nle by default and pass with --allow-short-audio');
+        }
+
+        // #14: --allow-vfr preserves real VFR drift in report JSON and uses real timestamp span / avgFps for duration
+        const vfr60f2sMp4 = path.join(nleStemProj, 'out', 'vfr_60f_2s.mp4');
+        execFileSync(testFfmpeg, [
+          '-y', '-v', 'error',
+          '-f', 'lavfi', '-i', 'testsrc2=s=160x90:r=30:d=2',
+          '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=2',
+          '-vf', "setpts='if(lt(N,30),N*0.02/TB,(0.60+(N-30)*0.046667)/TB)'",
+          '-af', 'volume=-12dB',
+          '-fps_mode', 'vfr', '-video_track_timescale', '90000',
+          '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '128k', vfr60f2sMp4,
+        ], { stdio: 'ignore' });
+        const vfrRepAllow = path.join(nleStemProj, 'out', 'vfr_allow_rep.json');
+        const vfrCliAllow = spawnSync(
+          process.execPath,
+          [process.argv[1], 'gate4', vfr60f2sMp4, '--project', nleStemProj, '--allow-vfr', '--report', vfrRepAllow, '--ffmpeg-bin', testFfmpeg, '--ffprobe-bin', testFfprobe],
+          { encoding: 'utf8' }
+        );
+        const vfrAllowJson = fs.existsSync(vfrRepAllow) ? JSON.parse(fs.readFileSync(vfrRepAllow, 'utf8')) : null;
+        if (vfrCliAllow.status !== 0 ||
+            String(vfrCliAllow.stderr || '').includes('Variable frame rate (VFR)') ||
+            !vfrAllowJson ||
+            vfrAllowJson.pass !== true ||
+            vfrAllowJson.video?.isVfr !== true ||
+            !(Number(vfrAllowJson.video?.vfrMaxDriftSec) > 0.1) ||
+            vfrAllowJson.video?.vfrAllowed !== true ||
+            !(Number(vfrAllowJson.video?.durationSec) >= 1.8 && Number(vfrAllowJson.video?.durationSec) <= 2.2) ||
+            runGate4(vfr60f2sMp4, nleStemProj, { 'ffmpeg-bin': testFfmpeg, 'ffprobe-bin': testFfprobe }) !== 1) {
+          throw new Error(`Expected --allow-vfr to pass cleanly without stderr VFR line while preserving real isVfr/vfrMaxDriftSec/duration in report: ${JSON.stringify(vfrAllowJson?.video)}`);
+        }
+      }
+    }
+
+    // Multi-round audit regressions (ANGLE float/smoothstep preprocessor, privacy path, timecode, bare/empty CLI flags)
+    for (const badTc of [':', ':05', '00:', '00:01:', '0.5:01', '01:02.5:03']) {
+      if (parseTimecodeToSecNode(badTc) !== null) {
+        throw new Error(`Expected parseTimecodeToSecNode to reject malformed timecode '${badTc}'`);
+      }
+    }
+    const g1AdvProj = path.join(td, 'proj_g1_adv');
+    fs.mkdirSync(path.join(g1AdvProj, 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(g1AdvProj, 'src', 'shader_float_loop.ts'),
+      'export const S = `#version 300 es\nprecision highp float;\nout vec4 fragColor;\nvoid main(){ float s=0.0; for(float i=0.0; i<40.0; i+=1.0){ s+=i; } fragColor=vec4(s); }\n`;\n',
+      'utf8'
+    );
+    if (runGate1(g1AdvProj, { 'no-tsc': true, 'strict-angle': true }) === 0) {
+      throw new Error('Expected Gate 1 --strict-angle to reject unguarded float loop >= 20');
+    }
+    fs.writeFileSync(
+      path.join(g1AdvProj, 'src', 'shader_float_loop.ts'),
+      'export const S = `#version 300 es\nprecision highp float;\nout vec4 fragColor;\nvoid main(){ float x=0.5; float v=0.0;\n#if 0\n v = smoothstep(1.0, 0.0, x);\n#endif\n fragColor=vec4(v); }\n`;\n',
+      'utf8'
+    );
+    if (runGate1(g1AdvProj, { 'no-tsc': true, 'strict-angle': true }) !== 0) {
+      throw new Error('Expected Gate 1 to ignore reversed smoothstep inside #if 0 block');
+    }
+    for (const badSmoothCode of [
+      '#define HI 1.0\n#define LO 0.0\nvoid main(){ fragColor=vec4(smoothstep(HI, LO, 0.5)); }',
+      'void main(){ fragColor=vec4(smoothstep(1., 0., 0.5)); }',
+      'void main(){ fragColor=vec4(smoothstep(1.0f, 0.0f, 0.5)); }',
+    ]) {
+      fs.writeFileSync(path.join(g1AdvProj, 'src', 'shader_float_loop.ts'), `export const S = \`#version 300 es\nprecision highp float;\nout vec4 fragColor;\n${badSmoothCode}\n\`;\n`, 'utf8');
+      if (runGate1(g1AdvProj, { 'no-tsc': true }) === 0) {
+        throw new Error(`Expected Gate 1 to reject reversed smoothstep: ${badSmoothCode}`);
+      }
+    }
+    fs.writeFileSync(
+      path.join(g1AdvProj, 'src', 'shader_float_loop.ts'),
+      'export const urlOk = "https://example.com/home/page";\nexport const p = "' + 'C:/' + 'Users/' + 'alice";\n',
+      'utf8'
+    );
+    if (runGate1(g1AdvProj, { 'no-tsc': true }) === 0) {
+      throw new Error('Expected Gate 1 privacy check to reject home-dir path without trailing slash');
+    }
+    fs.writeFileSync(
+      path.join(g1AdvProj, 'src', 'shader_float_loop.ts'),
+      'export const urlOk = "https://example.com/home/page";\nexport const placeholderOk = "' + 'C:/' + 'Users/<user>/proj";\n',
+      'utf8'
+    );
+    if (runGate1(g1AdvProj, { 'no-tsc': true }) !== 0) {
+      throw new Error('Expected Gate 1 privacy check to allow remote URL path and <user> placeholder');
+    }
+    for (const badParFlags of [
+      { workers: true },
+      { workers: '' },
+      { concurrency: true },
+      { concurrency: '' },
+      { 'base-port': '' },
+      { 'stagger-ms': '' },
+      { timeout: '' },
+      { retries: '' },
+    ]) {
+      let threw = false;
+      try {
+        resolveParallelSegmentOptions(badParFlags, 2);
+      } catch {
+        threw = true;
+      }
+      if (!threw) {
+        throw new Error(`Expected resolveParallelSegmentOptions to reject ${JSON.stringify(badParFlags)}`);
+      }
+    }
+    if (runRenderMaster('MainComposition', g1AdvProj, { fps: true }) === 0 ||
+        runPreview('MainComposition', '0-1', g1AdvProj, { pad: '' }) === 0 ||
+        runPreview('MainComposition', undefined, g1AdvProj, { cut: '' }) === 0) {
+      throw new Error('Expected bare --fps and empty --pad/--cut to fail cleanly');
+    }
+
+    // P1-04 + P2-03 + P2-01 + P2-07 + P2-09 regressions
+    const regProj = path.join(td, 'proj_16fix_reg');
+    fs.mkdirSync(path.join(regProj, 'src', 'data'), { recursive: true });
+    fs.writeFileSync(path.join(regProj, 'package.json'), JSON.stringify({ name: 'reg16', private: true }), 'utf8');
+    fs.writeFileSync(path.join(regProj, 'src', 'index.tsx'), 'export const RemotionRoot = () => null;\n', 'utf8');
+    fs.writeFileSync(
+      path.join(regProj, 'src', 'data', 'timeline.ts'),
+      "export const FPS = 30;\nexport const WIDTH = 160;\nexport const HEIGHT = 90;\nexport const CONTENT_DURATION_SEC = 2;\nexport const CREDIT_DURATION_SEC = 0;\nexport const SCENES = [{ id: 'act-1', startSec: 0, endSec: 2 }];\n",
+      'utf8'
+    );
+    for (const fileLeak of [
+      'export const leakA = "file://' + '/home/' + 'alice/repo";\n',
+      'export const leakB = "file://' + '/mnt/c/' + 'Users' + '/alice/repo";\n',
+    ]) {
+      fs.writeFileSync(path.join(regProj, 'src', 'leak.ts'), fileLeak, 'utf8');
+      if (runGate1(regProj, { 'no-tsc': true }) === 0) {
+        throw new Error(`Expected Gate 1 to reject file:// local path leak: ${fileLeak}`);
+      }
+    }
+    fs.rmSync(path.join(regProj, 'src', 'leak.ts'), { force: true });
+
+    fs.writeFileSync(path.join(regProj, 'src', 'data', 'captions.srt'), '1\n00:00:00,000 -> 00:00:01,000\nCorrupt arrow\n', 'utf8');
+    if (runGate1(regProj, { 'no-tsc': true }) === 0) {
+      throw new Error('Expected Gate 1 to reject non-empty corrupted SRT with 0 parsed cues');
+    }
+    fs.writeFileSync(path.join(regProj, 'src', 'data', 'captions.srt'), '1\n00:00:00,000 --> 00:00:01,000\nValid cue\n', 'utf8');
+    if (runGate1(regProj, { 'no-tsc': true }) !== 0) {
+      throw new Error('Expected Gate 1 to pass once SRT arrow is valid');
+    }
+
+    const cliShowCreditRes = spawnSync(
+      process.execPath,
+      [process.argv[1], 'preview', 'MainComposition', '--scene', 'act-1', '--show-credit', 'flase', '--dry-run', '--project', regProj],
+      { encoding: 'utf8' }
+    );
+    if (cliShowCreditRes.status === 0 || !String(cliShowCreditRes.stderr || '').includes('--show-credit')) {
+      throw new Error(`Expected CLI preview --show-credit flase to fail cleanly blaming --show-credit, got status=${cliShowCreditRes.status} stderr=${cliShowCreditRes.stderr}`);
+    }
+    const bareProjRes = spawnSync(process.execPath, [process.argv[1], 'gate1', '--no-tsc', '--project'], { encoding: 'utf8' });
+    if (bareProjRes.status === 0) {
+      throw new Error('Expected bare --project flag to fail cleanly');
+    }
+    if (
+      runRenderMaster('MainComposition', regProj, { 'patch-from': 'existing.mp4', 'dry-run': true }) === 0 ||
+      runRenderMaster('MainComposition', regProj, { gl: 'bogus', 'dry-run': true }) === 0 ||
+      runPreview('MainComposition', '0-1', regProj, { gl: 'bogus', 'dry-run': true }) === 0 ||
+      runPreview('MainComposition', '0-1', regProj, { out: '', 'dry-run': true }) === 0 ||
+      runManifest('MainComposition', regProj, { out: '' }) === 0 ||
+      runDeliverables(regProj, { 'out-dir': '' }) === 0 ||
+      runExportNle('MainComposition', regProj, { master: '' }) === 0 ||
+      runExportNle('MainComposition', regProj, { 'out-dir': '' }) === 0 ||
+      runExportNle('MainComposition', regProj, { 'stems-dir': '' }) === 0
+    ) {
+      throw new Error('Expected --patch-from on render, invalid --gl, and empty path flags to fail cleanly');
+    }
+    const existingRepDir = path.join(regProj, 'out', 'existing_rep_dir');
+    fs.mkdirSync(existingRepDir, { recursive: true });
+    if (runGate4(path.join(regProj, 'out', 'none.mp4'), regProj, { report: existingRepDir }) !== 1) {
+      throw new Error('Expected Gate 4 --report <existing-dir> to return exit 1 cleanly without EISDIR throw');
+    }
+
+    // #02: Compact JS/TS/CSS imports & dotted extensionless module resolution (./tools.core)
+    const compactDepProj = path.join(td, 'compact_dep_proj');
+    fs.mkdirSync(path.join(compactDepProj, 'src', 'styles'), { recursive: true });
+    fs.writeFileSync(path.join(compactDepProj, 'src', 'tools.core.ts'), 'export const C = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(compactDepProj, 'src', 'ns.mod.ts'), 'export const N = 2;\n', 'utf8');
+    fs.writeFileSync(path.join(compactDepProj, 'src', 'side.js'), 'globalThis.__s = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(compactDepProj, 'src', 'reexp.ts'), 'export const R = 3;\n', 'utf8');
+    fs.writeFileSync(path.join(compactDepProj, 'src', 'star.ts'), 'export const S = 4;\n', 'utf8');
+    fs.writeFileSync(path.join(compactDepProj, 'src', 'req.ts'), 'export const Q = 5;\n', 'utf8');
+    fs.writeFileSync(path.join(compactDepProj, 'src', 'worker.mjs'), 'export const W = 6;\n', 'utf8');
+    fs.writeFileSync(path.join(compactDepProj, 'src', 'ignored.ts'), 'export const IGNORED = 0;\n', 'utf8');
+    fs.writeFileSync(path.join(compactDepProj, 'src', 'styles', 'tokens.css'), ':root{--x:1;}\n', 'utf8');
+    fs.writeFileSync(path.join(compactDepProj, 'src', 'styles', 'app.css'), '@import"tokens.css";\n', 'utf8');
+    const compactEntry = path.join(compactDepProj, 'src', 'entry.ts');
+    fs.writeFileSync(
+      compactEntry,
+      [
+        "import{C}from'./tools.core';",
+        "import*as NS from'./ns.mod';",
+        "import'./side.js';",
+        "export{R}from'./reexp';",
+        "export*from'./star';",
+        "const q=require('./req');",
+        "const u=new URL('./worker.mjs',import.meta.url);",
+        "import'./styles/app.css';",
+        "// import './ignored';",
+        "const fake = \"import'./ignored'\";",
+        "export const OUT = [C, NS.N, q, u, fake];",
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    const collectedCompact = collectLocalImportedFiles(compactDepProj, [compactEntry]).map((fp) => path.basename(fp));
+    for (const mustHave of ['tools.core.ts', 'ns.mod.ts', 'side.js', 'reexp.ts', 'star.ts', 'req.ts', 'worker.mjs', 'app.css', 'tokens.css']) {
+      if (!collectedCompact.includes(mustHave)) {
+        throw new Error(`Expected collectLocalImportedFiles to detect compact import target ${mustHave}, got: ${collectedCompact.join(', ')}`);
+      }
+    }
+    if (collectedCompact.includes('ignored.ts')) {
+      throw new Error('Expected collectLocalImportedFiles to ignore imports inside comments/strings');
+    }
+
+    // #13: ANGLE matrix regression suite (parens, macros, 3-valued predicates, float32 precision, uint32 shift, line cont)
+    const angleMatrixProj = path.join(td, 'angle_matrix_proj');
+    fs.mkdirSync(path.join(angleMatrixProj, 'src', 'shaders'), { recursive: true });
+    fs.writeFileSync(path.join(angleMatrixProj, 'package.json'), JSON.stringify({ name: 'angle_reg', private: true }), 'utf8');
+    fs.writeFileSync(path.join(angleMatrixProj, 'src', 'index.tsx'), 'export const Root = () => null;\n', 'utf8');
+    const angleCases = [
+      ['control-long', '', 'int i=0; i<24; i++', 1],
+      ['control-short', '', 'int i=0; i<3; i++', 0],
+      ['parens-left', '', 'int i=0; (i)<24; i++', 1],
+      ['parens-right', '', 'int i=0; 24>(i); i++', 1],
+      ['parens-update', '', 'int i=0; i<24; (i)++', 1],
+      ['macro-guard', '#define BEFORE(I,N) ((I)<(N))', 'int i=0; BEFORE(i,24); i++', 1],
+      ['macro-bound', '#define BEFORE(I,N) ((I)<(N))', 'int i=0; BEFORE(i,3); i++', 0],
+      ['pred-or', '', 'int i=0; (i<3 || i<24); i++', 1],
+      ['pred-not', '', 'int i=0; !(i>=24); i++', 1],
+      ['pred-and', '', 'int i=0; i<24 && (i)<3; i++', 0],
+      ['empty', '', 'int i=0; i<24 && false; i++', 0],
+      ['const-compound', 'const int A=2,B=3;', 'int i=0; i<24 && A>B; i++', 0],
+      ['complex-and', '', 'int i=0; i<24 && i+1<=3; i++', 0],
+      ['floatthreshold', '', 'float i=0.;i<2.;i+=0.1', 1],
+      ['float-1', 'const int N=int(19.9999999);', 'int i=0;i<N;i++', 1],
+      ['float-2', 'const int N=int(20.0-0.0000001);', 'int i=0;i<N;i++', 1],
+      ['float-case', 'const int N=int(23.9999999)-4;', 'int i=0;i<N;i++', 1],
+      ['uint-shift', 'const uint N=(0x80000000u >> 29u) * 6u;', 'uint i=0u;i<N;i++', 1],
+      ['uint-small', 'const uint N=0xffffffffu >> 30u;', 'uint i=0u;i<N;i++', 0],
+      ['detect-sign', 'const int N = int(sign(5.0)) * 24;', 'int i=0;i<N;i++', 1],
+      ['cond-macro', '#define LT(a,b) ((a) < (b))\n#define MORE(x) LT(x,24)', 'int i=0; MORE(i);i++', 1],
+      ['code-cont', '#define STEPS 20 + \\\n 4', 'int i=0; i<STEPS; i++', 1],
+      ['zero-safe', '#define ZERO min(u_frame,0)', 'int i=ZERO; i<24; i++', 0],
+      ['zero-inert', '#define ZERO min(u_frame,0)', 'int i=0; i<24; i++', 1],
+      ['rare-suffix', 'const float N=24.0f;', 'int i=0; i<int(N); i++', 1],
+      ['exp', 'const float N=2.4e+1;', 'int i=0; i<int(N); i++', 1],
+    ];
+    for (const [name, mac, loopHdr, expExit] of angleCases) {
+      const glsl = `#version 300 es\nprecision highp float;\nuniform int u_frame;\nout vec4 color;\n${mac}\nvoid main(){int count=0;for(${loopHdr}){count++;} color=vec4(float(count)/255.0,0.,0.,1.);}`;
+      fs.writeFileSync(path.join(angleMatrixProj, 'src', 'shaders', 'Loop.ts'), `export const frag = \`${glsl}\`;\n`, 'utf8');
+      const gotExit = runGate1(angleMatrixProj, { 'no-tsc': true, 'strict-angle': true });
+      if (gotExit !== expExit) {
+        throw new Error(`Expected ANGLE matrix case '${name}' (${loopHdr}) to exit ${expExit}, got ${gotExit}`);
+      }
+    }
+
+    // #16 & #30: NLE round-trip CRLF EDL + single-point FCPXML & EDL tampering guards
+    const nleGoodXml =
+      '<fcpxml version="1.9">\n<resources>\n<format id="r1" frameDuration="1/30s" width="160" height="90" />\n' +
+      '<asset id="r2" name="master.mp4" start="0s" duration="60/30s" hasVideo="1" hasAudio="1"><media-rep kind="original-media" src="master.mp4" /></asset>\n' +
+      '<asset id="r3" name="stem.wav" start="0s" duration="60/30s" hasVideo="0" hasAudio="1"><media-rep kind="original-media" src="stem.wav" /></asset>\n' +
+      '</resources>\n<library><event><project><sequence format="r1" duration="60/30s"><spine>\n' +
+      '<asset-clip name="seg_01" ref="r2" offset="0s" start="0s" duration="30/30s">\n' +
+      '<asset-clip lane="-1" audioRole="dialogue" ref="r3" offset="0s" start="0s" duration="60/30s" />\n</asset-clip>\n' +
+      '<asset-clip name="seg_02" ref="r2" offset="30/30s" start="30/30s" duration="30/30s">\n</asset-clip>\n' +
+      '</spine></sequence></project></event></library></fcpxml>\n';
+    const nleGoodEdlLines = [
+      'TITLE: MAIN',
+      'FCM: NON-DROP FRAME',
+      '001  SEG_01  V  C  00:00:00:00 00:00:01:00 00:00:00:00 00:00:01:00',
+      '* FROM CLIP NAME: master.mp4',
+      '002  SEG_02  V  C  00:00:01:00 00:00:02:00 00:00:01:00 00:00:02:00',
+      '* FROM CLIP NAME: master.mp4',
+      '003  STEM_01 A  C  00:00:00:00 00:00:02:00 00:00:00:00 00:00:02:00',
+      '* AUDIO STEM ROLE: dialogue | FILE: stem.wav',
+    ];
+    const nleGoodExpected = {
+      fps: 30,
+      totalFrames: 60,
+      segmentCount: 2,
+      stemCount: 1,
+      audioStems: [{ role: 'dialogue', clipDurationFrames: 60, assetDurationFrames: 60 }],
+    };
+    const nleGoodCheck = validateNleTimelineRoundTrip(nleGoodXml, nleGoodEdlLines.join('\r\n') + '\r\n', nleGoodExpected);
+    if (!nleGoodCheck.ok) {
+      throw new Error(`Expected validateNleTimelineRoundTrip to accept valid CRLF EDL and FCPXML, got: ${nleGoodCheck.errors.join('; ')}`);
+    }
+    for (const [desc, badXml, badEdl] of [
+      ['wrong sequence duration', nleGoodXml.replace('duration="60/30s"', 'duration="30/30s"'), nleGoodEdlLines.join('\n')],
+      ['missing ref asset', nleGoodXml.replace('ref="r3"', 'ref="r999"'), nleGoodEdlLines.join('\n')],
+      ['asset too short', nleGoodXml.replace('<asset id="r3" name="stem.wav" start="0s" duration="60/30s"', '<asset id="r3" name="stem.wav" start="0s" duration="30/30s"'), nleGoodEdlLines.join('\n')],
+      ['middle EDL record discontinuity', nleGoodXml, nleGoodEdlLines.join('\n').replace('00:00:01:00 00:00:02:00 00:00:01:00 00:00:02:00', '00:00:01:00 00:00:02:00 00:00:01:05 00:00:02:05')],
+      ['EDL src duration mismatch', nleGoodXml, nleGoodEdlLines.join('\n').replace('00:00:01:00 00:00:02:00 00:00:01:00 00:00:02:00', '00:00:01:00 00:00:01:15 00:00:01:00 00:00:02:00')],
+      ['EDL audio stem short', nleGoodXml, nleGoodEdlLines.join('\n').replace('00:00:00:00 00:00:02:00 00:00:00:00 00:00:02:00', '00:00:00:00 00:00:01:00 00:00:00:00 00:00:01:00')],
+    ]) {
+      if (validateNleTimelineRoundTrip(badXml, badEdl, nleGoodExpected).ok) {
+        throw new Error(`Expected validateNleTimelineRoundTrip to catch tampered ${desc}`);
+      }
+    }
+    // #16 extended cross-timeline regression: 1f/12f cut shift, simultaneous src in/out shift, and repointing clip #2 to clip #1's declared asset
+    const nleCrossXml =
+      '<fcpxml version="1.9">\n<resources>\n<format id="r1" frameDuration="1/60s" width="160" height="90" />\n' +
+      '<asset id="r_v1" name="act-1" start="0s" duration="150/60s" hasVideo="1" hasAudio="0"><media-rep kind="original-media" src="../seg_01_act-1.mp4" /></asset>\n' +
+      '<asset id="r_v2" name="act-2" start="0s" duration="150/60s" hasVideo="1" hasAudio="0"><media-rep kind="original-media" src="../seg_02_act-2.mp4" /></asset>\n' +
+      '</resources>\n<library><event><project><sequence format="r1" duration="240/60s"><spine>\n' +
+      '<asset-clip name="act-1" ref="r_v1" offset="0s" start="0s" duration="135/60s" />\n' +
+      '<asset-clip name="act-2" ref="r_v2" offset="135/60s" start="0s" duration="105/60s" />\n' +
+      '</spine></sequence></project></event></library></fcpxml>\n';
+    const nleCrossEdl = [
+      'TITLE: CROSS',
+      'FCM: NON-DROP FRAME',
+      '001  ACT1     V     C        00:00:00:00 00:00:02:15 00:00:00:00 00:00:02:15',
+      '* FROM CLIP NAME: ../seg_01_act-1.mp4',
+      '002  ACT2     V     C        00:00:00:00 00:00:01:45 00:00:02:15 00:00:04:00',
+      '* FROM CLIP NAME: ../seg_02_act-2.mp4',
+      '',
+    ].join('\n');
+    const nleCrossExpected = { fps: 60, totalFrames: 240, segmentCount: 2, stemCount: 0 };
+    if (!validateNleTimelineRoundTrip(nleCrossXml, nleCrossEdl, nleCrossExpected).ok) {
+      throw new Error('Expected valid multi-segment cross-timeline pair to pass');
+    }
+    const nleCrossShift1f = nleCrossEdl
+      .replace('00:00:00:00 00:00:02:15 00:00:00:00 00:00:02:15', '00:00:00:00 00:00:02:16 00:00:00:00 00:00:02:16')
+      .replace('00:00:00:00 00:00:01:45 00:00:02:15 00:00:04:00', '00:00:00:00 00:00:01:44 00:00:02:16 00:00:04:00');
+    const nleCrossShift12f = nleCrossEdl
+      .replace('00:00:00:00 00:00:02:15 00:00:00:00 00:00:02:15', '00:00:00:00 00:00:02:27 00:00:00:00 00:00:02:27')
+      .replace('00:00:00:00 00:00:01:45 00:00:02:15 00:00:04:00', '00:00:00:00 00:00:01:33 00:00:02:27 00:00:04:00');
+    const nleCrossSrcShift12f = nleCrossEdl
+      .replace('00:00:00:00 00:00:02:15 00:00:00:00 00:00:02:15', '00:00:00:12 00:00:02:27 00:00:00:00 00:00:02:15');
+    const nleCrossRepointXml = nleCrossXml.replace('name="act-2" ref="r_v2"', 'name="act-2" ref="r_v1"');
+    for (const [desc, badXml, badEdl] of [
+      ['1-frame intermediate cut shift', nleCrossXml, nleCrossShift1f],
+      ['12-frame intermediate cut shift', nleCrossXml, nleCrossShift12f],
+      ['12-frame source in/out shift', nleCrossXml, nleCrossSrcShift12f],
+      ['repointed clip #2 to declared asset #1', nleCrossRepointXml, nleCrossEdl],
+    ]) {
+      if (validateNleTimelineRoundTrip(badXml, badEdl, nleCrossExpected).ok) {
+        throw new Error(`Expected validateNleTimelineRoundTrip to catch ${desc}`);
+      }
+    }
+    if (
+      validateNleTimelineRoundTrip(nleCrossXml, nleCrossEdl, {
+        ...nleCrossExpected,
+        segments: [
+          { id: 'act-1', filePath: '../seg_01_act-1.mp4', startFrame: 0, endFrame: 119, sourceStartFrame: 0 },
+          { id: 'act-2', filePath: '../seg_02_act-2.mp4', startFrame: 120, endFrame: 239, sourceStartFrame: 0 },
+        ],
+      }).ok
+    ) {
+      throw new Error('Expected validateNleTimelineRoundTrip to catch manifest segment cut mismatch');
+    }
+    // #16 P1/P2/P3 deep regressions: double-space filenames, audio offset/identity/role/gain/lane, asset stream flags, unsupported/broken EDL events
+    const nleTwoStemXml =
+      '<fcpxml version="1.9">\n<resources>\n<format id="r1" frameDuration="1/30s" width="160" height="90" />\n' +
+      '<asset id="r_v1" name="Main" start="0s" duration="60/30s" hasVideo="1" hasAudio="0"><media-rep kind="original-media" src="../cut%20%20a.mp4" /></asset>\n' +
+      '<asset id="r_a1" name="music" start="0s" duration="60/30s" hasAudio="1"><media-rep kind="original-media" src="../stems/music%20%201.wav" /></asset>\n' +
+      '<asset id="r_a2" name="foley" start="0s" duration="60/30s" hasAudio="1"><media-rep kind="original-media" src="../stems/foley.wav" /></asset>\n' +
+      '</resources>\n<library><event><project><sequence format="r1" duration="60/30s"><spine>\n' +
+      '<asset-clip name="a" ref="r_v1" offset="0s" start="0s" duration="30/30s">\n' +
+      '<asset-clip ref="r_a1" lane="-1" offset="0s" name="music" start="0s" duration="60/30s" audioRole="music"/>\n' +
+      '<asset-clip ref="r_a2" lane="-2" offset="0s" name="foley" start="0s" duration="60/30s" audioRole="foley">\n' +
+      '<adjust-volume amount="-2.5dB"/>\n' +
+      '</asset-clip>\n' +
+      '</asset-clip>\n' +
+      '<asset-clip name="b" ref="r_v1" offset="30/30s" start="30/30s" duration="30/30s"/>\n' +
+      '</spine></sequence></project></event></library></fcpxml>\n';
+    const nleTwoStemEdl = [
+      'TITLE: DOUBLE_SPACE',
+      'FCM: NON-DROP FRAME',
+      '001  A        V     C        00:00:00:00 00:00:01:00 00:00:00:00 00:00:01:00',
+      '* FROM CLIP NAME: ../cut  a.mp4',
+      '002  B        V     C        00:00:01:00 00:00:02:00 00:00:01:00 00:00:02:00',
+      '* FROM CLIP NAME: ../cut  a.mp4',
+      '003  MUSIC    A     C        00:00:00:00 00:00:02:00 00:00:00:00 00:00:02:00',
+      '* AUDIO STEM ROLE: music | FILE: ../stems/music  1.wav',
+      '004  FOLEY    A     C        00:00:00:00 00:00:02:00 00:00:00:00 00:00:02:00',
+      '* AUDIO STEM ROLE: foley | FILE: ../stems/foley.wav | GAIN: -2.5dB',
+      '',
+    ].join('\n');
+    const nleTwoStemExpected = {
+      fps: 30,
+      totalFrames: 60,
+      segmentCount: 2,
+      stemCount: 2,
+      segments: [
+        { id: 'a', filePath: '../cut  a.mp4', startFrame: 0, endFrame: 29, sourceStartFrame: 0 },
+        { id: 'b', filePath: '../cut  a.mp4', startFrame: 30, endFrame: 59, sourceStartFrame: 30 },
+      ],
+      audioStems: [
+        { role: 'music', filePath: '../stems/music  1.wav', clipDurationFrames: 60, assetDurationFrames: 60, gainDb: 0 },
+        { role: 'foley', filePath: '../stems/foley.wav', clipDurationFrames: 60, assetDurationFrames: 60, gainDb: -2.5 },
+      ],
+    };
+    const twoStemOk = validateNleTimelineRoundTrip(nleTwoStemXml, nleTwoStemEdl, nleTwoStemExpected);
+    if (!twoStemOk.ok) {
+      throw new Error(`Expected valid double-space two-stem NLE round-trip to pass, got: ${twoStemOk.errors.join('; ')}`);
+    }
+    for (const [desc, badXml, badEdl] of [
+      ['collapsed single-space EDL video path', nleTwoStemXml, nleTwoStemEdl.replace('../cut  a.mp4', '../cut a.mp4')],
+      ['collapsed single-space EDL audio path', nleTwoStemXml, nleTwoStemEdl.replace('../stems/music  1.wav', '../stems/music 1.wav')],
+      ['audio XML offset +12f', nleTwoStemXml.replace('lane="-1" offset="0s"', 'lane="-1" offset="12/30s"'), nleTwoStemEdl],
+      ['audio XML negative offset', nleTwoStemXml.replace('lane="-1" offset="0s"', 'lane="-1" offset="-12/30s"'), nleTwoStemEdl],
+      ['audio XML invalid offset', nleTwoStemXml.replace('lane="-1" offset="0s"', 'lane="-1" offset="invalid"'), nleTwoStemEdl],
+      ['audio both wrong file vs manifest', nleTwoStemXml.replace('ref="r_a1" lane="-1"', 'ref="r_a2" lane="-1"'), nleTwoStemEdl.replace('FILE: ../stems/music  1.wav', 'FILE: ../stems/foley.wav')],
+      ['audio drop EDL note and swap ref', nleTwoStemXml.replace('ref="r_a1" lane="-1"', 'ref="r_a2" lane="-1"'), nleTwoStemEdl.replace('* AUDIO STEM ROLE: music | FILE: ../stems/music  1.wav\n', '')],
+      ['audio XML role mismatch', nleTwoStemXml.replace('audioRole="music"', 'audioRole="foley"'), nleTwoStemEdl],
+      ['audio EDL role mismatch', nleTwoStemXml, nleTwoStemEdl.replace('ROLE: music', 'ROLE: foley')],
+      ['audio XML gain mutated', nleTwoStemXml.replace('amount="-2.5dB"', 'amount="+10dB"'), nleTwoStemEdl],
+      ['audio XML gain dropped', nleTwoStemXml.replace('<adjust-volume amount="-2.5dB"/>\n', ''), nleTwoStemEdl],
+      ['audio EDL gain mutated', nleTwoStemXml, nleTwoStemEdl.replace('GAIN: -2.5dB', 'GAIN: +10dB')],
+      ['audio zero-gain XML injected +10dB', nleTwoStemXml.replace('audioRole="music"/>', 'audioRole="music"><adjust-volume amount="+10dB"/></asset-clip>'), nleTwoStemEdl],
+      ['audio XML wrong lane + gain', nleTwoStemXml.replace('lane="-2"', 'lane="-4"').replace('amount="-2.5dB"', 'amount="+10dB"'), nleTwoStemEdl],
+      ['video asset hasVideo=0 hasAudio=0', nleTwoStemXml.replace('hasVideo="1" hasAudio="0"', 'hasVideo="0" hasAudio="0"'), nleTwoStemEdl],
+      ['audio asset hasAudio=0', nleTwoStemXml.replace('id="r_a1" name="music" start="0s" duration="60/30s" hasAudio="1"', 'id="r_a1" name="music" start="0s" duration="60/30s" hasAudio="0"'), nleTwoStemEdl],
+      ['audio asset missing hasAudio', nleTwoStemXml.replace('id="r_a1" name="music" start="0s" duration="60/30s" hasAudio="1"', 'id="r_a1" name="music" start="0s" duration="60/30s"'), nleTwoStemEdl],
+      ['unsupported EDL dissolve event', nleTwoStemXml, nleTwoStemEdl + '005  B        V     D    010 00:00:00:00 00:00:01:00 00:00:01:00 00:00:02:00\n'],
+      ['broken numbered EDL line', nleTwoStemXml, nleTwoStemEdl + '099  BROKEN\n'],
+    ]) {
+      if (validateNleTimelineRoundTrip(badXml, badEdl, nleTwoStemExpected).ok) {
+        throw new Error(`Expected validateNleTimelineRoundTrip to catch ${desc}`);
+      }
+    }
+
+    // #31: CLI parameter hardening for empty --ffprobe-bin / --ffmpeg-bin, whitespace feedback --note, and bare --preview-file
+    if (
+      runGate4(path.join(regProj, 'out', 'none.mp4'), regProj, { 'ffprobe-bin': '' }) !== 1 ||
+      runExportNle('MainComposition', regProj, { 'ffprobe-bin': '' }) !== 1 ||
+      runRenderSegments('MainComposition', regProj, { 'ffmpeg-bin': '', 'dry-run': true }) !== 1 ||
+      runRenderMaster('MainComposition', regProj, { 'ffmpeg-bin': '', 'dry-run': true }) !== 1 ||
+      runFeedbackCommand(regProj, { at: '00:01', note: '   ' }) !== 1 ||
+      runFeedbackCommand(regProj, { at: '00:01', note: 'valid note', 'preview-file': true }) !== 1
+    ) {
+      throw new Error('Expected empty --ffprobe-bin/--ffmpeg-bin, whitespace feedback --note, and bare --preview-file to exit 1');
+    }
+
+    // #11, #12, #13, #15, #18 twin, #22, #5, N3, N8, N9 regressions
+    // #11: single-pass XML unescape preserves &amp;lt; as literal &lt; instead of double-unescaping to <
+    const encFileUri = toFcpxmlMediaSrcNode('file:///C:/dir/cut #1.mp4');
+    if (encFileUri !== 'file:///C:/dir/cut%20%231.mp4') {
+      throw new Error(`Expected toFcpxmlMediaSrcNode to encode '#' and space in file:// URI, got: ${encFileUri}`);
+    }
+    const escRoleXml =
+      '<fcpxml version="1.9">\n<resources>\n<format id="r1" frameDuration="1/30s" width="160" height="90" />\n' +
+      `<asset id="r_v1" name="s1" start="0s" duration="30/30s" hasVideo="1" hasAudio="0"><media-rep kind="original-media" src="${xmlEscNode(encFileUri)}" /></asset>\n` +
+      '<asset id="r_a1" name="bgm" start="0s" duration="30/30s" hasAudio="1"><media-rep kind="original-media" src="../stems/m.wav" /></asset>\n' +
+      '</resources>\n<library><event><project><sequence format="r1" duration="30/30s"><spine>\n' +
+      '<asset-clip name="s1" ref="r_v1" offset="0s" start="0s" duration="30/30s">\n' +
+      `<asset-clip ref="r_a1" lane="-1" offset="0s" name="bgm" start="0s" duration="30/30s" audioRole="${xmlEscNode('bgm&lt;main&gt;')}"/>\n` +
+      '</asset-clip>\n</spine></sequence></project></event></library></fcpxml>\n';
+    const escRoleEdl = [
+      'TITLE: ESC_ROLE',
+      'FCM: NON-DROP FRAME',
+      '001  S1       V     C        00:00:00:00 00:00:01:00 00:00:00:00 00:00:01:00',
+      '* FROM CLIP NAME: file:///C:/dir/cut #1.mp4',
+      '002  BGM      A     C        00:00:00:00 00:00:01:00 00:00:00:00 00:00:01:00',
+      '* AUDIO STEM ROLE: bgm&lt;main&gt; | FILE: ../stems/m.wav',
+      '',
+    ].join('\n');
+    const escRoleRt = validateNleTimelineRoundTrip(escRoleXml, escRoleEdl, {
+      fps: 30,
+      totalFrames: 30,
+      segmentCount: 1,
+      stemCount: 1,
+      segments: [{ id: 's1', filePath: 'file:///C:/dir/cut #1.mp4', startFrame: 0, endFrame: 29, sourceStartFrame: 0 }],
+      audioStems: [{ role: 'bgm&lt;main&gt;', filePath: '../stems/m.wav', clipDurationFrames: 30, assetDurationFrames: 30, gainDb: 0 }],
+    });
+    if (!escRoleRt.ok) {
+      throw new Error(`Expected single-pass XML unescape & file:// roundtrip to pass, got: ${escRoleRt.errors.join('; ')}`);
+    }
+
+    // #12: Gate 1 rejects non-empty SRT block missing '-->' alongside valid cues
+    const srtMixedFile = path.join(regProj, 'src', 'data', 'captions.srt');
+    fs.writeFileSync(srtMixedFile, '1\n00:00:00,000 --> 00:00:01,000\nValid\n\n2\n00:00:01,000 -> 00:00:02,000\nBroken second block\n', 'utf8');
+    if (runGate1(regProj, { 'no-tsc': true }) === 0) {
+      throw new Error('Expected Gate 1 to reject non-empty SRT block missing --> even when another cue is valid');
+    }
+    fs.writeFileSync(srtMixedFile, '1\n00:00:00,000 --> 00:00:01,000\nValid\n', 'utf8');
+
+    // #13: Gate 1 scans public/ JSON, OBJ, and GLB JSON chunk for local privacy path leaks
+    const g1PubDir = path.join(regProj, 'public', 'leak_probe');
+    fs.mkdirSync(g1PubDir, { recursive: true });
+    const leakHomeSample = 'C:\\' + 'Users\\alice\\secret_asset.blend';
+    const g1JsonLeak = path.join(g1PubDir, 'meta.json');
+    fs.writeFileSync(g1JsonLeak, JSON.stringify({ exportedFrom: leakHomeSample }), 'utf8');
+    if (runGate1(regProj, { 'no-tsc': true }) === 0) {
+      throw new Error('Expected Gate 1 to catch local privacy path inside public/ JSON');
+    }
+    fs.unlinkSync(g1JsonLeak);
+    const g1ObjLeak = path.join(g1PubDir, 'mesh.obj');
+    fs.writeFileSync(g1ObjLeak, `# ${leakHomeSample}\nv 0 0 0\n`, 'utf8');
+    if (runGate1(regProj, { 'no-tsc': true }) === 0) {
+      throw new Error('Expected Gate 1 to catch local privacy path inside public/ OBJ');
+    }
+    fs.unlinkSync(g1ObjLeak);
+    const g1GlbLeak = path.join(g1PubDir, 'model.glb');
+    const glbJsonRaw = Buffer.from(JSON.stringify({ asset: { version: '2.0', extras: { src: leakHomeSample } } }), 'utf8');
+    const glbPadLen = (4 - (glbJsonRaw.length % 4)) % 4;
+    const glbJsonChunk = Buffer.concat([glbJsonRaw, Buffer.alloc(glbPadLen, 0x20)]);
+    const glbHdr = Buffer.alloc(20);
+    glbHdr.write('glTF', 0, 'ascii');
+    glbHdr.writeUInt32LE(2, 4);
+    glbHdr.writeUInt32LE(20 + glbJsonChunk.length, 8);
+    glbHdr.writeUInt32LE(glbJsonChunk.length, 12);
+    glbHdr.writeUInt32LE(0x4e4f534a, 16);
+    fs.writeFileSync(g1GlbLeak, Buffer.concat([glbHdr, glbJsonChunk]));
+    if (runGate1(regProj, { 'no-tsc': true }) === 0) {
+      throw new Error('Expected Gate 1 to catch local privacy path inside public/ GLB JSON chunk');
+    }
+    fs.rmSync(g1PubDir, { recursive: true, force: true });
+
+    // #15: verifyWavBinaryIntegrityNode rejects bad byteRate, duplicate data/fmt, RIFF-internal truncated JUNK4, and allows trailing ID3v1
+    const mkWavTestBuf = (fmtBuf, dataBuf, extraInside = Buffer.alloc(0), trailingOutside = Buffer.alloc(0)) => {
+      const mkChunk = (id, b) => {
+        const h = Buffer.alloc(8);
+        h.write(id, 0, 'ascii');
+        h.writeUInt32LE(b.length, 4);
+        return Buffer.concat([h, b, b.length & 1 ? Buffer.alloc(1) : Buffer.alloc(0)]);
+      };
+      const body = Buffer.concat([Buffer.from('WAVE', 'ascii'), mkChunk('fmt ', fmtBuf), mkChunk('data', dataBuf), extraInside]);
+      const riff = Buffer.alloc(8);
+      riff.write('RIFF', 0, 'ascii');
+      riff.writeUInt32LE(body.length, 4);
+      return Buffer.concat([riff, body, trailingOutside]);
+    };
+    const mkFmt16 = (byteRateVal) => {
+      const f = Buffer.alloc(16);
+      f.writeUInt16LE(1, 0);
+      f.writeUInt16LE(2, 2);
+      f.writeUInt32LE(48000, 4);
+      f.writeUInt32LE(byteRateVal, 8);
+      f.writeUInt16LE(4, 12);
+      f.writeUInt16LE(16, 14);
+      return f;
+    };
+    const wavGoodFmt = mkFmt16(48000 * 4);
+    const wavBadBrFmt = mkFmt16(1);
+    const wavTinyPcm = Buffer.alloc(64);
+    const wavTestDir = path.join(td, 'wav_hard15');
+    fs.mkdirSync(wavTestDir, { recursive: true });
+    const wavBadCases = [
+      ['bad_br.wav', mkWavTestBuf(wavBadBrFmt, wavTinyPcm)],
+      ['dup_data.wav', mkWavTestBuf(wavGoodFmt, wavTinyPcm, Buffer.concat([Buffer.from('data', 'ascii'), Buffer.from([4, 0, 0, 0, 0, 0, 0, 0])]))],
+      ['trunc_junk4.wav', mkWavTestBuf(wavGoodFmt, wavTinyPcm, Buffer.from('JUNK', 'ascii'))],
+    ];
+    for (const [wn, wb] of wavBadCases) {
+      const wp = path.join(wavTestDir, wn);
+      fs.writeFileSync(wp, wb);
+      if (verifyWavBinaryIntegrityNode(wp).ok) {
+        throw new Error(`Expected verifyWavBinaryIntegrityNode to reject ${wn}`);
+      }
+    }
+    const wavId3Path = path.join(wavTestDir, 'valid_id3.wav');
+    fs.writeFileSync(wavId3Path, mkWavTestBuf(wavGoodFmt, wavTinyPcm, Buffer.alloc(0), Buffer.concat([Buffer.from('TAG', 'ascii'), Buffer.alloc(125, 0x20)])));
+    if (!verifyWavBinaryIntegrityNode(wavId3Path).ok) {
+      throw new Error('Expected verifyWavBinaryIntegrityNode to allow valid WAV with trailing ID3v1 tag');
+    }
+
+    // #22: choice apply JSON rejects numeric/boolean color values instead of coercing to string
+    for (const badColorJson of [
+      JSON.stringify({ sceneOverrides: { 'act-1': { accentColor: 123 } } }),
+      JSON.stringify({ sceneOverrides: { 'act-1': { accentColor: true } } }),
+    ]) {
+      let rejectedColor = false;
+      try {
+        if (runChoiceCommand('apply', badColorJson, regProj, {}) !== 0) rejectedColor = true;
+      } catch {
+        rejectedColor = true;
+      }
+      if (!rejectedColor) {
+        throw new Error(`Expected choice apply to reject non-string color JSON: ${badColorJson}`);
+      }
+    }
+
+    // #5, N3, N8: protected project directories/files cannot be overwritten by write commands
+    const regSrcSentinel = path.join(regProj, 'src', 'index.tsx');
+    const regSrcBefore = fs.readFileSync(regSrcSentinel, 'utf8');
+    if (
+      runManifest('MainComposition', regProj, { out: path.join(regProj, 'src', 'manifest.json') }) === 0 ||
+      runDeliverables(regProj, { 'out-dir': path.join(regProj, 'src') }) === 0 ||
+      runPreview('MainComposition', '0-1', regProj, { out: regSrcSentinel, 'dry-run': true }) === 0 ||
+      runRenderMaster('MainComposition', regProj, { out: regSrcSentinel, 'dry-run': true }) === 0 ||
+      runRenderSegments('MainComposition', regProj, { out: regSrcSentinel, 'dry-run': true }) === 0 ||
+      runExportNle('MainComposition', regProj, { 'out-dir': path.join(regProj, 'src') }) === 0 ||
+      runFeedbackCommand(regProj, { replay: true, out: regSrcSentinel, 'dry-run': true }) === 0 ||
+      runGate4(path.join(regProj, 'out', 'none.mp4'), regProj, { report: regSrcSentinel }) === 0 ||
+      fs.readFileSync(regSrcSentinel, 'utf8') !== regSrcBefore
+    ) {
+      throw new Error('Expected protected project dir/file guards to reject writing into src/ and keep src/index.tsx intact');
+    }
+
+    // N9: unknown/typo CLI flags rejected across commands, and gate4 overwrites stale pass:true report
+    const staleTypoRep = path.join(regProj, 'out', 'stale_typo_g4.json');
+    fs.mkdirSync(path.dirname(staleTypoRep), { recursive: true });
+    fs.writeFileSync(staleTypoRep, JSON.stringify({ pass: true }), 'utf8');
+    const g4TypoRes = spawnSync(
+      process.execPath,
+      [process.argv[1], 'gate4', path.join(regProj, 'out', 'none.mp4'), '--project', regProj, '--expected-framse', '60', '--report', staleTypoRep],
+      { encoding: 'utf8' }
+    );
+    const nleTypoRes = spawnSync(
+      process.execPath,
+      [process.argv[1], 'export-nle', 'MainComposition', '--project', regProj, '--require-medai'],
+      { encoding: 'utf8' }
+    );
+    const g1TypoRes = spawnSync(
+      process.execPath,
+      [process.argv[1], 'gate1', '--project', regProj, '--no-tsc', '--strcit-angle'],
+      { encoding: 'utf8' }
+    );
+    if (
+      g4TypoRes.status === 0 ||
+      !String(g4TypoRes.stderr || '').includes('--expected-framse') ||
+      JSON.parse(fs.readFileSync(staleTypoRep, 'utf8')).pass !== false ||
+      nleTypoRes.status === 0 ||
+      !String(nleTypoRes.stderr || '').includes('--require-medai') ||
+      g1TypoRes.status === 0 ||
+      !String(g1TypoRes.stderr || '').includes('--strcit-angle')
+    ) {
+      throw new Error('Expected typo CLI flags to fail with clear unknown-option diagnostics and overwrite stale gate4 report');
+    }
+
+    // #8: Standalone script fallback version matches current plugin manifest version
+    if (RUNNER_PLUGIN_FALLBACK_VERSION !== resolveRuntimePluginVersion()) {
+      throw new Error(`RUNNER_PLUGIN_FALLBACK_VERSION mismatch: ${RUNNER_PLUGIN_FALLBACK_VERSION} != ${resolveRuntimePluginVersion()}`);
+    }
 
     console.log('QA_GATE_RUNNER_SELFTEST_OK=1 (good=pass, empty=caught, badSrt=caught, smoothstep=caught, cmap=caught, previewScene24fps=pass, manifest8s60fps=480f, multiTrackSrt=pass, segmentsDryRun=pass, truePeakPriority=pass, choiceFeedbackHardened=1, regressionsV2=allPass)');
     code = 0;
@@ -6912,10 +16685,55 @@ function exitWithChoiceDiagnostics(run) {
 
 const { pos, flags } = parseArgs(process.argv.slice(2));
 const cmd = pos[0];
-const projectDir = path.resolve(typeof flags.project === 'string' ? flags.project : process.cwd());
+const projectFlagChk = validateNonEmptyStringFlag(flags, 'project');
+if (!projectFlagChk.ok) {
+  console.error(`[FAIL] ${projectFlagChk.error}`);
+  process.exit(1);
+}
+const projectDir = path.resolve(projectFlagChk.value || process.cwd());
+
+const MAX_POS_BY_CMD = {
+  gate1: 1,
+  manifest: flags.comp !== undefined ? 1 : 2,
+  preview: (flags.scene !== undefined || flags.cut !== undefined) ? 2 : 3,
+  render: flags.comp !== undefined ? 1 : 2,
+  deliverables: 1,
+  'render-segments': flags.comp !== undefined ? 1 : 2,
+  choice: 3,
+  feedback: 1,
+  'export-nle': flags.comp !== undefined ? 1 : 2,
+  gate4: 2,
+  'self-test': 1,
+};
+const bareNextList = Array.isArray(flags.__bareBoolNextTokens) ? flags.__bareBoolNextTokens : [];
+const maxPos = (flags['self-test'] && cmd !== 'self-test') ? 0 : (MAX_POS_BY_CMD[cmd] ?? (cmd ? Infinity : 0));
+const barePreviewBadRange = cmd === 'preview'
+  ? bareNextList.find((x) => x.posIndex === 2 && !/^\d+(?:\.\d+)?-\d+(?:\.\d+)?$/.test(String(x.rawValue)))
+  : null;
+if ((bareNextList.length > 0 && pos.length > maxPos) || barePreviewBadRange) {
+  const offending = bareNextList.find((x) => x.posIndex >= maxPos) || barePreviewBadRange || bareNextList[0];
+  const existingInvalid = Array.isArray(flags.__invalidBoolFlags) ? flags.__invalidBoolFlags : [];
+  flags.__invalidBoolFlags = [...existingInvalid, { flag: offending.flag, rawValue: offending.rawValue }];
+}
+
+if (cmd !== 'gate4') {
+  const effectiveCmdKey = (flags['self-test'] || cmd === 'self-test') ? 'self-test' : cmd;
+  if (effectiveCmdKey && ALLOWED_FLAGS_BY_CMD[effectiveCmdKey]) {
+    const knownChk = validateKnownFlagsForCommand(effectiveCmdKey, flags);
+    if (!knownChk.ok) {
+      console.error(`[FAIL] ${knownChk.error}`);
+      process.exit(1);
+    }
+  }
+  const cliBoolChk = validateBooleanFlags(flags);
+  if (!cliBoolChk.ok) {
+    console.error(`[FAIL] ${cliBoolChk.error}`);
+    process.exit(1);
+  }
+}
 
 if (flags['self-test'] || cmd === 'self-test') {
-  process.exitCode = runSelfTest();
+  exitWithChoiceDiagnostics(() => runSelfTest());
 } else if (cmd === 'gate1') {
   process.exitCode = runGate1(projectDir, flags);
 } else if (cmd === 'manifest') {
@@ -6937,7 +16755,7 @@ if (flags['self-test'] || cmd === 'self-test') {
 } else if (cmd === 'gate4') {
   exitWithChoiceDiagnostics(() => runGate4(pos[1], projectDir, flags));
 } else {
-  console.log('纯码影业自动化质检与统一调度脚本 (v3.25.1)');
+  console.log(`纯码影业自动化质检与统一调度脚本 (v${resolveRuntimePluginVersion()})`);
   console.log('  gate1           [--project <dir>] [--src <relDir>] [--no-tsc] [--strict-angle] [--allow-system-font-fallback]');
   console.log('  manifest        [<CompId>] [--project <dir>] [--props <jsonOrFile>] [--show-credit <true|false>] [--out <file.json>]');
   console.log('  choice          <show|apply|rollback> [B+C|act-2=D|json] [--scene <id>] [--note <text>] [--project <dir>]');
@@ -6947,8 +16765,12 @@ if (flags['self-test'] || cmd === 'self-test') {
   console.log('  render          [<CompId>] [--project <dir>] [--fps <N>] [--out <out/output.mp4>] [--gl angle] [--props <jsonOrFile>] [--show-credit <true|false>] [--dry-run]');
   console.log('  deliverables    [--project <dir>] [--comp <CompId>] [--out-dir <dir>] [--show-credit <true|false>]');
   console.log('  render-segments <CompId> [--project <dir>] [--seg-dir <dir>] [--fps <N>] [--workers auto|N] [--concurrency auto|N] [--base-port 3110] [--stagger-ms 2500] [--audio <master.wav>] [--only-scenes <id1,id2>] [--no-overlap-expand] [--patch-from <existing.mp4>] [--clean-cache] [--out <mp4>] [--dry-run]');
-  console.log('  export-nle      [<CompId>] [--project <dir>] [--seg-dir <dir>] [--stems-dir <dir>] [--master <mp4>] [--require-media] [--out-dir <dir>]');
-  console.log('  gate4           <video.mp4> [--project <dir>] [--from-manifest [CompId]] [--expected-frames N] [--min-bitrate-mbps M] [--max-true-peak-dbtp -1.0] [--allow-silent] [--allow-hot-audio] [--allow-short-audio] [--allow-flash-frames] [--skip-flash-scan] [--allow-dirty-scratch] [--report <json>]');
+  console.log('  export-nle      [<CompId>] [--project <dir>] [--seg-dir <dir>] [--stems-dir <dir>] [--master <mp4>] [--require-media] [--keep-video-audio] [--out-dir <dir>]');
+  console.log('  gate4           <video.mp4> [--project <dir>] [--from-manifest [CompId]] [--expected-frames N] [--min-bitrate-mbps M] [--max-true-peak-dbtp -1.0] [--allow-silent] [--allow-hot-audio] [--allow-short-audio] [--allow-audio-offset] [--allow-vfr] [--allow-flash-frames] [--skip-flash-scan] [--allow-dirty-scratch] [--report <json>]');
   console.log('  --self-test');
+  if (cmd && !flags.help) {
+    console.error(`[FAIL] Unknown command '${cmd}'. Run with --help to view usage.`);
+    process.exit(1);
+  }
   process.exit(0);
 }

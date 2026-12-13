@@ -3,13 +3,15 @@ name: webgl2-shader-cinema
 description: 通用 WebGL2 真 HDR 4-Pass 离屏光学泛光、变形镜头眩光、ACES 电影影调与 3D 光线步进规范：内置 ShaderCanvas（含 WebGL2 上下文恢复防白闪闭环）、CinemaShaderPresets 多套纯代码空间材质预设与 TerrainSandboxCanvas 3D 地形沙盘，以及 Windows ANGLE D3D11 防编译超时与防漂白配方。
 ---
 
-# 通用 WebGL2 HDR 着色器与 3D 空间光线步进指南（v3.25.1）
+# 通用 WebGL2 HDR 着色器与 3D 空间光线步进指南（v3.29.0）
+
+> 全局跨题材创作与工程底线见 [rules/AGENTS.md](../../rules/AGENTS.md)。
 
 本技能在**剧本创意选用 WebGL2 着色器、光学后处理或 3D 空间光线步进**时按需启用，总结不依赖 Three.js、仅用原生 WebGL2（GLSL ES 3.00）构建任意风格空间、大气光学与后期管线的工程规范（内置组件可直接复用，亦可按创意需求自由扩展多 Pass 管线）。
 
 ## 内置可复用资产与配方
 - **开箱即用真 HDR 4-Pass 电影光学画布引擎**：[resources/ShaderCanvas.tsx](./resources/ShaderCanvas.tsx)（自动探测 `EXT_color_buffer_float` 启用 `RGBA16F` 真 HDR 泛光并安全回退 `RGBA8`；原生支持 `float / vec2 / vec3 / vec4` Uniform 无缝对接 `cameraToShaderUniforms()`；内置 `anamorphic` 变形镜头拉丝眩光、`bloomTint` 自定义泛光染色、`toneMap='aces'` 电影压域、`exposure / contrast / saturation / warmth` 调色、`vignette` 暗角、`filmGrain` 确定性胶片颗粒、内置 `webglcontextrestored` 恢复后重建重绘并 `gl.finish()` 放行 `delayRender` 的防白闪闭环及严格显存回收）。
-- **15 套可选纯代码空间与材质着色器预设**：[resources/CinemaShaderPresets.ts](./resources/CinemaShaderPresets.ts)（收录 `SANCTUM_VOLUME_BEAM_SHADER` 丁达尔光束空间、`INK_LAYERED_PEAKS_SHADER` 纸纹层峦、`RIPPLING_WATER_REFLECTION_SHADER` 波光水景、`VOLUMETRIC_CLOUD_SEA_SHADER` 3D 光线步进云海、`WOVEN_FABRIC_MACRO_SHADER` 微距经纬织物、`SILK_WAVE_BANNER_SHADER` 丝绸流光场、`AERIAL_CITYLIGHTS_SHADER` 屏幕空间各向同性反投影航拍万家灯火、`CLIFF_ABYSS_WIND_SHADER` 万丈云海深谷、`DAWN_TERRACE_SUNRISE_SHADER` 青绿破晓群峰与金辉河谷、`GOLDEN_BOKEH_CINEMA_SHADER` 逆光熔金宽幅变形光斑、`LAPIS_GOLD_LACQUER_SHADER` 敦煌石青泥金漆画重峦、`MEMORIAL_STONE_WALL_SHADER` 纪念馆玄武岩铭文墙、`AUTUMN_TERRACE_HILLS_SHADER` 暮秋青金曲线梯田与农家灯火、`STORM_CLIFF_SUMMIT_SHADER` 暗夜风暴花岗岩陡壁与 `CAVE_HEARTH_GLOW_SHADER` 3D 凹凸溶洞石壁与琥珀炉火；全部支持自定义 RGB 色板与机位视差，仅为可选加速起点，AI 亦可从零自研专属着色器）。
+- **15 套可选纯代码空间与材质着色器预设**：[resources/CinemaShaderPresets.ts](./resources/CinemaShaderPresets.ts)（收录 `SANCTUM_VOLUME_BEAM_SHADER` 丁达尔光束空间、`INK_LAYERED_PEAKS_SHADER` 纸纹层峦、`RIPPLING_WATER_REFLECTION_SHADER` 波光水景、`VOLUMETRIC_CLOUD_SEA_SHADER` 3D 光线步进云海、`WOVEN_FABRIC_MACRO_SHADER` 微距经纬织物、`SILK_WAVE_BANNER_SHADER` 丝绸流光场、`AERIAL_CITYLIGHTS_SHADER` 屏幕空间各向同性反投影航拍万家灯火、`CLIFF_ABYSS_WIND_SHADER` 万丈云海深谷、`DAWN_TERRACE_SUNRISE_SHADER` 青绿破晓群峰与金辉河谷、`GOLDEN_BOKEH_CINEMA_SHADER` 逆光熔金宽幅变形光斑、`LAPIS_GOLD_LACQUER_SHADER` 敦煌石青泥金漆画重峦、`MEMORIAL_STONE_WALL_SHADER` 纪念馆玄武岩铭文墙、`AUTUMN_TERRACE_HILLS_SHADER` 暮秋青金曲线梯田与农家灯火、`STORM_CLIFF_SUMMIT_SHADER` 暗夜风暴花岗岩陡壁与 `CAVE_HEARTH_GLOW_SHADER` 3D 凹凸溶洞石壁与琥珀炉火；前 7 套基础空间预设原生支持自定义 RGB 色板与 3D 机位视差，后 8 套场景预设侧重特定地貌/光照氛围，仅为可选加速起点，AI 亦可从零自研专属着色器）。
 - **通用 3D 地形 / 数据高程沙盘引擎**：[resources/TerrainSandboxCanvas.tsx](./resources/TerrainSandboxCanvas.tsx)（纯数据驱动，传入 `peaks`、`routes`、`pins` 与任意主题/色板如 `tactical-slate` / `ivory-topo` / `cyber-neon` / `earth-ochre`；TS/GLSL 同源高程与投影矩阵使 3D 标牌针脚亚像素死锁地形不漂移；内置 `#define ZERO` 防 ANGLE 超时与 `fwidth` 抗锯齿等高线，直接对接 `CinemaCameraRig` 机位）。
 - **GLSL 实战防坑代码配方**：[references/raymarch-and-lighting-recipes.md](./references/raymarch-and-lighting-recipes.md)（`#define ZERO` 防超时、局部径向闪光防漂白、各向异性岩理防气泡伪影、3D 相机同步背景视差与 ACES 影调）。
 

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { AbsoluteFill, continueRender, delayRender, useCurrentFrame, useVideoConfig } from 'remotion';
+import { AbsoluteFill, cancelRender, continueRender, delayRender, useCurrentFrame, useVideoConfig } from 'remotion';
 /** 与 CinemaCameraRig.ts 同构的自包含 3D 向量与机位接口（支持单文件独立拷贝零报错） */
 export type ParticleVec3 = readonly [number, number, number];
 
@@ -10,6 +10,7 @@ export interface ParticleCameraInput {
   up?: ParticleVec3;
   fov: number;
   roll: number;
+  upPreRolled?: boolean;
   defocus: number;
   /** 可选物理对焦距离（>0 时驱动前景/远景拉焦景深虚化，与 TerrainSandboxCanvas 同步） */
   focusDistance?: number;
@@ -372,8 +373,13 @@ void main() {
   if (!usedHint) {
     float ay = abs(fwd.y);
     float tPole = smoothstep(0.85, 0.995, ay);
-    float poleZ = fwd.y <= 0.0 ? -1.0 : 1.0;
-    vec3 worldUp = normalize(vec3(0.0, 1.0 - tPole, poleZ * tPole));
+    float hMax = max(abs(fwd.x), abs(fwd.z));
+    float poleSign = fwd.y <= 0.0 ? 1.0 : -1.0;
+    vec2 hDir = hMax > 1e-12 ? normalize(fwd.xz / hMax) : vec2(0.0, fwd.y <= 0.0 ? -1.0 : 1.0);
+    vec3 poleDir = hMax > 1e-12
+      ? vec3(poleSign * hDir.x, 0.0, poleSign * hDir.y)
+      : vec3(0.0, 0.0, fwd.y <= 0.0 ? -1.0 : 1.0);
+    vec3 worldUp = normalize(vec3(poleDir.x * tPole, 1.0 - tPole, poleDir.z * tPole));
     vec3 rc = cross(fwd, worldUp);
     if (dot(rc, rc) < 1e-6) rc = vec3(1.0, 0.0, 0.0);
     right0 = normalize(rc);
@@ -491,7 +497,8 @@ void main() {
   // 50mm f/1.2 电影大光圈光学焦外光斑（带细腻光学镜环，亮底按预乘 Alpha 压低输出防偏灰泛脏）
   if (v_soft > 0.88) {
     float disk = 1.0 - smoothstep(0.22, 0.50, r);
-    float ring = exp(-pow((r - 0.35) / 0.10, 2.0)) * v_ring;
+    float ringOff = (r - 0.35) / 0.10;
+    float ring = exp(-(ringOff * ringOff)) * v_ring;
     float a = clamp(disk + ring, 0.0, 1.0) * v_alpha;
     if (a < 0.008) discard;
     vec3 glow = softHighlightRolloff(v_col * (0.76 + 0.28 * (1.0 - smoothstep(0.0, 0.46, r))), u_highlightKnee);
@@ -580,6 +587,11 @@ export const ParticleSculptureCanvas: React.FC<ParticleSculptureCanvasProps> = (
   const particleCount = count ?? Math.floor(data.length / 8);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [contextEpoch, setContextEpoch] = useState(0);
+  const contextLostRef = useRef(false);
+  const disposingRef = useRef(false);
+  const pendingRestoreHandleRef = useRef<number | null>(null);
+  const restoreTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const glRef = useRef<{
     gl: WebGL2RenderingContext;
     prog: WebGLProgram;
@@ -588,21 +600,80 @@ export const ParticleSculptureCanvas: React.FC<ParticleSculptureCanvasProps> = (
     morphVbo: WebGLBuffer | null;
     uploadedData: Float32Array | null;
     uploadedMorphData: Float32Array | null;
-    onLost: (e: Event) => void;
-    canvas: HTMLCanvasElement;
   } | null>(null);
 
+  const releasePendingRestore = () => {
+    if (restoreTimerRef.current !== null) {
+      clearTimeout(restoreTimerRef.current);
+      restoreTimerRef.current = null;
+    }
+    const h = pendingRestoreHandleRef.current;
+    if (h !== null) {
+      pendingRestoreHandleRef.current = null;
+      continueRender(h);
+    }
+  };
+
+  const triggerContextAwait = (reason: string) => {
+    contextLostRef.current = true;
+    if (pendingRestoreHandleRef.current === null) {
+      pendingRestoreHandleRef.current = delayRender(reason);
+    }
+    if (restoreTimerRef.current === null) {
+      restoreTimerRef.current = setTimeout(() => {
+        restoreTimerRef.current = null;
+        try {
+          cancelRender(new Error(`${reason} timed out after 8000ms.`));
+        } catch {
+          // cancelRender throws intentionally after recording failure
+        }
+        releasePendingRestore();
+      }, 8000);
+    }
+  };
+
   useEffect(() => {
+    disposingRef.current = false;
+    const canvas = canvasRef.current;
+    if (!canvas) return undefined;
+    const onLost = (e: Event) => {
+      if (disposingRef.current) return;
+      e.preventDefault();
+      glRef.current = null;
+      console.warn('ParticleSculptureCanvas: WebGL2 context lost, awaiting restore...');
+      triggerContextAwait('ParticleSculptureCanvas waiting for WebGL2 context restore');
+    };
+    const onRestored = () => {
+      if (disposingRef.current) return;
+      if (restoreTimerRef.current !== null) {
+        clearTimeout(restoreTimerRef.current);
+        restoreTimerRef.current = null;
+      }
+      contextLostRef.current = false;
+      glRef.current = null;
+      setContextEpoch((v) => v + 1);
+    };
+    canvas.addEventListener('webglcontextlost', onLost);
+    canvas.addEventListener('webglcontextrestored', onRestored);
     return () => {
+      disposingRef.current = true;
+      canvas.removeEventListener('webglcontextlost', onLost);
+      canvas.removeEventListener('webglcontextrestored', onRestored);
+      releasePendingRestore();
       const st = glRef.current;
       if (!st) return;
-      st.canvas.removeEventListener('webglcontextlost', st.onLost);
-      st.gl.deleteProgram(st.prog);
-      if (st.vao) st.gl.deleteVertexArray(st.vao);
-      if (st.vbo) st.gl.deleteBuffer(st.vbo);
-      if (st.morphVbo) st.gl.deleteBuffer(st.morphVbo);
-      if (!st.canvas.isConnected) {
-        st.gl.getExtension('WEBGL_lose_context')?.loseContext();
+      try {
+        if (!st.gl.isContextLost()) {
+          st.gl.deleteProgram(st.prog);
+          if (st.vao) st.gl.deleteVertexArray(st.vao);
+          if (st.vbo) st.gl.deleteBuffer(st.vbo);
+          if (st.morphVbo) st.gl.deleteBuffer(st.morphVbo);
+          if (!canvas.isConnected) {
+            st.gl.getExtension('WEBGL_lose_context')?.loseContext();
+          }
+        }
+      } catch {
+        // Ignore cleanup errors when context is already lost
       }
       glRef.current = null;
     };
@@ -610,21 +681,60 @@ export const ParticleSculptureCanvas: React.FC<ParticleSculptureCanvasProps> = (
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
+    if (!canvas) return undefined;
+
+    const waitForContextRestore = (reason: string) => {
+      triggerContextAwait(reason);
+      return undefined;
+    };
+
     if (particleCount <= 0) {
       const existing = glRef.current;
-      if (existing) {
+      if (existing && !existing.gl.isContextLost() && !contextLostRef.current) {
         const { gl } = existing;
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
         gl.viewport(0, 0, renderW, renderH);
         gl.clearColor(0, 0, 0, 0);
         gl.depthMask(true);
         gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+        gl.flush();
+        if (pendingRestoreHandleRef.current !== null) {
+          gl.finish();
+          releasePendingRestore();
+        }
+      } else if (!contextLostRef.current && pendingRestoreHandleRef.current !== null) {
+        const gl = canvas.getContext('webgl2', {
+          alpha: true,
+          premultipliedAlpha: true,
+          antialias: false,
+          depth: true,
+          preserveDrawingBuffer: true,
+          powerPreference: 'high-performance',
+        });
+        if (!gl || gl.isContextLost()) {
+          return waitForContextRestore('ParticleSculptureCanvas waiting for WebGL2 context restore');
+        }
+        if (canvas.width !== renderW || canvas.height !== renderH) {
+          canvas.width = renderW;
+          canvas.height = renderH;
+        }
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.viewport(0, 0, renderW, renderH);
+        gl.clearColor(0, 0, 0, 0);
+        gl.depthMask(true);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+        gl.flush();
+        gl.finish();
+        releasePendingRestore();
       }
-      return;
+      return undefined;
     }
 
     let st = glRef.current;
+    if (st && (st.gl.isContextLost() || contextLostRef.current)) {
+      glRef.current = null;
+      st = null;
+    }
     if (!st) {
       const gl = canvas.getContext('webgl2', {
         alpha: true,
@@ -634,16 +744,9 @@ export const ParticleSculptureCanvas: React.FC<ParticleSculptureCanvasProps> = (
         preserveDrawingBuffer: true,
         powerPreference: 'high-performance',
       });
-      if (!gl) {
-        console.error('ParticleSculptureCanvas: failed to acquire WebGL2 rendering context.');
-        return;
+      if (!gl || gl.isContextLost() || contextLostRef.current) {
+        return waitForContextRestore('ParticleSculptureCanvas waiting for WebGL2 context restore');
       }
-      const onLost = (e: Event) => {
-        e.preventDefault();
-        console.error('ParticleSculptureCanvas: WebGL2 context lost.');
-        glRef.current = null;
-      };
-      canvas.addEventListener('webglcontextlost', onLost);
       const prog = compileParticleProgram(gl);
       const vao = gl.createVertexArray();
       const vbo = gl.createBuffer();
@@ -657,7 +760,7 @@ export const ParticleSculptureCanvas: React.FC<ParticleSculptureCanvasProps> = (
       gl.vertexAttribPointer(1, 1, gl.FLOAT, false, stride, 3 * 4);
       gl.enableVertexAttribArray(2);
       gl.vertexAttribPointer(2, 4, gl.FLOAT, false, stride, 4 * 4);
-      st = { gl, prog, vao, vbo, morphVbo, uploadedData: null, uploadedMorphData: null, onLost, canvas };
+      st = { gl, prog, vao, vbo, morphVbo, uploadedData: null, uploadedMorphData: null };
       glRef.current = st;
     }
 
@@ -796,12 +899,60 @@ export const ParticleSculptureCanvas: React.FC<ParticleSculptureCanvasProps> = (
       const prevHasValidUp = Boolean(
         upPre && (upPre[0] * upPre[0] + upPre[1] * upPre[1] + upPre[2] * upPre[2]) > 1e-6
       );
-      const curPreRolled = curHasValidUp && Boolean(
-        (upCur as { __cinemaRigPreRolled?: boolean } | undefined)?.__cinemaRigPreRolled
+      const isParticleCameraUpPreRolled = (
+        pos: readonly [number, number, number],
+        target: readonly [number, number, number],
+        upVec: readonly [number, number, number] | undefined,
+        rollVal: number,
+        explicitFlag: boolean | undefined
+      ): boolean => {
+        if (explicitFlag === true) return true;
+        if (explicitFlag === false) return false;
+        if ((upVec as { __cinemaRigPreRolled?: boolean } | undefined)?.__cinemaRigPreRolled === true) return true;
+        if (!upVec || !Number.isFinite(rollVal) || Math.abs(rollVal) <= 1e-7) return false;
+        const norm = (x: number, y: number, z: number, fb: [number, number, number]): [number, number, number] => {
+          const l = Math.hypot(x, y, z);
+          return l > 1e-7 ? [x / l, y / l, z / l] : fb;
+        };
+        const fwd = norm(target[0] - pos[0], target[1] - pos[1], target[2] - pos[2], [0, 0, -1]);
+        const d = upVec[0] * fwd[0] + upVec[1] * fwd[1] + upVec[2] * fwd[2];
+        const ux = upVec[0] - fwd[0] * d;
+        const uy = upVec[1] - fwd[1] * d;
+        const uz = upVec[2] - fwd[2] * d;
+        if (Math.hypot(ux, uy, uz) <= 1e-5) return false;
+        const uNorm = norm(ux, uy, uz, [0, 1, 0]);
+        const ay = Math.abs(fwd[1]);
+        const t = Math.max(0, Math.min(1, (ay - 0.85) / 0.145));
+        const tPole = t * t * (3 - 2 * t);
+        const hMax = Math.max(Math.abs(fwd[0]), Math.abs(fwd[2]));
+        const hLen = Math.hypot(fwd[0], fwd[2]);
+        const poleSign = fwd[1] <= 0 ? 1 : -1;
+        const poleX = hMax > 1e-12 ? poleSign * (fwd[0] / hLen) : 0;
+        const poleZ = hMax > 1e-12 ? poleSign * (fwd[2] / hLen) : (fwd[1] <= 0 ? -1 : 1);
+        const wu = norm(poleX * tPole, 1 - tPole, poleZ * tPole, [0, 1, 0]);
+        let rx0 = fwd[1] * wu[2] - fwd[2] * wu[1];
+        let ry0 = fwd[2] * wu[0] - fwd[0] * wu[2];
+        let rz0 = fwd[0] * wu[1] - fwd[1] * wu[0];
+        if (rx0 * rx0 + ry0 * ry0 + rz0 * rz0 < 1e-6) { rx0 = 1; ry0 = 0; rz0 = 0; }
+        const r0 = norm(rx0, ry0, rz0, [1, 0, 0]);
+        const u0 = norm(r0[1] * fwd[2] - r0[2] * fwd[1], r0[2] * fwd[0] - r0[0] * fwd[2], r0[0] * fwd[1] - r0[1] * fwd[0], [0, 1, 0]);
+        const cr = Math.cos(rollVal);
+        const sr = Math.sin(rollVal);
+        const diff = Math.hypot(
+          uNorm[0] - (-r0[0] * sr + u0[0] * cr),
+          uNorm[1] - (-r0[1] * sr + u0[1] * cr),
+          uNorm[2] - (-r0[2] * sr + u0[2] * cr)
+        );
+        const angMod = Math.abs((((rollVal + Math.PI) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2) - Math.PI);
+        const tol = Math.min(1e-4, Math.max(1e-7, angMod * 0.05));
+        return diff <= tol;
+      };
+      const curPreRolled = curHasValidUp && isParticleCameraUpPreRolled(
+        camera.pos, camera.target, upCur, camera.roll ?? 0, camera.upPreRolled
       );
-      const prevPreRolled = prevHasValidUp && Boolean(
+      const prevPreRolled = prevHasValidUp && (
         cPrev.up
-          ? (cPrev.up as { __cinemaRigPreRolled?: boolean } | undefined)?.__cinemaRigPreRolled
+          ? isParticleCameraUpPreRolled(cPrev.pos, cPrev.target, cPrev.up, cPrev.roll ?? 0, cPrev.upPreRolled)
           : curPreRolled
       );
       const effRollCur = curPreRolled ? 0 : (camera.roll ?? 0);
@@ -838,6 +989,17 @@ export const ParticleSculptureCanvas: React.FC<ParticleSculptureCanvasProps> = (
       gl.drawArrays(gl.POINTS, 0, particleCount);
     }
     gl.depthMask(true);
+    gl.flush();
+    if (gl.isContextLost() || contextLostRef.current) {
+      glRef.current = null;
+      contextLostRef.current = true;
+      return waitForContextRestore('ParticleSculptureCanvas lost WebGL2 context mid-frame');
+    }
+    if (pendingRestoreHandleRef.current !== null) {
+      gl.finish();
+      releasePendingRestore();
+    }
+    return undefined;
   }, [
     data,
     particleCount,
@@ -866,6 +1028,7 @@ export const ParticleSculptureCanvas: React.FC<ParticleSculptureCanvasProps> = (
     sec,
     renderW,
     renderH,
+    contextEpoch,
   ]);
 
   return (
@@ -938,21 +1101,39 @@ export function useImageDraftPointCloud(
     let cancelled = false;
     let released = false;
     const handle = delayRender(`useImageDraftPointCloud#${mySeq}: ${src}`);
-    const timer = setTimeout(() => {
-      releaseOwn();
-    }, Math.max(500, timeoutMs));
+    const timeoutDelay = Math.max(500, timeoutMs);
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
 
     const releaseOwn = () => {
       if (released) return;
       released = true;
-      clearTimeout(timer);
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
       pendingReleasesRef.current.delete(mySeq);
       continueRender(handle);
     };
     pendingReleasesRef.current.set(mySeq, releaseOwn);
 
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
+    timer = setTimeout(() => {
+      if (cancelled || released) return;
+      cancelled = true;
+      img.onload = null;
+      img.onerror = null;
+      const errMsg = `[ParticleSculptureCanvas] useImageDraftPointCloud timed out after ${timeoutDelay}ms loading '${src}'`;
+      console.warn(errMsg);
+      setState((s) => (s.buffer === null && s.completedSeq === 0 ? s : { buffer: null, completedSeq: 0 }));
+      try {
+        cancelRender(new Error(errMsg));
+      } catch {
+        // ignore cancelRender unavailability outside Remotion render
+      }
+      releaseOwn();
+    }, timeoutDelay);
+
     img.onload = () => {
       if (cancelled) {
         releaseOwn();
@@ -978,18 +1159,41 @@ export function useImageDraftPointCloud(
             return;
           }
         } else if (!cancelled) {
+          const errMsg = `[ParticleSculptureCanvas] useImageDraftPointCloud failed to acquire 2D canvas context for '${src}'`;
+          console.error(errMsg);
           setState((s) => (s.buffer === null ? s : { buffer: null, completedSeq: 0 }));
+          try {
+            cancelRender(new Error(errMsg));
+          } catch {
+            // ignore cancelRender unavailability outside Remotion render
+          }
         }
-      } catch {
+      } catch (err) {
+        const errMsg = `[ParticleSculptureCanvas] useImageDraftPointCloud failed extracting pixels from '${src}': ${err instanceof Error ? err.message : String(err)}`;
+        console.error(errMsg);
         if (!cancelled) {
           setState((s) => (s.buffer === null ? s : { buffer: null, completedSeq: 0 }));
+          try {
+            cancelRender(new Error(errMsg));
+          } catch {
+            // ignore cancelRender unavailability outside Remotion render
+          }
         }
       }
       releaseOwn();
     };
     img.onerror = () => {
-      if (!cancelled) {
-        setState((s) => (s.buffer === null ? s : { buffer: null, completedSeq: 0 }));
+      if (cancelled) {
+        releaseOwn();
+        return;
+      }
+      const errMsg = `[ParticleSculptureCanvas] useImageDraftPointCloud failed to load image '${src}'`;
+      console.error(errMsg);
+      setState((s) => (s.buffer === null ? s : { buffer: null, completedSeq: 0 }));
+      try {
+        cancelRender(new Error(errMsg));
+      } catch {
+        // ignore cancelRender unavailability outside Remotion render
       }
       releaseOwn();
     };

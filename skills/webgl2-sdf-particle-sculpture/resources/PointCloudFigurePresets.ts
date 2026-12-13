@@ -1275,19 +1275,29 @@ export function morphPointCloudBuffers(
   const swirl = Math.sin(Math.PI * t) * (options.swirl ?? 0.35);
 
   const out = new Float32Array(count * 8);
-  for (let i = 0; i < count; i++) {
-    const oa = (i % Math.max(1, countA)) * 8;
-    const ob = (i % Math.max(1, countB)) * 8;
-    const od = i * 8;
-    const seed = bufA[oa + 6] ?? bufB[ob + 6] ?? 0.5;
-    let x = bufA[oa] + (bufB[ob] - bufA[oa]) * t;
-    let y = bufA[oa + 1] + (bufB[ob + 1] - bufA[oa + 1]) * t;
-    let z = bufA[oa + 2] + (bufB[ob + 2] - bufA[oa + 2]) * t;
+  const srcA = countA > 0 ? bufA : bufB;
+  const srcB = countB > 0 ? bufB : bufA;
+  const effCountA = countA > 0 ? countA : countB;
+  const effCountB = countB > 0 ? countB : countA;
 
-    if (arc > 1e-4 && bufA[oa + 7] < 0.60) {
+  for (let i = 0; i < count; i++) {
+    const oa = (i % effCountA) * 8;
+    const ob = (i % effCountB) * 8;
+    const od = i * 8;
+    const seed = srcA[oa + 6] ?? srcB[ob + 6] ?? 0.5;
+    let x = srcA[oa] + (srcB[ob] - srcA[oa]) * t;
+    let y = srcA[oa + 1] + (srcB[ob + 1] - srcA[oa + 1]) * t;
+    let z = srcA[oa + 2] + (srcB[ob + 2] - srcA[oa + 2]) * t;
+
+    const sizeA = countA > 0 ? srcA[oa + 3] : 0.01;
+    const sizeB = countB > 0 ? srcB[ob + 3] : 0.01;
+    const wispA = countA > 0 ? srcA[oa + 7] : srcB[ob + 7];
+    const wispB = countB > 0 ? srcB[ob + 7] : srcA[oa + 7];
+
+    if (arc > 1e-4 && wispA < 0.60) {
       y += arc * (0.4 + 0.6 * seed);
     }
-    if (Math.abs(swirl) > 1e-4 && bufA[oa + 7] < 0.60) {
+    if (Math.abs(swirl) > 1e-4 && wispA < 0.60) {
       const ang = swirl * (seed - 0.5);
       const c = Math.cos(ang);
       const s = Math.sin(ang);
@@ -1300,11 +1310,11 @@ export function morphPointCloudBuffers(
     out[od] = x;
     out[od + 1] = y;
     out[od + 2] = z;
-    out[od + 3] = bufA[oa + 3] + (bufB[ob + 3] - bufA[oa + 3]) * t;
-    out[od + 4] = t < 0.5 ? bufA[oa + 4] : bufB[ob + 4];
-    out[od + 5] = bufA[oa + 5] + (bufB[ob + 5] - bufA[oa + 5]) * t;
+    out[od + 3] = sizeA + (sizeB - sizeA) * t;
+    out[od + 4] = t < 0.5 ? srcA[oa + 4] : srcB[ob + 4];
+    out[od + 5] = srcA[oa + 5] + (srcB[ob + 5] - srcA[oa + 5]) * t;
     out[od + 6] = seed;
-    out[od + 7] = bufA[oa + 7] + (bufB[ob + 7] - bufA[oa + 7]) * t;
+    out[od + 7] = wispA + (wispB - wispA) * t;
   }
   return out;
 }

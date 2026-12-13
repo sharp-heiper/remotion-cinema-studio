@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useRef } from 'react';
-import { AbsoluteFill, useCurrentFrame, useVideoConfig } from 'remotion';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { AbsoluteFill, cancelRender, continueRender, delayRender, useCurrentFrame, useVideoConfig } from 'remotion';
 
 /**
  * 纯码影业 · WebGL2 3D 透视景深柔环光点与斜向星河微粒引擎（VolumetricBokehCanvas v3.24.0）
@@ -193,7 +193,8 @@ void main() {
     // 合焦层呈现饱满抗锯齿针尖星点，散焦层自然舒展为光学镜头 disc + ring 柔环光斑
     float innerEdge = clamp(0.20 - v_bokeh * 0.14, 0.02, 0.24);
     float disc = 1.0 - smoothstep(innerEdge, 0.50, r);
-    float ring = exp(-pow((r - 0.35) / 0.095, 2.0)) * v_bokeh * 0.38;
+    float ringOff = (r - 0.35) / 0.095;
+    float ring = exp(-(ringOff * ringOff)) * v_bokeh * 0.38;
     float bokehShape = clamp(disc + ring, 0.0, 1.0);
     float pinStar = mix(1.0 - smoothstep(0.08, 0.48, r), exp(-r * r * 11.5), 0.52);
     mask = mix(pinStar, bokehShape, clamp(v_bokeh * 1.32, 0.0, 1.0));
@@ -350,6 +351,12 @@ export const VolumetricBokehCanvas: React.FC<VolumetricBokehCanvasProps> = ({
     return buf;
   }, [safeCount, bandRatio, diagonalSlope, seed]);
 
+  const [contextEpoch, setContextEpoch] = useState(0);
+  const contextLostRef = useRef(false);
+  const contextUnavailableRef = useRef(false);
+  const disposingRef = useRef(false);
+  const pendingRestoreHandleRef = useRef<number | null>(null);
+  const restoreTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const glStateRef = useRef<{
     gl: WebGL2RenderingContext;
     prog: WebGLProgram;
@@ -364,9 +371,93 @@ export const VolumetricBokehCanvas: React.FC<VolumetricBokehCanvasProps> = ({
     uPointScale: WebGLUniformLocation | null;
   } | null>(null);
 
+  const releasePendingRestore = () => {
+    if (restoreTimerRef.current !== null) {
+      clearTimeout(restoreTimerRef.current);
+      restoreTimerRef.current = null;
+    }
+    const h = pendingRestoreHandleRef.current;
+    if (h !== null) {
+      pendingRestoreHandleRef.current = null;
+      continueRender(h);
+    }
+  };
+
+  const triggerContextAwait = (reason: string) => {
+    contextLostRef.current = true;
+    if (pendingRestoreHandleRef.current === null) {
+      pendingRestoreHandleRef.current = delayRender(reason);
+    }
+    if (restoreTimerRef.current === null) {
+      restoreTimerRef.current = setTimeout(() => {
+        restoreTimerRef.current = null;
+        try {
+          cancelRender(new Error(`${reason} timed out after 8000ms.`));
+        } catch {
+          // cancelRender throws intentionally after recording failure
+        }
+        releasePendingRestore();
+      }, 8000);
+    }
+  };
+
+  // 组件生命周期监听与卸载释放（独立 [] 依赖，防止 contextEpoch 递增重建时提前放行 pendingRestore）
   useEffect(() => {
+    disposingRef.current = false;
     const canvas = canvasRef.current;
     if (!canvas) return undefined;
+
+    const onLost = (e: Event) => {
+      if (disposingRef.current) return;
+      e.preventDefault();
+      glStateRef.current = null;
+      console.warn('VolumetricBokehCanvas: WebGL2 context lost, awaiting restore...');
+      triggerContextAwait('VolumetricBokehCanvas waiting for WebGL2 context restore');
+    };
+    const onRestored = () => {
+      if (disposingRef.current) return;
+      if (restoreTimerRef.current !== null) {
+        clearTimeout(restoreTimerRef.current);
+        restoreTimerRef.current = null;
+      }
+      contextLostRef.current = false;
+      contextUnavailableRef.current = false;
+      glStateRef.current = null;
+      setContextEpoch((v) => v + 1);
+    };
+    canvas.addEventListener('webglcontextlost', onLost);
+    canvas.addEventListener('webglcontextrestored', onRestored);
+
+    return () => {
+      disposingRef.current = true;
+      canvas.removeEventListener('webglcontextlost', onLost);
+      canvas.removeEventListener('webglcontextrestored', onRestored);
+      releasePendingRestore();
+      const st = glStateRef.current;
+      if (!st) return;
+      const { gl } = st;
+      try {
+        if (!gl.isContextLost()) {
+          gl.deleteProgram(st.prog);
+          if (st.vao) gl.deleteVertexArray(st.vao);
+          if (st.vbo) gl.deleteBuffer(st.vbo);
+          if (!canvas.isConnected) {
+            const lose = gl.getExtension('WEBGL_lose_context');
+            if (lose) lose.loseContext();
+          }
+        }
+      } catch {
+        // ignore lost context cleanup errors
+      }
+      glStateRef.current = null;
+    };
+  }, []);
+
+  // 按 contextEpoch 重建 WebGL2 程序与缓冲区（恢复期间仅重建资源，完成后交由渲染 effect 调用 gl.finish 再 releasePendingRestore）
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || contextLostRef.current) return undefined;
+
     const gl = canvas.getContext('webgl2', {
       alpha: true,
       premultipliedAlpha: true,
@@ -375,7 +466,17 @@ export const VolumetricBokehCanvas: React.FC<VolumetricBokehCanvasProps> = ({
       preserveDrawingBuffer: true,
       powerPreference: 'high-performance',
     });
-    if (!gl) return undefined;
+    if (!gl) {
+      contextUnavailableRef.current = true;
+      glStateRef.current = null;
+      return undefined;
+    }
+    if (gl.isContextLost()) {
+      contextLostRef.current = true;
+      glStateRef.current = null;
+      return undefined;
+    }
+    contextUnavailableRef.current = false;
 
     const prog = compileBokehProgram(gl);
     const vao = gl.createVertexArray();
@@ -406,13 +507,12 @@ export const VolumetricBokehCanvas: React.FC<VolumetricBokehCanvasProps> = ({
     };
 
     return () => {
+      if (glStateRef.current?.prog !== prog) return;
       try {
         if (!gl.isContextLost()) {
           gl.deleteProgram(prog);
           if (vao) gl.deleteVertexArray(vao);
           if (vbo) gl.deleteBuffer(vbo);
-          const lose = gl.getExtension('WEBGL_lose_context');
-          if (lose) lose.loseContext();
         }
       } catch {
         // ignore lost context cleanup errors
@@ -420,14 +520,14 @@ export const VolumetricBokehCanvas: React.FC<VolumetricBokehCanvasProps> = ({
       glStateRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [contextEpoch]);
 
   useEffect(() => {
     const st = glStateRef.current;
-    if (!st || st.gl.isContextLost()) return;
+    if (!st || st.gl.isContextLost() || contextLostRef.current) return;
     st.gl.bindBuffer(st.gl.ARRAY_BUFFER, st.vbo);
     st.gl.bufferData(st.gl.ARRAY_BUFFER, bufferData, st.gl.STATIC_DRAW);
-  }, [bufferData]);
+  }, [bufferData, contextEpoch]);
 
   let windowGain = 1.0;
   if (activeWindow) {
@@ -451,9 +551,29 @@ export const VolumetricBokehCanvas: React.FC<VolumetricBokehCanvasProps> = ({
     mode === 'none' || safeCount === 0 ? 0 : Math.max(0, intensity) * windowGain * clamp01(opacity);
 
   useEffect(() => {
-    const st = glStateRef.current;
     const canvas = canvasRef.current;
-    if (!st || !canvas || st.gl.isContextLost()) return;
+    if (!canvas) return undefined;
+
+    const waitForContextRestore = (reason: string) => {
+      triggerContextAwait(reason);
+      return undefined;
+    };
+
+    const st = glStateRef.current;
+    if (!st || st.gl.isContextLost() || contextLostRef.current) {
+      if (contextUnavailableRef.current && !contextLostRef.current) {
+        try {
+          cancelRender(new Error('VolumetricBokehCanvas: WebGL2 context unavailable'));
+        } catch {
+          // cancelRender throws intentionally after recording failure
+        }
+        releasePendingRestore();
+        return undefined;
+      }
+      glStateRef.current = null;
+      contextLostRef.current = true;
+      return waitForContextRestore('VolumetricBokehCanvas waiting for WebGL2 context restore');
+    }
     const { gl } = st;
 
     if (canvas.width !== width || canvas.height !== height) {
@@ -466,7 +586,12 @@ export const VolumetricBokehCanvas: React.FC<VolumetricBokehCanvasProps> = ({
     gl.clear(gl.COLOR_BUFFER_BIT);
 
     if (effectiveIntensity <= 0.002 || mode === 'none' || safeCount === 0) {
-      return;
+      gl.flush();
+      if (pendingRestoreHandleRef.current !== null) {
+        gl.finish();
+        releasePendingRestore();
+      }
+      return undefined;
     }
 
     gl.useProgram(st.prog);
@@ -484,7 +609,18 @@ export const VolumetricBokehCanvas: React.FC<VolumetricBokehCanvasProps> = ({
 
     gl.drawArrays(gl.POINTS, 0, safeCount);
     gl.bindVertexArray(null);
-  }, [width, height, sec, mode, effectiveIntensity, warmth, speed, pointScale, safeCount]);
+    gl.flush();
+    if (gl.isContextLost() || contextLostRef.current) {
+      glStateRef.current = null;
+      contextLostRef.current = true;
+      return waitForContextRestore('VolumetricBokehCanvas lost WebGL2 context mid-frame');
+    }
+    if (pendingRestoreHandleRef.current !== null) {
+      gl.finish();
+      releasePendingRestore();
+    }
+    return undefined;
+  }, [width, height, sec, mode, effectiveIntensity, warmth, speed, pointScale, safeCount, bufferData, contextEpoch]);
 
   return (
     <AbsoluteFill style={{ pointerEvents: 'none', zIndex, ...style }}>

@@ -11,6 +11,7 @@ export interface StardustCameraInput {
   up?: StardustVec3;
   fov?: number;
   roll?: number;
+  upPreRolled?: boolean;
   defocus?: number;
 }
 
@@ -19,6 +20,30 @@ export interface StardustPointLight {
   color?: StardustVec3;
   intensity?: number;
   radius?: number;
+}
+
+/** 夜戏外景人物定向电影布光与高光软压参数（未传入时完全关闭，绝不影响纪念馆/室内暖场雕塑） */
+export interface StardustNightRelight {
+  /** 启用强度 0..1（默认 1.0） */
+  strength?: number;
+  /** 人物局部 X 轴中心与半宽 [centerX, halfSpanX]，用于区分受光侧与背光侧 */
+  xBounds?: readonly [number, number];
+  /** 人物局部 Y 轴底部与顶部区间 [minY, maxY]，用于脚底接地压暗与上身受光 */
+  yBounds?: readonly [number, number];
+  /** 主光水平朝向：-1 = 左侧来光（枪口火光/左侧月光），+1 = 右侧来光（渡江火把/右侧洞火） */
+  keySide?: number;
+  /** 背光侧压暗深度 0..0.75（默认 0.35） */
+  backShade?: number;
+  /** 底部脚踝与鞋靴接地压暗深度 0..0.70（默认 0.45） */
+  bottomShade?: number;
+  /** 360° 贴纸亮白轮廓边抑制强度 0..1（默认 0.85） */
+  rimDamp?: number;
+  /** 高光防银白金属漂白软压膝强度 0..1（默认 0.85） */
+  highlightSoft?: number;
+  /** 夜间山雨冷青空气透视色 [r, g, b]（默认 [0.05, 0.10, 0.19]） */
+  hazeColor?: StardustVec3;
+  /** 暗部与低处夜间空气包裹比例 0..0.38（默认 0.15） */
+  hazeMix?: number;
 }
 
 /** 微米星尘 HDR 色板（跨题材完全参数化，严禁写死单一配色） */
@@ -61,8 +86,16 @@ export const STARDUST_PALETTE_CYAN_HOLO: StardustPalette = {
   ember: [0.45, 0.95, 0.88],
 };
 
-// 扩展场景星尘 HDR 色板预设（展馆暖金/夜河灯影/晚林暖火/风崖银烬）
+// 扩展场景星尘 HDR 色板预设（展馆暖金/夜河灯影/晚林暖火/风崖银烬/暖鎏金星河）
 export const MUSEUM_EMBER_STARDUST: StardustPalette = STARDUST_PALETTE_BRONZE_GOLD;
+/** 暖鎏金/赤金双带星河防 ACES 漂白色板（严控低蓝通道，确保 Additive 叠加曝光后呈现纯正璀璨暖金、杜绝发灰惨白或偏橄榄黄绿） */
+export const WARM_MOLTEN_GOLD_RIBBON_PALETTE: StardustPalette = {
+  shadow: [0.76, 0.24, 0.03],
+  mid: [1.0, 0.50, 0.09],
+  highlight: [1.0, 0.82, 0.42],
+  ember: [1.0, 0.44, 0.08],
+};
+
 
 export const RIVER_NIGHT_STARDUST: StardustPalette = {
   shadow: [0.22, 0.12, 0.08],
@@ -114,6 +147,80 @@ export type StardustRenderStyle =
 
 export const StardustStyleContext = React.createContext<StardustRenderStyle>('original');
 
+export type NightPalettePreset =
+  | 'default'
+  | 'burnished-bronze'
+  | 'moonlit-bronze'
+  | 'moon-silver'
+  | 'stone-champagne'
+  | 'cold-indigo';
+
+export type NightLookMode =
+  | 'default'
+  | 'cinema-dual'
+  | 'airy-stardust'
+  | 'obsidian-rim'
+  | 'ink-celadon'
+  | 'heroic-bronze'
+  | 'sculpt-monument'
+  | 'sculpt-warm-night'
+  | 'sculpt-moonstone'
+  | 'sculpt-bronze'
+  | 'sculpt-obsidian'
+  | 'pure-dots-crisp'
+  | 'pure-dots-uniform';
+
+export const NightLookContext = React.createContext<NightLookMode>('default');
+
+export function useNightLookMode(): NightLookMode {
+  return useContext(NightLookContext);
+}
+
+export const NIGHT_CHARACTER_PALETTES: Record<Exclude<NightPalettePreset, 'default'>, StardustPalette> = {
+  'burnished-bronze': {
+    shadow: [0.06, 0.10, 0.18],
+    mid: [0.62, 0.41, 0.25],
+    highlight: [0.95, 0.81, 0.60],
+    ember: [1.0, 0.44, 0.16],
+  },
+  'moonlit-bronze': {
+    shadow: [0.05, 0.11, 0.21],
+    mid: [0.44, 0.41, 0.40],
+    highlight: [1.00, 0.80, 0.46],
+    ember: [1.0, 0.40, 0.12],
+  },
+  'moon-silver': {
+    shadow: [0.07, 0.11, 0.18],
+    mid: [0.38, 0.44, 0.52],
+    highlight: [0.84, 0.88, 0.92],
+    ember: [1.0, 0.62, 0.26],
+  },
+  'stone-champagne': {
+    shadow: [0.11, 0.12, 0.15],
+    mid: [0.50, 0.47, 0.42],
+    highlight: [0.90, 0.88, 0.82],
+    ember: [0.98, 0.66, 0.32],
+  },
+  'cold-indigo': {
+    shadow: [0.05, 0.10, 0.18],
+    mid: [0.26, 0.42, 0.58],
+    highlight: [0.78, 0.90, 0.98],
+    ember: [1.0, 0.54, 0.22],
+  },
+};
+
+export const NightPaletteContext = React.createContext<NightPalettePreset>('default');
+
+export function useNightPalettePreset(): NightPalettePreset {
+  return useContext(NightPaletteContext);
+}
+
+export function useNightCharacterPalette(fallback: StardustPalette): StardustPalette {
+  const preset = useContext(NightPaletteContext);
+  if (preset === 'default') return fallback;
+  return NIGHT_CHARACTER_PALETTES[preset] ?? fallback;
+}
+
 /** 内置 100% 确定性 Mulberry32 伪随机数生成器（零 Math.random） */
 function createStardustRng(seed: number): () => number {
   let state = (seed >>> 0) || 1;
@@ -153,6 +260,13 @@ export function loadStardustCloud(publicRelPath: string): Promise<Float32Array> 
         );
       }
       const arr = new Float32Array(buf);
+      for (let i = 0; i < arr.length; i++) {
+        if (!Number.isFinite(arr[i])) {
+          throw new Error(
+            `Invalid stardust cloud binary: ${publicRelPath} contains non-finite float at index ${i}`
+          );
+        }
+      }
       stardustCloudCache.set(publicRelPath, arr);
       stardustPendingCache.delete(publicRelPath);
       return arr;
@@ -213,11 +327,12 @@ export function useStardustCloud(
         setState({ data: arr, completedSeq: mySeq });
       })
       .catch((err) => {
-        console.error(err);
         if (fallbackData && !cancelled) {
+          console.warn(`[StardustSculptureCanvas] Failed to load '${publicRelPath}', falling back to inline fallbackData:`, err);
           setState({ data: fallbackData, completedSeq: mySeq });
           return;
         }
+        console.error(err);
         if (!cancelled) {
           try {
             cancelRender(err);
@@ -312,6 +427,14 @@ export interface StardustSculptureCanvasProps {
   ribbonWave?: number;
   /** 3D 人物点云渲染风格：未传时继承 StardustStyleContext */
   renderStyle?: StardustRenderStyle;
+  /** 人物轮廓与亮脊微米光点缓慢逸出强度（默认关闭 0，按需传 >0 启用） */
+  emanate?: number;
+  /** 夜戏外景人物定向电影布光与高光软压参数（未传入时完全关闭，绝不影响纪念馆/室内暖场雕塑） */
+  nightRelight?: StardustNightRelight;
+  /** 夜戏人物专属默认视觉流派（仅当上层 NightLookContext 为 'default' 时生效） */
+  nightLookMode?: NightLookMode;
+  /** 高密度群像/近景雕塑超细点径雕工模式（缩细 Pass 1A 实芯点径至 1.65–2.85px，零穿帮且显著提纯五官与褶皱） */
+  fineDetail?: boolean;
   opacity?: number;
   width?: number;
   height?: number;
@@ -324,11 +447,13 @@ export function buildStardustRibbonBuffer(
   options: { count?: number; strands?: number; headWidth?: number; tailWidth?: number; twistTurns?: number; seed?: number } = {}
 ): Float32Array {
   const { count = 26000, strands = 5, headWidth = 0.015, tailWidth = 0.38, twistTurns = 1.15, seed = 20250201 } = options;
+  const safeCount = Math.max(0, Math.round(count));
+  const safeStrands = Math.max(1, Math.round(strands));
   const rand = createStardustRng(seed);
-  const out = new Float32Array(count * 8);
+  const out = new Float32Array(safeCount * 8);
   const du = 0.005;
 
-  for (let i = 0; i < count; i++) {
+  for (let i = 0; i < safeCount; i++) {
     const tailFrac = rand();
     const u = Math.max(0, 1 - tailFrac);
     const p0 = curve(u);
@@ -351,10 +476,10 @@ export function buildStardustRibbonBuffer(
       fwd[0] * binorm[1] - fwd[1] * binorm[0],
     ];
 
-    const strandIdx = i % strands;
+    const strandIdx = i % safeStrands;
     const radialBias = 0.35 + rand() * 0.85;
     const widthAt = (headWidth + Math.pow(tailFrac, 1.25) * tailWidth) * radialBias;
-    const ang = (strandIdx / strands) * Math.PI * 2 + tailFrac * twistTurns * Math.PI * 2 + (rand() - 0.5) * 0.45;
+    const ang = (strandIdx / safeStrands) * Math.PI * 2 + tailFrac * twistTurns * Math.PI * 2 + (rand() - 0.5) * 0.45;
     const ca = Math.cos(ang);
     const sa = Math.sin(ang);
 
@@ -368,6 +493,224 @@ export function buildStardustRibbonBuffer(
     out[o + 6] = rand();
     out[o + 7] = tailFrac > 0.58 && rand() > 0.50 ? 0.1 + rand() * 0.8 : 0.0;
   }
+  return out;
+}
+
+export interface DualGalaxyRibbonOptions {
+  /** 主星河核心丝绸亮脊粒子数（默认 72000） */
+  coreCount?: number;
+  /** 主星河宽阔主体粒子数（默认 88000） */
+  bodyCount?: number;
+  /** 分流回旋副和声丝带粒子数（默认 45000） */
+  harmonicCount?: number;
+  /** 沿星河边缘扬风星尘微星粒子数（默认 30000） */
+  sprayCount?: number;
+  /** 副和声丝带自定义 3D 弧线（未传时自动基于主曲线右侧分流舒展） */
+  harmonicCurve?: (u: number) => StardustVec3;
+  /** 副和声丝带最大纵向分流幅度（默认 0.62） */
+  harmonicArchOffset?: number;
+  /** 主体宽度基数（默认 0.22） */
+  bodyWidthBase?: number;
+  /** 确定性随机种子（默认 20260309） */
+  seed?: number;
+}
+
+/**
+ * 生成 20 万+ 颗四层璀璨双带微米星河光流缓冲（紧编丝绸核心亮脊 + 丰茂多股星河主体 + 清晰分流凌空副丝带 + 扬风星尘微星）
+ * 建议配合 WARM_MOLTEN_GOLD_RIBBON_PALETTE、exposure ≈ 1.35..1.48、bloomThreshold ≈ 0.22..0.28 及越过视口左右边界的曲线端点使用。
+ */
+export function buildDualGalaxyRibbonBuffer(
+  mainCurve: (u: number) => StardustVec3,
+  options: DualGalaxyRibbonOptions = {}
+): Float32Array {
+  const {
+    coreCount = 72000,
+    bodyCount = 88000,
+    harmonicCount = 45000,
+    sprayCount = 30000,
+    harmonicCurve,
+    harmonicArchOffset = 0.62,
+    bodyWidthBase = 0.22,
+    seed = 20260309,
+  } = options;
+
+  const nCore = Math.max(0, Math.floor(coreCount));
+  const nBody = Math.max(0, Math.floor(bodyCount));
+  const nHarm = Math.max(0, Math.floor(harmonicCount));
+  const nSpray = Math.max(0, Math.floor(sprayCount));
+  const total = nCore + nBody + nHarm + nSpray;
+  const out = new Float32Array(total * 8);
+  const rand = createStardustRng(seed);
+  const clamp01Local = (x: number) => (x < 0 ? 0 : x > 1 ? 1 : x);
+
+  const evalHarmonic =
+    harmonicCurve ??
+    ((u: number): StardustVec3 => {
+      const [mx, my, mz] = mainCurve(u);
+      const rightOpen = clamp01Local((u - 0.34) / 0.66);
+      const phase = u * Math.PI * 2.55 + 0.55;
+      const valleyCross = -Math.sin(clamp01Local((u - 0.14) / 0.30) * Math.PI) * (harmonicArchOffset * 0.35);
+      const archOffset =
+        valleyCross + Math.sin(rightOpen * Math.PI * 0.86) * harmonicArchOffset + Math.sin(phase) * 0.18 * rightOpen;
+      return [
+        mx + Math.cos(phase) * 0.18 * rightOpen,
+        my + archOffset,
+        mz + Math.cos(phase) * 0.45 * (0.35 + 0.65 * rightOpen),
+      ];
+    });
+
+  const getFrame = (
+    curveFn: (u: number) => StardustVec3,
+    u: number
+  ): { p: StardustVec3; n: [number, number, number]; b: [number, number, number] } => {
+    const p0 = curveFn(u);
+    const p1 = curveFn(Math.min(1, u + 0.004));
+    const tx = p1[0] - p0[0];
+    const ty = p1[1] - p0[1];
+    const tz = p1[2] - p0[2];
+    const tLen = Math.hypot(tx, ty, tz) || 1;
+    const fx = tx / tLen;
+    const fy = ty / tLen;
+    const fz = tz / tLen;
+    const rux = Math.abs(fy) > 0.92 ? 1 : 0;
+    const ruy = Math.abs(fy) > 0.92 ? 0 : 1;
+    const bx0 = ruy * fz;
+    const by0 = -rux * fz;
+    const bz0 = rux * fy - ruy * fx;
+    const bLen = Math.hypot(bx0, by0, bz0) || 1;
+    const bx = bx0 / bLen;
+    const by = by0 / bLen;
+    const bz = bz0 / bLen;
+    const nx = fy * bz - fz * by;
+    const ny = fz * bx - fx * bz;
+    const nz = fx * by - fy * bx;
+    return { p: p0, n: [nx, ny, nz], b: [bx, by, bz] };
+  };
+
+  let idx = 0;
+  const push = (
+    x: number,
+    y: number,
+    z: number,
+    size: number,
+    lum: number,
+    arcU: number,
+    pSeed: number,
+    wisp: number
+  ) => {
+    const o = idx * 8;
+    out[o] = x;
+    out[o + 1] = y;
+    out[o + 2] = z;
+    out[o + 3] = size;
+    out[o + 4] = lum;
+    out[o + 5] = arcU;
+    out[o + 6] = pSeed;
+    out[o + 7] = wisp;
+    idx++;
+  };
+
+  for (let i = 0; i < nCore; i++) {
+    const u = rand();
+    const { p, n, b } = getFrame(mainCurve, u);
+    const strand = i % 4;
+    const twist = (strand / 4) * Math.PI * 2 + u * Math.PI * 6.0 + (rand() - 0.5) * 0.18;
+    const ribbonEnv = 0.78 + 0.46 * Math.sin(u * Math.PI * 0.90);
+    const coreRad = (0.012 + Math.pow(rand(), 1.65) * 0.082) * ribbonEnv;
+    const ca = Math.cos(twist);
+    const sa = Math.sin(twist);
+    const isSpark = i % 9 === 0;
+    const size = isSpark
+      ? 1.85 + rand() * 0.95
+      : 1.24 + Math.pow(rand(), 1.20) * 1.32 + (strand === 0 ? 0.26 : 0);
+    const lum = isSpark
+      ? 0.96 + rand() * 0.04
+      : Math.min(0.96, 0.70 + 0.22 * (1 - coreRad / 0.13) + u * 0.06 + (rand() - 0.5) * 0.06);
+    push(
+      p[0] + (n[0] * ca + b[0] * sa) * coreRad,
+      p[1] + (n[1] * ca + b[1] * sa) * coreRad * 0.68,
+      p[2] + (n[2] * ca + b[2] * sa) * coreRad,
+      size,
+      lum,
+      u,
+      rand(),
+      0.0
+    );
+  }
+
+  for (let i = 0; i < nBody; i++) {
+    const u = rand();
+    const { p, n, b } = getFrame(mainCurve, u);
+    const strand = i % 7;
+    const twist = (strand / 7) * Math.PI * 2 + u * Math.PI * 5.0 + (rand() - 0.5) * 0.52;
+    const widthProfile = bodyWidthBase + Math.sin(u * Math.PI * 0.90) * (bodyWidthBase * 0.95) + Math.pow(u, 1.45) * 0.09;
+    const rFrac = 0.14 + Math.pow(rand(), 0.80) * 0.98;
+    const rad = widthProfile * rFrac;
+    const ca = Math.cos(twist);
+    const sa = Math.sin(twist);
+    const size = 1.12 + Math.pow(rand(), 1.30) * 1.48;
+    const lum = Math.max(0.42, Math.min(0.90, 0.80 - rFrac * 0.28 + u * 0.08 + (rand() - 0.5) * 0.12));
+    const wisp = rFrac > 0.70 && rand() > 0.50 ? 0.08 + rand() * 0.75 : 0.0;
+    push(
+      p[0] + (n[0] * ca + b[0] * sa) * rad,
+      p[1] + (n[1] * ca + b[1] * sa) * rad * 0.66,
+      p[2] + (n[2] * ca + b[2] * sa) * rad * 1.18,
+      size,
+      lum,
+      u,
+      rand(),
+      wisp
+    );
+  }
+
+  for (let i = 0; i < nHarm; i++) {
+    const u = 0.14 + rand() * 0.86;
+    const { p, n, b } = getFrame(evalHarmonic, u);
+    const strand = i % 3;
+    const twist = (strand / 3) * Math.PI * 2 - u * Math.PI * 4.2 + (rand() - 0.5) * 0.32;
+    const rad = (0.022 + Math.pow(rand(), 1.35) * 0.115) * (0.68 + 0.52 * Math.sin(u * Math.PI));
+    const ca = Math.cos(twist);
+    const sa = Math.sin(twist);
+    const isCoreSpark = i % 10 === 0;
+    const size = isCoreSpark ? 1.72 + rand() * 0.80 : 1.08 + Math.pow(rand(), 1.28) * 1.32;
+    const lum = isCoreSpark ? 0.94 : Math.max(0.54, Math.min(0.92, 0.78 + (rand() - 0.4) * 0.16));
+    const wisp = rand() > 0.76 ? 0.10 + rand() * 0.74 : 0.0;
+    push(
+      p[0] + (n[0] * ca + b[0] * sa) * rad,
+      p[1] + (n[1] * ca + b[1] * sa) * rad * 0.68,
+      p[2] + (n[2] * ca + b[2] * sa) * rad,
+      size,
+      lum,
+      u,
+      rand(),
+      wisp
+    );
+  }
+
+  for (let i = 0; i < nSpray; i++) {
+    const u = Math.pow(rand(), 0.72);
+    const { p, n, b } = getFrame(mainCurve, u);
+    const ang = rand() * Math.PI * 2;
+    const rad = 0.18 + Math.pow(rand(), 0.70) * (0.68 + u * 0.58);
+    const liftY = rand() * (0.36 + u * 0.54);
+    const ca = Math.cos(ang);
+    const sa = Math.sin(ang);
+    const isBrightStar = i % 8 === 0;
+    const size = isBrightStar ? 1.55 + rand() * 0.95 : 0.96 + Math.pow(rand(), 1.65) * 1.48;
+    const lum = isBrightStar ? 0.92 + rand() * 0.08 : 0.54 + rand() * 0.38;
+    const wisp = 0.05 + rand() * 0.88;
+    push(
+      p[0] + (n[0] * ca + b[0] * sa) * rad,
+      p[1] + (n[1] * ca + b[1] * sa) * rad * 0.65 + liftY,
+      p[2] + (n[2] * ca + b[2] * sa) * rad,
+      size,
+      lum,
+      u,
+      rand(),
+      wisp
+    );
+  }
+
   return out;
 }
 
@@ -588,6 +931,16 @@ export function buildStardustMorphPair(
 ): { primary: Float32Array; target: Float32Array } {
   const nA = Math.floor(dataA.length / 8);
   const nB = Math.floor(dataB.length / 8);
+  if (nA === 0 || nB === 0) {
+    const emptyLen = (bokehBuf ? Math.floor(bokehBuf.length / 8) : 0) * 8;
+    const emptyA = new Float32Array(emptyLen);
+    const emptyB = new Float32Array(emptyLen);
+    if (bokehBuf && emptyLen > 0) {
+      emptyA.set(bokehBuf.subarray(0, emptyLen));
+      emptyB.set(bokehBuf.subarray(0, emptyLen));
+    }
+    return { primary: emptyA, target: emptyB };
+  }
   const nMain = Math.max(nA, nB);
   const nBokeh = bokehBuf ? Math.floor(bokehBuf.length / 8) : 0;
   const total = nMain + nBokeh;
@@ -672,6 +1025,7 @@ uniform float u_worldScaleB;
 uniform float u_isMorphMode;
 uniform vec3 u_windDir;
 uniform float u_windStrength;
+uniform float u_emanate;
 uniform float u_pointScale;
 uniform float u_exposure;
 uniform float u_bokehIntensity;
@@ -695,6 +1049,11 @@ uniform vec3 u_lightPos;
 uniform vec3 u_lightCol;
 uniform float u_lightInt;
 uniform float u_lightRad;
+uniform vec4 u_nightRelightA;
+uniform vec4 u_nightRelightB;
+uniform vec4 u_nightRelightC;
+uniform vec3 u_nightHazeCol;
+uniform float u_fineDetail;
 
 out vec3 v_col;
 out float v_energy;
@@ -787,7 +1146,8 @@ void main() {
       float arcU = edge;
       float revMask = 1.0 - smoothstep(u_ribbonProgress - 0.08, u_ribbonProgress + 0.03, arcU);
       dynFade *= revMask;
-      ribbonHeadGlow = exp(-pow((arcU - u_ribbonProgress) / 0.055, 2.0)) * step(0.02, u_ribbonProgress) * step(u_ribbonProgress, 0.99);
+      float rg = (arcU - u_ribbonProgress) / 0.055;
+      ribbonHeadGlow = exp(-(rg * rg)) * step(0.02, u_ribbonProgress) * step(u_ribbonProgress, 0.99);
       float flowWave = sin(arcU * 9.5 - u_time * 2.1 + ph * 0.4) * 0.16 * u_ribbonWave;
       float swirlZ = cos(arcU * 7.2 - u_time * 1.6 + ph) * 0.18 * u_ribbonWave;
       float gustLift = sin(u_time * 0.9 + arcU * 4.0) * 0.10 * u_ribbonWave;
@@ -821,7 +1181,8 @@ void main() {
 
         partCore = smoothstep(0.74, 0.98, localC) * u_coreWeight;
         float swirlAtten = mix(1.0, 0.42, smoothstep(0.03, 0.48, disp));
-        float settleGleam = exp(-pow((localC - 0.80) / 0.11, 2.0)) * 0.18 * (1.0 - smoothstep(0.94, 1.0, u_coalesce));
+        float sg = (localC - 0.80) / 0.11;
+        float settleGleam = exp(-(sg * sg)) * 0.18 * (1.0 - smoothstep(0.94, 1.0, u_coalesce));
         dynFade *= mix(0.42, 1.0, smoothstep(0.0, 0.72, localC)) * swirlAtten * (1.0 + settleGleam);
       } else if (u_coalesceMode < 1.5) {
         // Mode 1: spiral-vortex — 星河螺旋向心卷聚（由中心躯干向外同向旋臂收拢，无水平/斜向扫描缝）
@@ -868,7 +1229,8 @@ void main() {
 
         partCore = smoothstep(0.75, 0.98, localC) * u_coreWeight;
         float swirlAtten = mix(1.0, 0.42, smoothstep(0.03, 0.48, disp));
-        float carveGleam = exp(-pow((localC - 0.82) / 0.10, 2.0)) * 0.16 * (1.0 - smoothstep(0.94, 1.0, u_coalesce));
+        float carveOff = (localC - 0.82) / 0.10;
+        float carveGleam = exp(-(carveOff * carveOff)) * 0.16 * (1.0 - smoothstep(0.94, 1.0, u_coalesce));
         dynFade *= mix(0.44, 1.0, smoothstep(0.0, 0.70, localC)) * swirlAtten * (1.0 + carveGleam);
       } else if (u_coalesceMode < 3.5) {
         // Mode 3: mist-reveal — 柔光星雾显影 · 光学推焦（克制博物馆纪录片风：高光脊线先浮现，极轻呼吸微漂，无散乱飞粒）
@@ -934,7 +1296,8 @@ void main() {
       );
       float localD = clamp((u_dissolve * 1.72 - windOrder * 0.92) / 0.80, 0.0, 1.0);
       localDissolve = localD;
-      peelRim = exp(-pow((localD - 0.085) / 0.085, 2.0)) * smoothstep(0.0, 0.025, localD);
+      float pr = (localD - 0.085) / 0.085;
+      peelRim = exp(-(pr * pr)) * smoothstep(0.0, 0.025, localD);
 
       float dAccel = pow(localD, 1.55);
       float dDrift = pow(localD, 1.15);
@@ -1006,6 +1369,43 @@ void main() {
 
   float styleHash = fract(sin(seed * 91.73 + a_pos.x * 19.1 + a_pos.y * 27.3) * 43758.5453);
   float isTrailParticle = 0.0;
+  float emanHash = fract(sin(seed * 173.17 + a_pos.x * 41.3 + a_pos.y * 59.7) * 43758.5453);
+  float isEmanateDot = 0.0;
+  float emanatePhase = 0.0;
+  float emanateFade = 0.0;
+  if (
+    u_emanate > 0.01 &&
+    !isCorePass &&
+    !isStarField &&
+    !isBokehOrb &&
+    wisp <= 0.01 &&
+    u_ribbonWave <= 0.001 &&
+    persistStarMix <= 0.001 &&
+    u_coalesce > 0.72 &&
+    u_dissolve < 0.35 &&
+    lowerFade > 0.25 &&
+    emanHash > 0.9932 &&
+    (edge > 0.22 || lum > 0.54)
+  ) {
+    isEmanateDot = 1.0;
+    float eSpeed = 0.056 + 0.048 * fract(seed * 13.7);
+    emanatePhase = fract(seed * 9.31 + u_time * eSpeed);
+    float eDist = pow(emanatePhase, 1.12) * (0.22 + 0.58 * fract(seed * 29.1)) * u_emanate;
+    vec3 rawEDir = u_windDir + vec3(0.0, 0.38, 0.0);
+    float eDirLen = length(rawEDir);
+    vec3 eDir = eDirLen > 1e-5 ? (rawEDir / eDirLen) : vec3(0.0, 1.0, 0.0);
+    vec3 eCurl = vec3(
+      sin(a_pos.y * 4.5 + ph + u_time * 0.95) * 0.046,
+      cos(a_pos.x * 3.8 + ph - u_time * 0.80) * 0.036 + eDist * 0.20,
+      sin(a_pos.z * 4.2 + ph + u_time * 0.70) * 0.040
+    ) * smoothstep(0.0, 0.55, emanatePhase);
+    pos += eDir * eDist + eCurl;
+    emanateFade =
+      smoothstep(0.0, 0.12, emanatePhase) *
+      (1.0 - smoothstep(0.46, 1.0, emanatePhase)) *
+      smoothstep(0.72, 0.98, u_coalesce) *
+      (1.0 - smoothstep(0.0, 0.35, u_dissolve));
+  }
   if (!isCorePass && !isStarField && !isBokehOrb && wisp <= 0.01 && u_ribbonWave <= 0.001 && persistStarMix <= 0.001) {
     bool isRimDisperse = (u_styleMode > 2.5 && u_styleMode < 3.5) || (u_styleMode > 7.5 && u_styleMode < 8.5) || (u_styleMode > 9.5 && u_styleMode < 11.5);
     bool isMonumentRim = u_styleMode > 11.5;
@@ -1058,8 +1458,13 @@ void main() {
   if (!usedHint) {
     float ay = abs(fwd.y);
     float tPole = smoothstep(0.85, 0.995, ay);
-    float poleZ = fwd.y <= 0.0 ? -1.0 : 1.0;
-    vec3 worldUp = normalize(vec3(0.0, 1.0 - tPole, poleZ * tPole));
+    float hMax = max(abs(fwd.x), abs(fwd.z));
+    float poleSign = fwd.y <= 0.0 ? 1.0 : -1.0;
+    vec2 hDir = hMax > 1e-12 ? normalize(fwd.xz / hMax) : vec2(0.0, fwd.y <= 0.0 ? -1.0 : 1.0);
+    vec3 poleDir = hMax > 1e-12
+      ? vec3(poleSign * hDir.x, 0.0, poleSign * hDir.y)
+      : vec3(0.0, 0.0, fwd.y <= 0.0 ? -1.0 : 1.0);
+    vec3 worldUp = normalize(vec3(poleDir.x * tPole, 1.0 - tPole, poleDir.z * tPole));
     vec3 rc = cross(fwd, worldUp);
     if (dot(rc, rc) < 1e-6) rc = vec3(1.0, 0.0, 0.0);
     right0 = normalize(rc);
@@ -1089,6 +1494,27 @@ void main() {
   float twinkle = 0.84 + 0.16 * sin(u_time * twRate + ph);
   float resScale = min(u_res.x / 1920.0, u_res.y / 1080.0);
 
+  float nrStr = (!isStarField && !isBokehOrb && wisp <= 0.01 && u_ribbonWave <= 0.001 && persistStarMix <= 0.001)
+    ? clamp(u_nightRelightA.x, 0.0, 1.0)
+    : 0.0;
+  float nrLitSide = 0.5;
+  float nrDirMul = 1.0;
+  float nrVertMul = 1.0;
+  float nrRimGate = 1.0;
+  float nrMode = 0.0;
+  float nrYNorm = 0.5;
+  if (nrStr > 0.01) {
+    float xNorm = clamp((a_pos.x - u_nightRelightB.x) / max(0.05, u_nightRelightB.y), -1.0, 1.0);
+    float yNorm = clamp((a_pos.y - u_nightRelightB.z) / max(0.10, u_nightRelightB.w - u_nightRelightB.z), 0.0, 1.0);
+    nrYNorm = yNorm;
+    nrMode = u_nightRelightC.w;
+    nrLitSide = smoothstep(-0.78, 0.62, xNorm * u_nightRelightC.x);
+    nrDirMul = mix(1.0, mix(1.0 - clamp(u_nightRelightA.y, 0.0, 0.80), 1.04, nrLitSide), nrStr);
+    nrVertMul = mix(1.0, mix(1.0 - clamp(u_nightRelightA.z, 0.0, 0.78), 1.0, smoothstep(0.04, 0.56, yNorm)), nrStr);
+    float rimRaw = (0.12 + 0.88 * nrLitSide) * smoothstep(0.08, 0.46, yNorm);
+    nrRimGate = mix(1.0, mix(1.0, 0.05 + 0.42 * rimRaw, clamp(u_nightRelightA.w, 0.0, 1.0)), nrStr);
+  }
+
   if (isCorePass) {
     float solidDissolveMask = 1.0 - smoothstep(0.015, 0.14, localDissolve);
     float keepProb = lowerFade * solidDissolveMask;
@@ -1117,7 +1543,20 @@ void main() {
     } else if (u_styleMode >= 7.5) {
       float coreKeepCPlus = 0.9;
       if (u_styleMode < 8.5) {
-        coreKeepCPlus = clamp(smoothstep(0.16, 0.48, lum) * (1.0 - smoothstep(0.40, 0.82, edge) * 0.82), 0.06, 0.94);
+        coreKeepCPlus = clamp(
+          smoothstep(0.16, 0.48, lum) * (1.0 - smoothstep(mix(0.40, 0.50, nrStr), mix(0.82, 0.90, nrStr), edge) * mix(0.82, 0.46, nrStr)),
+          0.06,
+          0.94
+        );
+        if (nrStr > 0.01) {
+          if (nrMode >= 1.5 && nrMode < 2.5) {
+            // 流派 ②（空灵微米星尘）：仅保留 20% 极稀疏深暗核防穿帮，彻底释放通透星尘感
+            coreKeepCPlus = clamp(0.20 * smoothstep(0.12, 0.55, lum), 0.04, 0.24);
+          } else if (nrMode >= 3.5 && nrMode < 4.5) {
+            // 流派 ④（东方水墨青铜）：外缘像宣纸淡墨柔和羽化
+            coreKeepCPlus *= (1.0 - smoothstep(0.34, 0.84, edge) * 0.52);
+          }
+        }
       } else if (u_styleMode < 9.5) {
         coreKeepCPlus = clamp(smoothstep(0.18, 0.52, lum) * (1.0 - smoothstep(0.34, 0.76, edge) * 0.88), 0.04, 0.92);
       } else if (u_styleMode < 10.5) {
@@ -1125,8 +1564,8 @@ void main() {
       } else if (u_styleMode < 11.5) {
         coreKeepCPlus = clamp(smoothstep(0.24, 0.58, lum) * (1.0 - smoothstep(0.28, 0.70, edge) * 0.92), 0.02, 0.80);
       } else {
-        // monument-c1（典藏高精暗金雕塑）：实体与暗缝 100% 实密零黑孔，仅极外缘轻微星散羽化
-        coreKeepCPlus = clamp(1.0 - smoothstep(0.72, 0.98, edge) * 0.36, 0.64, 1.0);
+        // monument-c1（典藏高精暗金雕塑）：实体与暗缝 100% 实密零黑孔；纯光点模式仅写入不可见深度遮挡壁
+        coreKeepCPlus = (nrStr > 0.01 && nrMode >= 15.5) ? 1.0 : clamp(1.0 - smoothstep(0.72, 0.98, edge) * 0.36, 0.64, 1.0);
       }
       if (styleHash > coreKeepCPlus) {
         gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
@@ -1148,7 +1587,7 @@ void main() {
       lightBoost = exp(-ld / max(0.08, u_lightRad)) * u_lightInt;
     }
     float rawSize = ptSizeBase * u_pointScale * resScale * (3.15 / dz);
-    float expScale = clamp(u_exposure, 0.65, 1.35);
+    float expScale = clamp(u_exposure, 0.40, 1.35);
     vec3 coreCol;
     float coreEnergy = clamp(0.96 * partCore, 0.0, 0.96);
     if (u_styleMode < 0.5) {
@@ -1226,18 +1665,131 @@ void main() {
       gl_PointSize = clamp(rawSize * 1.48, 1.8, 4.8);
       coreEnergy = 0.64 * partCore;
     } else {
-      // monument-c1：典藏高精暗金雕塑（补足五官/衣褶/石棱中间调与暗部实密覆盖）
-      float sLum = pow(max(lum, 0.0), 1.44);
+      // monument-c1：典藏高精暗金雕塑（夜戏/细雕高密度雕塑自动缩细点径至 1.60–2.85px，彻底保全 1px 级别五官刻画！）
+      bool isFineDetailOnly = u_fineDetail > 0.5 && nrStr <= 0.01;
+      float sLum = pow(max(lum, 0.0), isFineDetailOnly ? 1.56 : 1.44);
       coreCol = mix(u_colShadow * 0.22, u_colMid * 0.66, smoothstep(0.06, 0.80, sLum));
-      coreCol += u_colHighlight * (smoothstep(0.46, 0.94, lum) * 0.44 + smoothstep(0.32, 0.86, edge) * (0.06 + 0.14 * lum));
+      coreCol += u_colHighlight * (smoothstep(0.46, 0.94, lum) * 0.44 + smoothstep(0.32, 0.86, edge) * (isFineDetailOnly ? (0.02 + 0.06 * lum) : (0.06 + 0.14 * lum)));
       coreCol += u_lightCol * lightBoost * (0.06 + 0.30 * sLum);
       coreCol *= expScale;
-      gl_PointSize = clamp(rawSize * 1.92, 2.80, 7.2);
+      bool isPureDotWall = nrStr > 0.01 && nrMode >= 15.5;
+      bool isFineNightSculpt = (nrStr > 0.01 && nrMode >= 10.5 && nrMode < 15.5) || u_fineDetail > 0.5;
+      gl_PointSize = isPureDotWall
+        ? clamp(rawSize * 1.48, 2.20, 3.80)
+        : isFineNightSculpt
+          ? clamp(rawSize * (isFineDetailOnly ? 1.32 : 1.26), 1.60, isFineDetailOnly ? 2.85 : 2.75)
+          : clamp(rawSize * 1.92, 2.80, 7.2);
       if (u_mistRange.y > u_mistRange.x) {
         coreCol *= mix(0.28, 1.0, smoothstep(0.05, 0.80, lowerFade));
         coreEnergy *= smoothstep(0.08, 0.85, lowerFade);
         gl_PointSize *= mix(0.62, 1.0, sqrt(clamp(lowerFade, 0.0, 1.0)));
       }
+    }
+
+    if (nrStr > 0.01) {
+      float hiSoft = clamp(u_nightRelightC.y, 0.0, 1.0);
+      float nrSLum = pow(max(lum, 0.0), 1.48);
+      vec3 nrCol;
+      if (nrMode < 0.5) {
+        nrCol = mix(u_colShadow * 0.24, u_colMid * 0.54, smoothstep(0.08, 0.82, nrSLum));
+        nrCol += u_colHighlight * smoothstep(0.56, 0.98, lum) * (0.20 * (1.0 - 0.58 * hiSoft) + 0.13 * nrLitSide);
+        nrCol += u_lightCol * lightBoost * (0.04 + 0.24 * nrSLum) * (0.30 + 0.70 * nrLitSide);
+        nrCol *= expScale * nrDirMul * nrVertMul;
+        nrCol = nrCol / (1.0 + nrCol * (0.58 * hiSoft));
+        float hazeAmt = clamp(u_nightRelightC.z, 0.0, 0.45) * (1.0 - 0.65 * smoothstep(0.22, 0.82, lum * nrDirMul * nrVertMul));
+        hazeAmt *= mix(1.30, 0.65, nrLitSide);
+        nrCol = mix(nrCol, u_nightHazeCol, clamp(hazeAmt, 0.0, 0.45));
+      } else if (nrMode < 1.5) {
+        // 流派 ①：电影实拍冷蓝月影 × 炽烈局部火光（深钴蓝夜影 + 鲜明冷暖双色温大片感）
+        float cL = pow(max(lum, 0.0), 1.72);
+        nrCol = mix(vec3(0.006, 0.016, 0.044), vec3(0.13, 0.26, 0.48), smoothstep(0.08, 0.84, cL));
+        nrCol += vec3(0.54, 0.76, 1.00) * smoothstep(0.54, 0.96, lum) * 0.28;
+        nrCol += u_lightCol * lightBoost * (0.14 + 0.70 * cL) * (0.42 + 0.58 * nrLitSide);
+        nrCol *= max(0.84, expScale * 1.12) * nrDirMul * nrVertMul;
+        nrCol = nrCol / (1.0 + nrCol * 0.38);
+      } else if (nrMode < 2.5) {
+        // 流派 ②：空灵微米星尘（仅深靛半透阴影底，主体交由 Pass 1B 晶莹微米星粒塑形）
+        nrCol = vec3(0.012, 0.026, 0.056) * expScale * nrVertMul;
+        coreEnergy *= 0.44;
+        gl_PointSize *= 0.74;
+      } else if (nrMode < 3.5) {
+        // 流派 ③：暗夜黑金浮雕（深邃墨黑实体剪影 × 刀刻高反差受光面）
+        float oL = pow(max(lum, 0.0), 2.30);
+        nrCol = mix(vec3(0.004, 0.008, 0.018), vec3(0.075, 0.115, 0.175), smoothstep(0.12, 0.86, oL));
+        nrCol += vec3(0.45, 0.64, 0.88) * smoothstep(0.68, 0.98, lum) * 0.22;
+        nrCol += u_lightCol * lightBoost * (0.04 + 0.56 * oL) * (0.28 + 0.72 * nrLitSide);
+        nrCol *= max(0.86, expScale * 1.15) * nrDirMul * nrVertMul;
+        nrCol = nrCol / (1.0 + nrCol * 0.34);
+      } else if (nrMode < 4.5) {
+        // 流派 ④：东方水墨青黛（松烟墨绿深缝 × 宋画石青玉绿中间调 × 温润宣纸米白）
+        float iL = pow(max(lum, 0.0), 1.54);
+        nrCol = mix(vec3(0.008, 0.022, 0.024), vec3(0.14, 0.34, 0.34), smoothstep(0.08, 0.82, iL));
+        nrCol += vec3(0.76, 0.88, 0.78) * smoothstep(0.52, 0.96, lum) * 0.32;
+        nrCol += u_lightCol * lightBoost * (0.03 + 0.14 * iL) * (0.35 + 0.65 * nrLitSide);
+        nrCol *= max(0.84, expScale * 1.10) * nrDirMul * nrVertMul;
+        nrCol = nrCol / (1.0 + nrCol * 0.44);
+      } else if (nrMode < 10.5) {
+        // 流派 ⑤：高对比赤金古铜雕塑 × 深蓝夜影（深黑蓝暗缝 + 醇厚赤金受光面，彻底告别灰闷土褐）
+        float hL = pow(max(lum, 0.0), 1.78);
+        nrCol = mix(vec3(0.008, 0.015, 0.034), vec3(0.56, 0.34, 0.15), smoothstep(0.08, 0.82, hL));
+        nrCol += vec3(0.96, 0.78, 0.46) * smoothstep(0.52, 0.96, lum) * (0.28 + 0.14 * nrLitSide);
+        nrCol += u_lightCol * lightBoost * (0.07 + 0.42 * hL) * (0.35 + 0.65 * nrLitSide);
+        nrCol *= max(0.84, expScale * 1.12) * nrDirMul * nrVertMul;
+        nrCol = nrCol / (1.0 + nrCol * 0.38);
+      } else {
+        // 真·典藏雕塑「柔暗星尘增强版」Pass 1A：100% 实密零穿帮底托 + 略柔化暗部厚重感（告别死黑泥塑）+ 刀刻清晰五官！
+        float scLum = pow(max(lum, 0.0), 1.16);
+        float scFoot = mix(1.0 - clamp(u_nightRelightA.z, 0.0, 0.78) * 0.56, 1.0, smoothstep(0.03, 0.34, nrYNorm));
+        float scDirSoft = mix(1.0, nrDirMul, 0.36);
+        vec3 scShadow;
+        vec3 scMid;
+        vec3 scHi;
+        float scLightGain = 0.26;
+        float scDirMix = 1.0;
+        if (nrMode < 11.5) {
+          // 雕塑 ①：场一同款 · 柔暗香槟金星尘雕塑（柔化暗部厚重感 + 温润金光透彻）
+          scShadow = vec3(0.068, 0.054, 0.038);
+          scMid = vec3(0.60, 0.50, 0.35);
+          scHi = vec3(1.00, 0.96, 0.84);
+          scLightGain = 0.24;
+          scDirMix = mix(1.0, nrDirMul, 0.14);
+        } else if (nrMode < 12.5) {
+          // 雕塑 ②：柔暗典藏金 × 夜色星尘融光（轻靛夜影 + 柔和火光与细腻五官刻痕）
+          scShadow = vec3(0.036, 0.044, 0.068);
+          scMid = vec3(0.54, 0.43, 0.29);
+          scHi = vec3(0.99, 0.91, 0.74);
+          scLightGain = 0.42;
+          scDirMix = scDirSoft;
+        } else if (nrMode < 13.5) {
+          // 雕塑 ③：人民英雄纪念碑 · 寒月汉白玉石雕
+          scShadow = vec3(0.036, 0.048, 0.072);
+          scMid = vec3(0.44, 0.52, 0.62);
+          scHi = vec3(0.92, 0.96, 1.00);
+          scLightGain = 0.38;
+          scDirMix = scDirSoft;
+        } else if (nrMode < 14.5) {
+          // 雕塑 ④：柔暗重铸青铜星尘雕像（保留沉厚青铜气质，减轻暗部黑闷，凸显五官与金色星尘包浆！）
+          scShadow = vec3(0.046, 0.034, 0.028);
+          scMid = vec3(0.52, 0.33, 0.18);
+          scHi = vec3(0.98, 0.78, 0.48);
+          scLightGain = 0.38;
+          scDirMix = scDirSoft;
+        } else {
+          // 雕塑 ⑤：玄武整石 · 霜银鎏金雕塑
+          scShadow = vec3(0.028, 0.036, 0.052);
+          scMid = vec3(0.24, 0.28, 0.36);
+          scHi = vec3(0.80, 0.86, 0.92);
+          scLightGain = 0.42;
+          scDirMix = scDirSoft;
+        }
+        nrCol = mix(scShadow, scMid, smoothstep(0.05, 0.72, scLum));
+        // 严格以真实明暗脊线 (lum) 塑形五官，大幅抑制高 edge 通道导致的脸部糊白与硬轮廓边！
+        nrCol += scHi * (smoothstep(0.42, 0.90, lum) * 0.40 + smoothstep(0.66, 0.96, edge) * (0.015 + 0.035 * lum) * smoothstep(0.12, 0.48, nrYNorm));
+        nrCol += u_lightCol * lightBoost * (0.04 + scLightGain * scLum) * (0.38 + 0.62 * nrLitSide);
+        nrCol *= expScale * scDirMix * scFoot;
+        nrCol = nrCol / (1.0 + nrCol * 0.28);
+      }
+      coreCol = mix(coreCol, nrCol, nrStr);
     }
 
     v_col = coreCol;
@@ -1248,7 +1800,8 @@ void main() {
   }
 
   float depthBias = (!isStarField && !isBokehOrb && wisp <= 0.01) ? 0.0095 : 0.0;
-  gl_Position = vec4(px, py, max(-0.999, ndcZ - depthBias), 1.0);
+  float emanZBias = isEmanateDot > 0.5 ? 0.012 : 0.0;
+  gl_Position = vec4(px, py, max(-0.999, ndcZ - depthBias - emanZBias), 1.0);
 
   if (isBokehOrb) {
     vec3 bCol = mix(u_colMid, u_colHighlight, 0.35 + 0.55 * lum);
@@ -1279,7 +1832,9 @@ void main() {
     return;
   }
 
-  if (u_styleMode >= 0.5 && wisp <= 0.01 && u_ribbonWave <= 0.001 && persistStarMix <= 0.001) {
+  float nrEdge = mix(edge, edge * nrRimGate, nrStr);
+
+  if (u_styleMode >= 0.5 && wisp <= 0.01 && u_ribbonWave <= 0.001 && persistStarMix <= 0.001 && isEmanateDot <= 0.5) {
     if (u_styleMode < 1.5) {
       float keepRateA = clamp(0.07 + edge * 0.22 + pow(max(lum, 0.0), 1.35) * 0.20, 0.06, 0.42);
       if (styleHash > keepRateA) {
@@ -1332,7 +1887,19 @@ void main() {
         }
       }
     } else if (u_styleMode < 8.5) {
-      float keepRateC1 = clamp(0.11 + edge * 0.36 + pow(max(lum, 0.0), 1.35) * 0.22, 0.09, 0.56);
+      float keepRateC1 = clamp(0.11 + nrEdge * 0.36 + pow(max(lum, 0.0), 1.35) * 0.22, 0.09, 0.56);
+      if (nrStr > 0.01) {
+        if (nrMode >= 1.5 && nrMode < 2.5) {
+          // 流派 ②（空灵微米星尘）：纯净细腻微星点勾勒五官与衣褶，透气发光
+          keepRateC1 = clamp(0.14 + edge * (0.22 + 0.16 * smoothstep(0.12, 0.55, nrYNorm)) + pow(max(lum, 0.0), 1.25) * 0.34, 0.12, 0.60);
+        } else if (nrMode >= 2.5 && nrMode < 3.5) {
+          // 流派 ③（暗夜黑金浮雕）：仅在亮面脊线与上身受光轮廓线保留锐利光刃
+          float rimMaskObs = smoothstep(0.42, 0.90, lum) * 0.48 + edge * smoothstep(0.22, 0.65, nrYNorm) * 0.42;
+          keepRateC1 = clamp(rimMaskObs, 0.03, 0.52);
+        } else {
+          keepRateC1 *= mix(1.0, 0.60 + 0.32 * nrLitSide, nrStr);
+        }
+      }
       if (styleHash > keepRateC1) {
         gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
         gl_PointSize = 0.0;
@@ -1367,6 +1934,15 @@ void main() {
         clamp(0.48 + edge * 0.38 + pow(max(lum, 0.0), 1.18) * 0.32, 0.48, 0.96),
         partCore
       );
+      if (nrStr > 0.01 && nrMode >= 15.5) {
+        if (nrMode < 16.5) {
+          // 方案 B：纯光点 · 疏密显五官（零实心底膜！仅保留 3%–40% 稀疏透气微米星点，靠光点疏密透出夜空并清晰勾勒眉眼与衣褶！）
+          keepRateMonC1 = clamp(0.03 + pow(max(lum, 0.0), 1.45) * 0.28 + smoothstep(0.50, 0.92, edge) * 0.14, 0.03, 0.40);
+        } else {
+          // 方案 C：纯光点 · 均匀无明暗星光（彻底取消内部明暗区分，全身 15% 均匀分布等亮星点 + 极轻轮廓凝聚人形！）
+          keepRateMonC1 = clamp(0.14 + smoothstep(0.58, 0.95, edge) * 0.14, 0.14, 0.28);
+        }
+      }
       if (styleHash > keepRateMonC1) {
         gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
         gl_PointSize = 0.0;
@@ -1375,9 +1951,13 @@ void main() {
     }
   }
 
-  float ridgeFactor = u_ribbonWave > 0.001 ? clamp(0.45 + ribbonHeadGlow * 0.8, 0.0, 1.0) : edge;
+  float ridgeFactor = u_ribbonWave > 0.001 ? clamp(0.45 + ribbonHeadGlow * 0.8, 0.0, 1.0) : nrEdge;
   vec3 col = mix(u_colShadow, u_colMid, smoothstep(0.14, 0.64, lum));
-  float ridgeBoost = clamp(ridgeFactor * 0.76 + smoothstep(0.56, 0.96, lum) * 0.72, 0.0, 1.0);
+  float ridgeBoost = clamp(
+    ridgeFactor * mix(0.76, 0.46, nrStr) + smoothstep(0.56, 0.96, lum) * mix(0.72, 0.36, nrStr),
+    0.0,
+    1.0
+  );
   col = mix(col, u_colHighlight, ridgeBoost);
   if (u_coalesce < 0.999 && u_coalesceMode > 3.5) {
     vec3 vortexGold = mix(vec3(0.36, 0.14, 0.06), vec3(0.92, 0.54, 0.20), smoothstep(0.10, 0.62, lum));
@@ -1403,7 +1983,7 @@ void main() {
     float ld = length(pos - u_lightPos);
     float att = exp(-ld / max(0.08, u_lightRad));
     lightBoost = att * u_lightInt;
-    col += u_lightCol * lightBoost * (0.24 + 0.58 * lum);
+    col += u_lightCol * lightBoost * (0.24 + 0.58 * lum) * mix(1.0, (0.25 + 0.75 * nrLitSide) * 0.62, nrStr);
   }
 
   if (persistStarMix > 0.001) {
@@ -1432,7 +2012,7 @@ void main() {
 
   float glintVal = 0.0;
   float baseEnergy;
-  if (u_styleMode >= 0.5 && wisp <= 0.01 && u_ribbonWave <= 0.001 && persistStarMix <= 0.001) {
+  if (u_styleMode >= 0.5 && wisp <= 0.01 && u_ribbonWave <= 0.001 && persistStarMix <= 0.001 && isEmanateDot <= 0.5) {
     if (u_styleMode < 1.5) {
       rawSize *= 0.62;
       minPtSz = 1.0;
@@ -1550,13 +2130,16 @@ void main() {
       baseEnergy = mix(0.022, 0.32, pow(max(lum, 0.0), 1.42)) + ridgeFactor * 0.38 + glintVal * 0.28 + lightBoost * 0.18;
     } else {
       // monument-c1：高精雕微米星尘高光勾骨（细腻点径 + 丝绒微光 + 凝形平滑过渡）
-      rawSize *= mix(0.92, 0.72, partCore);
+      bool isFineDetailB = u_fineDetail > 0.5 && nrStr <= 0.01;
+      rawSize *= mix(0.92, isFineDetailB ? 0.58 : 0.72, partCore);
       minPtSz = mix(1.25, 1.0, partCore);
-      maxPtSz = mix(3.8, 2.75, partCore);
+      maxPtSz = mix(3.8, isFineDetailB ? 2.05 : 2.75, partCore);
       float monSwirlE = (u_coalesce < 0.999 && u_coalesceMode > 3.5)
         ? (mix(0.052, 0.30, pow(max(lum, 0.0), 1.25)) + ridgeFactor * 0.24)
         : (mix(0.20, 0.58, pow(max(lum, 0.0), 1.15)) + ridgeFactor * 0.28);
-      float monDetailE = mix(0.016, 0.22, pow(max(lum, 0.0), 1.48)) + ridgeFactor * (0.24 + 0.16 * lum);
+      float monDetailE = isFineDetailB
+        ? (mix(0.012, 0.19, pow(max(lum, 0.0), 1.56)) + ridgeFactor * (0.14 + 0.12 * lum))
+        : (mix(0.016, 0.22, pow(max(lum, 0.0), 1.48)) + ridgeFactor * (0.24 + 0.16 * lum));
       baseEnergy = mix(monSwirlE, monDetailE, partCore) + lightBoost * 0.15;
     }
     baseEnergy += peelRim * 0.52 + smoothstep(0.04, 0.35, localDissolve) * 0.22;
@@ -1580,10 +2163,135 @@ void main() {
   if (u_styleMode > 11.5 && u_mistRange.y > u_mistRange.x && persistStarMix <= 0.001) {
     col *= mix(0.28, 1.0, smoothstep(0.05, 0.82, lowerFade));
   }
+  if (isEmanateDot > 0.5) {
+    vec3 pearlWarm = mix(u_colHighlight, vec3(1.0, 0.95, 0.80), 0.52 + 0.32 * fract(seed * 31.3));
+    col = mix(pearlWarm, u_colEmber * 1.20, step(0.80, fract(seed * 47.9)) * 0.52);
+    float eSize = (2.15 + 2.25 * fract(seed * 23.1)) * (1.0 - emanatePhase * 0.22) * resScale * (3.15 / dz);
+    gl_PointSize = dynFade < 0.01 ? 0.0 : clamp(eSize, 1.65, 4.45);
+    baseEnergy = (0.95 + 0.92 * fract(seed * 19.7)) * emanateFade;
+  } else if (nrStr > 0.01) {
+    float hiSoftB = clamp(u_nightRelightC.y, 0.0, 1.0);
+    if (nrMode < 0.5) {
+      col = col / (1.0 + col * (0.50 * hiSoftB));
+      col = mix(col, u_nightHazeCol * 1.45, clamp(u_nightRelightC.z * (1.0 - nrLitSide) * 0.55, 0.0, 0.32));
+      baseEnergy *= mix(1.0, 0.54 * nrDirMul * nrVertMul, nrStr);
+    } else if (nrMode < 1.5) {
+      // 流派 ①：电影实拍冷蓝月影 × 炽烈局部火光
+      vec3 cBase = mix(vec3(0.07, 0.18, 0.36), vec3(0.60, 0.80, 1.00), smoothstep(0.18, 0.88, lum));
+      cBase += u_lightCol * lightBoost * (0.58 + 1.15 * lum) * (0.38 + 0.62 * nrLitSide);
+      col = cBase / (1.0 + cBase * 0.38);
+      baseEnergy *= (0.58 + 0.24 * smoothstep(0.45, 0.92, lum)) * nrDirMul * nrVertMul;
+    } else if (nrMode < 2.5) {
+      // 流派 ②：空灵微米星尘（晶莹冷月星粒 + 火光暖金微尘 + 极细针尖星芒；纯月夜下亦清晰通透）
+      vec3 aBase = mix(vec3(0.22, 0.38, 0.62), vec3(0.90, 0.96, 1.00), smoothstep(0.14, 0.84, lum));
+      aBase += u_lightCol * lightBoost * (0.56 + 0.98 * lum) * (0.40 + 0.60 * nrLitSide);
+      float spark = step(0.90, styleHash) * smoothstep(0.28, 0.86, max(lum, edge));
+      col = aBase / (1.0 + aBase * 0.34);
+      gl_PointSize = clamp(gl_PointSize * 0.88, 1.05, 2.35);
+      baseEnergy = (mix(0.058, 0.56, pow(max(lum, 0.0), 1.24)) + edge * smoothstep(0.08, 0.46, nrYNorm) * 0.40 + spark * 0.42 + lightBoost * 0.30) * nrDirMul * nrVertMul;
+    } else if (nrMode < 3.5) {
+      // 流派 ③：暗夜黑金浮雕（刀刻冷蓝月边 + 炽金火光棱线）
+      vec3 coolRimCol = vec3(0.42, 0.72, 1.00);
+      vec3 warmKeyCol = mix(vec3(0.96, 0.78, 0.46), u_lightCol * 1.15, clamp(lightBoost * 0.85, 0.0, 1.0));
+      float fireMix = clamp(lightBoost * 0.95 * (0.35 + 0.65 * nrLitSide), 0.0, 1.0);
+      vec3 oBase = mix(coolRimCol, warmKeyCol, fireMix);
+      col = oBase / (1.0 + oBase * 0.34);
+      float sharpSel = smoothstep(0.46, 0.94, lum) * 0.42 + edge * smoothstep(0.20, 0.62, nrYNorm) * 0.48;
+      baseEnergy = (sharpSel + lightBoost * 0.30 * smoothstep(0.25, 0.85, lum)) * nrDirMul * nrVertMul;
+    } else if (nrMode < 4.5) {
+      // 流派 ④：东方水墨青黛（石青松烟 + 温润青玉淡宣柔光）
+      vec3 iBase = mix(vec3(0.10, 0.28, 0.30), vec3(0.78, 0.90, 0.80), smoothstep(0.18, 0.86, lum));
+      iBase += u_lightCol * lightBoost * (0.12 + 0.26 * lum) * (0.35 + 0.65 * nrLitSide);
+      col = iBase / (1.0 + iBase * 0.44);
+      baseEnergy *= 0.60 * nrDirMul * nrVertMul;
+    } else if (nrMode < 10.5) {
+      // 流派 ⑤：高对比赤金古铜雕塑 × 深蓝夜影（暖金受光 + 背光边一丝冷月蓝空气隔离）
+      vec3 hBase = mix(vec3(0.30, 0.16, 0.07), vec3(1.00, 0.82, 0.46), smoothstep(0.18, 0.86, lum));
+      hBase += u_lightCol * lightBoost * (0.36 + 0.76 * lum) * (0.35 + 0.65 * nrLitSide);
+      float nightEdgeKiss = edge * (1.0 - nrLitSide * 0.70) * smoothstep(0.25, 0.72, nrYNorm);
+      hBase = mix(hBase, vec3(0.32, 0.58, 0.94), clamp(nightEdgeKiss * 0.65, 0.0, 0.58));
+      col = hBase / (1.0 + hBase * 0.38);
+      baseEnergy *= 0.62 * nrDirMul * nrVertMul;
+    } else if (nrMode < 15.5) {
+      // 真·典藏雕塑「柔暗星尘增强版」Pass 1B：
+      // 在保留 100% 实底五官清晰度的前提下，显著增强表面微米金沙光泽与 11% 针尖呼吸闪星（告别静滞泥塑感，真正星尘凝聚！）
+      float scFootB = mix(1.0 - clamp(u_nightRelightA.z, 0.0, 0.78) * 0.58, 1.0, smoothstep(0.03, 0.36, nrYNorm));
+      float scDirB = mix(1.0, nrDirMul, nrMode < 11.5 ? 0.14 : 0.34);
+      vec3 scMidB;
+      vec3 scHiB;
+      float scEnergyGain = 0.58;
+      if (nrMode < 11.5) {
+        // 雕塑 ①：柔暗香槟金星尘微光
+        scMidB = vec3(0.88, 0.74, 0.50);
+        scHiB = vec3(1.00, 0.96, 0.84);
+        scEnergyGain = 0.60;
+      } else if (nrMode < 12.5) {
+        // 雕塑 ②：柔暗典藏金夜色星尘微光
+        scMidB = vec3(0.80, 0.62, 0.38);
+        scHiB = vec3(1.00, 0.93, 0.76);
+        scEnergyGain = 0.56;
+      } else if (nrMode < 13.5) {
+        // 雕塑 ③：寒月汉白玉石雕丝绒高光
+        scMidB = vec3(0.62, 0.74, 0.88);
+        scHiB = vec3(0.95, 0.98, 1.00);
+        scEnergyGain = 0.56;
+      } else if (nrMode < 14.5) {
+        // 雕塑 ④：柔暗重铸青铜 · 赤金星尘微光
+        scMidB = vec3(0.82, 0.52, 0.24);
+        scHiB = vec3(1.00, 0.86, 0.56);
+        scEnergyGain = 0.58;
+      } else {
+        // 雕塑 ⑤：玄武整石霜银鎏金高光
+        scMidB = vec3(0.42, 0.52, 0.66);
+        scHiB = vec3(0.90, 0.94, 0.98);
+        scEnergyGain = 0.52;
+      }
+      // 11% 确定性表面针尖金星闪点 + 3.5% 极细腻光学十字微芒（动态呼吸闪烁，绝不糊五官、零大圆斑！）
+      float stardustSpark = step(0.89, styleHash) * smoothstep(0.14, 0.84, max(lum, edge * 0.90));
+      float sparkTwinkle = 0.54 + 0.46 * sin(u_time * (2.2 + fract(seed * 29.7) * 3.2) + ph);
+      float microCross = step(0.965, styleHash) * smoothstep(0.40, 0.92, max(lum, edge * 0.82));
+      glintVal = microCross * sparkTwinkle * 0.42;
+
+      float scRidgeB = clamp(smoothstep(0.40, 0.90, lum) * 0.78 + smoothstep(0.58, 0.95, edge) * smoothstep(0.12, 0.48, nrYNorm) * 0.24, 0.0, 1.0);
+      vec3 scColB = mix(scMidB * 0.56, scMidB, smoothstep(0.12, 0.66, lum));
+      scColB = mix(scColB, scHiB, scRidgeB);
+      scColB = mix(scColB, vec3(1.00, 0.96, 0.84), stardustSpark * 0.72);
+      scColB += u_lightCol * lightBoost * (0.18 + 0.46 * lum) * (0.38 + 0.62 * nrLitSide);
+      col = scColB / (1.0 + scColB * 0.25);
+      gl_PointSize = microCross > 0.5
+        ? clamp(rawSize * 1.15, 2.20, 3.25)
+        : stardustSpark > 0.5
+          ? clamp(rawSize * 0.92, 1.55, 2.45)
+          : clamp(gl_PointSize * 0.78, 1.05, 1.90);
+      baseEnergy =
+        baseEnergy * scEnergyGain * (0.46 + 0.54 * smoothstep(0.18, 0.76, lum)) * scDirB * scFootB +
+        stardustSpark * sparkTwinkle * 0.34 * scFootB +
+        microCross * sparkTwinkle * 0.22 * scFootB;
+    } else {
+      // 纯光点微米星尘流派（Pass 1A 零色彩写入、仅做硬件 Z 遮挡防背面穿帮，画面 100% 由颗颗分明的纯净发光微米光点组成！）
+      float pdFoot = mix(1.0 - clamp(u_nightRelightA.z, 0.0, 0.78) * 0.42, 1.0, smoothstep(0.02, 0.28, nrYNorm));
+      float pdSpark = step(0.91, styleHash);
+      if (nrMode < 16.5) {
+        // 方案 B：纯光点 · 疏密显五官（零泥塑实底，暗隙直接透夜空，靠微米光点疏密与柔和亮度浮现立体五官！）
+        vec3 pdCol = mix(vec3(0.84, 0.64, 0.36), vec3(1.00, 0.96, 0.84), smoothstep(0.20, 0.88, lum));
+        pdCol += u_lightCol * lightBoost * (0.16 + 0.34 * lum) * (0.45 + 0.55 * nrLitSide);
+        col = pdCol / (1.0 + pdCol * 0.22);
+        gl_PointSize = clamp(rawSize * (pdSpark > 0.5 ? 1.15 : 0.78), 1.15, pdSpark > 0.5 ? 2.85 : 2.15);
+        baseEnergy = (0.28 + 0.68 * pow(max(lum, 0.0), 1.10) + smoothstep(0.48, 0.92, edge) * 0.22 + pdSpark * 0.42 + lightBoost * 0.16) * pdFoot;
+      } else {
+        // 方案 C：纯光点 · 均匀无明暗星光（彻底去除明暗区分，所有光点均匀明亮闪烁，直观展示无明暗时的空灵星群效果！）
+        vec3 puCol = mix(vec3(0.96, 0.82, 0.56), vec3(1.00, 0.97, 0.88), 0.45 + 0.55 * pdSpark);
+        col = puCol;
+        gl_PointSize = clamp(rawSize * (pdSpark > 0.5 ? 1.12 : 0.78), 1.15, pdSpark > 0.5 ? 2.75 : 2.10);
+        baseEnergy = (0.56 + smoothstep(0.55, 0.95, edge) * 0.18 + pdSpark * 0.38) * pdFoot;
+      }
+    }
+  }
   v_col = col;
   v_energy = baseEnergy * twinkle * lowerFade * dynFade * u_exposure * distEnergyComp;
   float vortexSoft = (u_coalesce < 0.999 && u_coalesceMode > 3.5) ? (1.0 - partCore) * 0.28 : 0.0;
-  v_soft = mix(clamp(wisp * 0.65 + localDissolve * 0.28 + vortexSoft, 0.0, 1.0), 0.08 + 0.22 * fract(seed * 41.9), persistStarMix);
+  float emanSoft = isEmanateDot > 0.5 ? (0.24 + 0.44 * emanatePhase) : 0.0;
+  v_soft = mix(clamp(wisp * 0.65 + localDissolve * 0.28 + vortexSoft + emanSoft, 0.0, 1.0), 0.08 + 0.22 * fract(seed * 41.9), persistStarMix);
   v_mode = 0.0;
   v_glint = glintVal;
 }
@@ -1719,10 +2427,31 @@ vec4 evalDisplaySample(vec2 uv) {
   vec3 bTight = texture(u_bloomTight, uv).rgb;
   vec3 bWide = texture(u_bloomWide, uv).rgb;
 
-  vec3 linearHdr = sharp * 1.15 + (bTight * 0.48 + bWide * 0.34) * u_bloomStrength;
+  // 仅对最外层 1px 轮廓像素做光学抗锯齿羽化；对远离外轮廓的雕塑实心内部做克制 USM 浮雕微锐化（零白边/黑圈，刀刻五官与褶皱！）
+  vec2 tx = 1.0 / max(u_res, vec2(1.0));
+  vec4 sL = texture(u_sharp, uv - vec2(tx.x, 0.0));
+  vec4 sR = texture(u_sharp, uv + vec2(tx.x, 0.0));
+  vec4 sT = texture(u_sharp, uv + vec2(0.0, tx.y));
+  vec4 sB = texture(u_sharp, uv - vec2(0.0, tx.y));
+  float aL = sL.a;
+  float aR = sR.a;
+  float aT = sT.a;
+  float aB = sB.a;
+  float minN = min(min(aL, aR), min(aT, aB));
+  float avgN = 0.25 * (aL + aR + aT + aB);
+  float isOuterEdge = step(0.15, coreAlpha) * (1.0 - smoothstep(0.05, 0.65, minN));
+  float edgeAaMul = mix(1.0, 0.42 + 0.58 * avgN, isOuterEdge);
+  float edgeToneMul = mix(1.0, 0.78 + 0.22 * avgN, isOuterEdge);
+
+  float isInterior = smoothstep(0.76, 0.94, coreAlpha) * smoothstep(0.78, 0.94, minN);
+  vec3 avgRgb = 0.25 * (sL.rgb + sR.rgb + sT.rgb + sB.rgb);
+  vec3 detailDelta = clamp(sharp - avgRgb, vec3(-0.22), vec3(0.26));
+  sharp = max(vec3(0.0), sharp + detailDelta * (0.36 * isInterior));
+
+  vec3 linearHdr = sharp * 1.15 * edgeToneMul + (bTight * 0.48 + bWide * 0.34) * u_bloomStrength;
   float energy = max(linearHdr.r, max(linearHdr.g, linearHdr.b));
   float glowAlpha = clamp(1.0 - exp(-energy * 3.95), 0.0, 1.0);
-  float alpha = max(coreAlpha, smoothstep(0.0, 0.90, glowAlpha));
+  float alpha = max(coreAlpha * edgeAaMul, smoothstep(0.0, 0.90, glowAlpha) * mix(1.0, 0.72, isOuterEdge));
   if (alpha < 0.002) {
     return vec4(0.0);
   }
@@ -1828,7 +2557,7 @@ function createStardustFbo(
 }
 
 /**
- * WebGL2 实体核心微米星尘 HDR 光学泛光雕塑渲染器（v3.18）：
+ * 博物馆级 WebGL2 超清微米星尘 HDR 光学泛光雕塑渲染器（v3.18）：
  * - Pass 1A：硬件 Z-Buffer 深缝遮挡核，杜绝背面双壳与后方星尘透穿面部、守住五官与衣褶高对比；
  * - Pass 1B：针尖光学 PSF（exp(-29*r²)）微米星尘高光与 3D 景深光点；
  * - Pass 2 & 3：高光软膝阈值提取 + 1/4 & 1/8 双尺度分离高斯光学泛光（仅晕染高光脊线，绝不糊脸）；
@@ -1866,13 +2595,20 @@ export const StardustSculptureCanvas: React.FC<StardustSculptureCanvasProps> = (
   ribbonProgress = 1,
   ribbonWave = 0,
   renderStyle,
+  emanate,
+  nightRelight,
+  nightLookMode: nightLookModeProp,
+  fineDetail = false,
   opacity = 1,
   width,
   height,
   zIndex = 20,
 }) => {
   const inheritedStyle = useContext(StardustStyleContext);
+  const contextNightLook = useContext(NightLookContext);
+  const nightLookMode: NightLookMode = contextNightLook !== 'default' ? contextNightLook : (nightLookModeProp ?? 'default');
   const activeStyle = renderStyle ?? inheritedStyle;
+  const effectiveEmanate = emanate ?? 0.0;
   const frame = useCurrentFrame();
   const { fps, width: compW, height: compH } = useVideoConfig();
   const renderW = width ?? compW;
@@ -1951,7 +2687,9 @@ export const StardustSculptureCanvas: React.FC<StardustSculptureCanvasProps> = (
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [contextEpoch, setContextEpoch] = useState(0);
   const contextLostRef = useRef(false);
+  const disposingRef = useRef(false);
   const pendingRestoreHandleRef = useRef<number | null>(null);
+  const restoreTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const glRef = useRef<{
     gl: WebGL2RenderingContext;
     pStar: WebGLProgram;
@@ -1976,6 +2714,7 @@ export const StardustSculptureCanvas: React.FC<StardustSculptureCanvasProps> = (
       isMorphMode: WebGLUniformLocation | null;
       windDir: WebGLUniformLocation | null;
       windStrength: WebGLUniformLocation | null;
+    emanate: WebGLUniformLocation | null;
       pointScale: WebGLUniformLocation | null;
       exposure: WebGLUniformLocation | null;
       bokehIntensity: WebGLUniformLocation | null;
@@ -1998,6 +2737,11 @@ export const StardustSculptureCanvas: React.FC<StardustSculptureCanvasProps> = (
       lightCol: WebGLUniformLocation | null;
       lightInt: WebGLUniformLocation | null;
       lightRad: WebGLUniformLocation | null;
+      nightRelightA: WebGLUniformLocation | null;
+      nightRelightB: WebGLUniformLocation | null;
+      nightRelightC: WebGLUniformLocation | null;
+      nightHazeCol: WebGLUniformLocation | null;
+      fineDetail: WebGLUniformLocation | null;
       passMode: WebGLUniformLocation | null;
     };
     uBlur: {
@@ -2025,9 +2769,16 @@ export const StardustSculptureCanvas: React.FC<StardustSculptureCanvasProps> = (
     fboQ2: StardustFboTarget;
     fboE1: StardustFboTarget;
     fboE2: StardustFboTarget;
+    w: number;
+    h: number;
+    hasHalfFloat: boolean;
   } | null>(null);
 
   const releasePendingRestore = () => {
+    if (restoreTimerRef.current !== null) {
+      clearTimeout(restoreTimerRef.current);
+      restoreTimerRef.current = null;
+    }
     const h = pendingRestoreHandleRef.current;
     if (h !== null) {
       pendingRestoreHandleRef.current = null;
@@ -2035,16 +2786,41 @@ export const StardustSculptureCanvas: React.FC<StardustSculptureCanvasProps> = (
     }
   };
 
+  const triggerContextAwait = (reason: string) => {
+    contextLostRef.current = true;
+    if (pendingRestoreHandleRef.current === null) {
+      pendingRestoreHandleRef.current = delayRender(reason);
+    }
+    if (restoreTimerRef.current === null) {
+      restoreTimerRef.current = setTimeout(() => {
+        restoreTimerRef.current = null;
+        try {
+          cancelRender(new Error(`${reason} timed out after 8000ms.`));
+        } catch {
+          // cancelRender throws intentionally after recording failure
+        }
+        releasePendingRestore();
+      }, 8000);
+    }
+  };
+
   useEffect(() => {
+    disposingRef.current = false;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const onLost = (e: Event) => {
+      if (disposingRef.current) return;
       e.preventDefault();
-      contextLostRef.current = true;
       glRef.current = null;
       console.warn('StardustSculptureCanvas: WebGL2 context lost, awaiting restore...');
+      triggerContextAwait('StardustSculptureCanvas waiting for WebGL2 context restore');
     };
     const onRestored = () => {
+      if (disposingRef.current) return;
+      if (restoreTimerRef.current !== null) {
+        clearTimeout(restoreTimerRef.current);
+        restoreTimerRef.current = null;
+      }
       contextLostRef.current = false;
       glRef.current = null;
       setContextEpoch((v) => v + 1);
@@ -2052,6 +2828,7 @@ export const StardustSculptureCanvas: React.FC<StardustSculptureCanvasProps> = (
     canvas.addEventListener('webglcontextlost', onLost);
     canvas.addEventListener('webglcontextrestored', onRestored);
     return () => {
+      disposingRef.current = true;
       canvas.removeEventListener('webglcontextlost', onLost);
       canvas.removeEventListener('webglcontextrestored', onRestored);
       releasePendingRestore();
@@ -2093,36 +2870,8 @@ export const StardustSculptureCanvas: React.FC<StardustSculptureCanvasProps> = (
 
     // 必须在上下文重建完成并真正重绘（且 gl.finish）之后再 continueRender，严禁先放行截帧导致白屏/黑帧
     const waitForContextRestore = (reason: string) => {
-      if (pendingRestoreHandleRef.current === null) {
-        pendingRestoreHandleRef.current = delayRender(reason);
-      }
-      let timerId: ReturnType<typeof setTimeout> | null = null;
-      const onAwaitRestored = () => {
-        if (timerId !== null) {
-          clearTimeout(timerId);
-          timerId = null;
-        }
-        contextLostRef.current = false;
-        glRef.current = null;
-        setContextEpoch((v) => v + 1);
-      };
-      canvas.addEventListener('webglcontextrestored', onAwaitRestored, { once: true });
-      timerId = setTimeout(() => {
-        canvas.removeEventListener('webglcontextrestored', onAwaitRestored);
-        try {
-          cancelRender(new Error(`${reason} timed out after 8000ms.`));
-        } catch {
-          // cancelRender throws intentionally after recording failure
-        }
-        releasePendingRestore();
-      }, 8000);
-      return () => {
-        canvas.removeEventListener('webglcontextrestored', onAwaitRestored);
-        if (timerId !== null) {
-          clearTimeout(timerId);
-          timerId = null;
-        }
-      };
+      triggerContextAwait(reason);
+      return undefined;
     };
 
     let st = glRef.current;
@@ -2131,15 +2880,41 @@ export const StardustSculptureCanvas: React.FC<StardustSculptureCanvasProps> = (
       st = null;
     }
     if (!combinedData || particleCount <= 0) {
-      if (st) {
+      if (st && !st.gl.isContextLost() && !contextLostRef.current) {
         const { gl } = st;
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
         gl.viewport(0, 0, renderW, renderH);
         gl.clearColor(0, 0, 0, 0);
         gl.clear(gl.COLOR_BUFFER_BIT);
         gl.flush();
+        if (pendingRestoreHandleRef.current !== null) {
+          gl.finish();
+          releasePendingRestore();
+        }
+      } else if (!contextLostRef.current && pendingRestoreHandleRef.current !== null) {
+        const gl = canvas.getContext('webgl2', {
+          alpha: true,
+          premultipliedAlpha: true,
+          antialias: false,
+          depth: false,
+          preserveDrawingBuffer: true,
+          powerPreference: 'high-performance',
+        });
+        if (!gl || gl.isContextLost()) {
+          return waitForContextRestore('StardustSculptureCanvas waiting for WebGL2 context restore');
+        }
+        if (canvas.width !== renderW || canvas.height !== renderH) {
+          canvas.width = renderW;
+          canvas.height = renderH;
+        }
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.viewport(0, 0, renderW, renderH);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.flush();
+        gl.finish();
+        releasePendingRestore();
       }
-      releasePendingRestore();
       return undefined;
     }
 
@@ -2180,6 +2955,7 @@ export const StardustSculptureCanvas: React.FC<StardustSculptureCanvasProps> = (
         isMorphMode: gl.getUniformLocation(pStar, 'u_isMorphMode'),
         windDir: gl.getUniformLocation(pStar, 'u_windDir'),
         windStrength: gl.getUniformLocation(pStar, 'u_windStrength'),
+        emanate: gl.getUniformLocation(pStar, 'u_emanate'),
         pointScale: gl.getUniformLocation(pStar, 'u_pointScale'),
         exposure: gl.getUniformLocation(pStar, 'u_exposure'),
         bokehIntensity: gl.getUniformLocation(pStar, 'u_bokehIntensity'),
@@ -2202,6 +2978,11 @@ export const StardustSculptureCanvas: React.FC<StardustSculptureCanvasProps> = (
         lightCol: gl.getUniformLocation(pStar, 'u_lightCol'),
         lightInt: gl.getUniformLocation(pStar, 'u_lightInt'),
         lightRad: gl.getUniformLocation(pStar, 'u_lightRad'),
+        nightRelightA: gl.getUniformLocation(pStar, 'u_nightRelightA'),
+        nightRelightB: gl.getUniformLocation(pStar, 'u_nightRelightB'),
+        nightRelightC: gl.getUniformLocation(pStar, 'u_nightRelightC'),
+        nightHazeCol: gl.getUniformLocation(pStar, 'u_nightHazeCol'),
+        fineDetail: gl.getUniformLocation(pStar, 'u_fineDetail'),
         passMode: gl.getUniformLocation(pStar, 'u_passMode'),
       };
       const uBlur = {
@@ -2270,8 +3051,29 @@ export const StardustSculptureCanvas: React.FC<StardustSculptureCanvasProps> = (
         fboQ2: createStardustFbo(gl, qw, qh, hasHalfFloat),
         fboE1: createStardustFbo(gl, ew, eh, hasHalfFloat),
         fboE2: createStardustFbo(gl, ew, eh, hasHalfFloat),
+        w: renderW,
+        h: renderH,
+        hasHalfFloat,
       };
       glRef.current = st;
+    } else if (st.w !== renderW || st.h !== renderH) {
+      const { gl } = st;
+      for (const f of [st.fboSharp, st.fboQ1, st.fboQ2, st.fboE1, st.fboE2]) {
+        gl.deleteFramebuffer(f.fbo);
+        gl.deleteTexture(f.tex);
+        if (f.depthRb) gl.deleteRenderbuffer(f.depthRb);
+      }
+      const qw = Math.max(64, Math.floor(renderW / 4));
+      const qh = Math.max(64, Math.floor(renderH / 4));
+      const ew = Math.max(32, Math.floor(renderW / 8));
+      const eh = Math.max(32, Math.floor(renderH / 8));
+      st.fboSharp = createStardustFbo(gl, renderW, renderH, st.hasHalfFloat, true);
+      st.fboQ1 = createStardustFbo(gl, qw, qh, st.hasHalfFloat);
+      st.fboQ2 = createStardustFbo(gl, qw, qh, st.hasHalfFloat);
+      st.fboE1 = createStardustFbo(gl, ew, eh, st.hasHalfFloat);
+      st.fboE2 = createStardustFbo(gl, ew, eh, st.hasHalfFloat);
+      st.w = renderW;
+      st.h = renderH;
     }
 
     const { gl, pStar, pBlur, pComp, uStar, uBlur, uComp, vao, quadVao, vbo, vboMorph, fboSharp, fboQ1, fboQ2, fboE1, fboE2 } = st;
@@ -2335,14 +3137,33 @@ export const StardustSculptureCanvas: React.FC<StardustSculptureCanvasProps> = (
       'hybrid-c4': 0.56,
       'monument-c1': 0.98,
     };
-    const effectiveSolidCore = Math.min(solidCore, coreCaps[activeStyle] ?? 1.0);
+    const isPureDots = Boolean(
+      nightRelight && (nightRelight.strength ?? 1.0) > 0.001 && nightLookMode.startsWith('pure-dots-')
+    );
+    const isNightSculpt = Boolean(
+      nightRelight && (nightRelight.strength ?? 1.0) > 0.001 && (nightLookMode.startsWith('sculpt-') || isPureDots)
+    );
+    const effectiveStyle: StardustRenderStyle = isNightSculpt ? 'monument-c1' : activeStyle;
+    const effectiveWindStrength = isNightSculpt ? (dissolve > 0.01 ? windStrength : 0.0) : windStrength;
+    const effectivePointScale = isPureDots ? Math.max(pointScale, 0.92) : isNightSculpt ? Math.max(pointScale, 0.88) : pointScale;
+    const effectiveExposure = isNightSculpt ? Math.max(exposure, 0.92) : exposure;
+    const effectiveBloomStrength = isPureDots
+      ? 0.24
+      : isNightSculpt
+        ? Math.min(Math.max(bloomStrength, 0.21), 0.24)
+        : bloomStrength;
+    const effectiveSolidCore = Math.min(solidCore, coreCaps[effectiveStyle] ?? 1.0);
     const activeCoreWeight =
       ribbonWave > 0.001
         ? 0
         : Math.max(0, Math.min(1, effectiveSolidCore)) *
           coreCoalesceGate *
           (1 - sStep(0.90, 0.995, dissolve));
-    const effectiveBloomThreshold = bloomThreshold ?? (ribbonWave > 0.001 ? 0.34 : 0.72);
+    const effectiveBloomThreshold = isPureDots
+      ? 0.68
+      : isNightSculpt
+        ? Math.min(bloomThreshold ?? 0.78, 0.78)
+        : (bloomThreshold ?? (ribbonWave > 0.001 ? 0.34 : 0.72));
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, fboSharp.fbo);
     gl.viewport(0, 0, fboSharp.w, fboSharp.h);
@@ -2365,9 +3186,54 @@ export const StardustSculptureCanvas: React.FC<StardustSculptureCanvasProps> = (
         Number.isFinite(camUp[2]) &&
         camUp[0] * camUp[0] + camUp[1] * camUp[1] + camUp[2] * camUp[2] > 1e-6
     );
-    const isPreRolled = Boolean(
-      (camUp as { __cinemaRigPreRolled?: boolean } | undefined)?.__cinemaRigPreRolled
-    );
+    const isStardustCameraUpPreRolled = (): boolean => {
+      if (camera.upPreRolled === true) return true;
+      if (camera.upPreRolled === false) return false;
+      if ((camUp as { __cinemaRigPreRolled?: boolean } | undefined)?.__cinemaRigPreRolled === true) return true;
+      if (!hasCamUp || !camUp || !Number.isFinite(camRoll) || Math.abs(camRoll) <= 1e-7) return false;
+      const norm = (x: number, y: number, z: number, fb: [number, number, number]): [number, number, number] => {
+        const l = Math.hypot(x, y, z);
+        return l > 1e-7 ? [x / l, y / l, z / l] : fb;
+      };
+      const fwd = norm(
+        camera.target[0] - camera.pos[0],
+        camera.target[1] - camera.pos[1],
+        camera.target[2] - camera.pos[2],
+        [0, 0, -1]
+      );
+      const d = camUp[0] * fwd[0] + camUp[1] * fwd[1] + camUp[2] * fwd[2];
+      const ux = camUp[0] - fwd[0] * d;
+      const uy = camUp[1] - fwd[1] * d;
+      const uz = camUp[2] - fwd[2] * d;
+      if (Math.hypot(ux, uy, uz) <= 1e-5) return false;
+      const uNorm = norm(ux, uy, uz, [0, 1, 0]);
+      const ay = Math.abs(fwd[1]);
+      const t = Math.max(0, Math.min(1, (ay - 0.85) / 0.145));
+      const tPole = t * t * (3 - 2 * t);
+      const hMax = Math.max(Math.abs(fwd[0]), Math.abs(fwd[2]));
+      const hLen = Math.hypot(fwd[0], fwd[2]);
+      const poleSign = fwd[1] <= 0 ? 1 : -1;
+      const poleX = hMax > 1e-12 ? poleSign * (fwd[0] / hLen) : 0;
+      const poleZ = hMax > 1e-12 ? poleSign * (fwd[2] / hLen) : (fwd[1] <= 0 ? -1 : 1);
+      const wu = norm(poleX * tPole, 1 - tPole, poleZ * tPole, [0, 1, 0]);
+      let rx0 = fwd[1] * wu[2] - fwd[2] * wu[1];
+      let ry0 = fwd[2] * wu[0] - fwd[0] * wu[2];
+      let rz0 = fwd[0] * wu[1] - fwd[1] * wu[0];
+      if (rx0 * rx0 + ry0 * ry0 + rz0 * rz0 < 1e-6) { rx0 = 1; ry0 = 0; rz0 = 0; }
+      const r0 = norm(rx0, ry0, rz0, [1, 0, 0]);
+      const u0 = norm(r0[1] * fwd[2] - r0[2] * fwd[1], r0[2] * fwd[0] - r0[0] * fwd[2], r0[0] * fwd[1] - r0[1] * fwd[0], [0, 1, 0]);
+      const cr = Math.cos(camRoll);
+      const sr = Math.sin(camRoll);
+      const diff = Math.hypot(
+        uNorm[0] - (-r0[0] * sr + u0[0] * cr),
+        uNorm[1] - (-r0[1] * sr + u0[1] * cr),
+        uNorm[2] - (-r0[2] * sr + u0[2] * cr)
+      );
+      const angMod = Math.abs((((camRoll + Math.PI) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2) - Math.PI);
+      const tol = Math.min(1e-4, Math.max(1e-7, angMod * 0.05));
+      return diff <= tol;
+    };
+    const isPreRolled = isStardustCameraUpPreRolled();
     const effRoll = hasCamUp && isPreRolled ? 0 : camRoll;
     gl.uniform3f(
       uStar.camUp,
@@ -2387,9 +3253,10 @@ export const StardustSculptureCanvas: React.FC<StardustSculptureCanvasProps> = (
     gl.uniform1f(uStar.worldScaleB, morphTargetScale);
     gl.uniform1f(uStar.isMorphMode, wantMorph ? 1.0 : 0.0);
     gl.uniform3f(uStar.windDir, windDir[0], windDir[1], windDir[2]);
-    gl.uniform1f(uStar.windStrength, windStrength);
-    gl.uniform1f(uStar.pointScale, pointScale);
-    gl.uniform1f(uStar.exposure, exposure);
+    gl.uniform1f(uStar.windStrength, effectiveWindStrength);
+    gl.uniform1f(uStar.emanate, effectiveEmanate);
+    gl.uniform1f(uStar.pointScale, effectivePointScale);
+    gl.uniform1f(uStar.exposure, effectiveExposure);
     gl.uniform1f(uStar.bokehIntensity, bokehIntensity);
     gl.uniform1f(uStar.coalesce, coalesce);
     const coalesceModeNum =
@@ -2425,7 +3292,7 @@ export const StardustSculptureCanvas: React.FC<StardustSculptureCanvasProps> = (
       'hybrid-c4': 11.0,
       'monument-c1': 12.0,
     };
-    const styleModeNum = styleNums[activeStyle] ?? 0.0;
+    const styleModeNum = styleNums[effectiveStyle] ?? 0.0;
     gl.uniform1f(uStar.styleMode, styleModeNum);
     gl.uniform2f(
       uStar.mistRange,
@@ -2444,19 +3311,83 @@ export const StardustSculptureCanvas: React.FC<StardustSculptureCanvasProps> = (
     gl.uniform1f(uStar.lightInt, pointLight?.intensity ?? 0);
     gl.uniform1f(uStar.lightRad, pointLight?.radius ?? 0.8);
 
+    if (nightRelight && (nightRelight.strength ?? 1.0) > 0.001) {
+      const xb = nightRelight.xBounds ?? [0, 1];
+      const yb = nightRelight.yBounds ?? [-0.85, 0.85];
+      const hc = nightRelight.hazeColor ?? [0.05, 0.10, 0.19];
+      gl.uniform4f(
+        uStar.nightRelightA,
+        nightRelight.strength ?? 1.0,
+        nightRelight.backShade ?? 0.35,
+        nightRelight.bottomShade ?? 0.45,
+        nightRelight.rimDamp ?? 0.85
+      );
+      gl.uniform4f(uStar.nightRelightB, xb[0], xb[1], yb[0], yb[1]);
+      const nightLookNum =
+        nightLookMode === 'cinema-dual'
+          ? 1.0
+          : nightLookMode === 'airy-stardust'
+            ? 2.0
+            : nightLookMode === 'obsidian-rim'
+              ? 3.0
+              : nightLookMode === 'ink-celadon'
+                ? 4.0
+                : nightLookMode === 'heroic-bronze'
+                  ? 5.0
+                  : nightLookMode === 'sculpt-monument'
+                    ? 11.0
+                    : nightLookMode === 'sculpt-warm-night'
+                      ? 12.0
+                      : nightLookMode === 'sculpt-moonstone'
+                        ? 13.0
+                        : nightLookMode === 'sculpt-bronze'
+                          ? 14.0
+                          : nightLookMode === 'sculpt-obsidian'
+                            ? 15.0
+                            : nightLookMode === 'pure-dots-crisp'
+                              ? 16.0
+                              : nightLookMode === 'pure-dots-uniform'
+                                ? 17.0
+                                : 0.0;
+      gl.uniform4f(
+        uStar.nightRelightC,
+        nightRelight.keySide ?? 0.0,
+        nightRelight.highlightSoft ?? 0.85,
+        nightRelight.hazeMix ?? 0.15,
+        nightLookNum
+      );
+      gl.uniform3f(uStar.nightHazeCol, hc[0], hc[1], hc[2]);
+    } else {
+      gl.uniform4f(uStar.nightRelightA, 0, 0, 0, 0);
+      gl.uniform4f(uStar.nightRelightB, 0, 1, -1, 1);
+      gl.uniform4f(uStar.nightRelightC, 0, 0, 0, 0);
+      gl.uniform3f(uStar.nightHazeCol, 0.05, 0.10, 0.19);
+    }
+    gl.uniform1f(uStar.fineDetail, fineDetail ? 1.0 : 0.0);
+
     if (activeCoreWeight > 0.02 && mainParticleCount > 0) {
       gl.enable(gl.DEPTH_TEST);
       gl.depthFunc(gl.LESS);
-      if (activeCoreWeight >= 0.96 && coalesce >= 0.999) {
+      if (isPureDots) {
+        // 纯光点模式：Pass 1A 仅写入不可见硬件深度遮挡壁（零泥塑色彩！），彻底杜绝背面粒子穿帮又保持 100% 通透光点！
+        gl.colorMask(false, false, false, false);
         gl.depthMask(true);
         gl.disable(gl.BLEND);
+        gl.uniform1f(uStar.passMode, 0.0);
+        gl.drawArrays(gl.POINTS, 0, mainParticleCount);
+        gl.colorMask(true, true, true, true);
       } else {
-        gl.depthMask(true);
-        gl.enable(gl.BLEND);
-        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        if (activeCoreWeight >= 0.96 && coalesce >= 0.999) {
+          gl.depthMask(true);
+          gl.disable(gl.BLEND);
+        } else {
+          gl.depthMask(true);
+          gl.enable(gl.BLEND);
+          gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        }
+        gl.uniform1f(uStar.passMode, 0.0);
+        gl.drawArrays(gl.POINTS, 0, mainParticleCount);
       }
-      gl.uniform1f(uStar.passMode, 0.0);
-      gl.drawArrays(gl.POINTS, 0, mainParticleCount);
     }
 
     if (activeCoreWeight > 0.02) {
@@ -2513,7 +3444,7 @@ export const StardustSculptureCanvas: React.FC<StardustSculptureCanvasProps> = (
     gl.bindTexture(gl.TEXTURE_2D, fboE2.tex);
     gl.uniform1i(uComp.bloomWide, 2);
 
-    gl.uniform1f(uComp.bloomStrength, bloomStrength);
+    gl.uniform1f(uComp.bloomStrength, effectiveBloomStrength);
     gl.uniform1f(uComp.defocus, camDefocus);
     gl.uniform2f(uComp.res, renderW, renderH);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
@@ -2557,6 +3488,10 @@ export const StardustSculptureCanvas: React.FC<StardustSculptureCanvasProps> = (
     bloomThreshold,
     solidCore,
     activeStyle,
+    nightLookMode,
+    fineDetail,
+    effectiveEmanate,
+    nightRelight,
     bokehIntensity,
     coalesce,
     coalesceMode,

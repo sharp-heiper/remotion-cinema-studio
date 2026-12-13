@@ -149,7 +149,7 @@ const CREDIT_FONT_PRESETS: Record<CreditTypographyPreset, { main: string; sub: s
     sub: '"ZCOOLXiaoWei", "NotoSerifSC", "Source Han Serif SC", "Songti SC", serif',
   },
   'calligraphy-kaiti': {
-    main: '"LXGWWenKai", "ZCOOLXiaoWei", "MaShanZheng", "STKaitiLocal", "STKaiti", "Kaiti SC", "KaiTi", "NotoSerifSC", serif',
+    main: '"MaShanZheng", "ZCOOLXiaoWei", "LXGWWenKai", "STKaitiLocal", "STKaiti", "Kaiti SC", "KaiTi", "NotoSerifSC", serif',
     sub: '"ZCOOLXiaoWei", "NotoSerifSC", "Source Han Serif SC", "Songti SC", serif',
   },
   'flowing-xingkai': {
@@ -169,7 +169,7 @@ const CREDIT_FONT_PRESETS: Record<CreditTypographyPreset, { main: string; sub: s
     sub: '"NotoSansSC", "Source Han Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif',
   },
   'modern-geometric-sans': {
-    main: '"NotoSansSC", "ZCOOLQingKeHuangYou", "Source Han Sans SC", "PingFang SC", "Inter", system-ui, sans-serif',
+    main: '"ZCOOLQingKeHuangYou", "NotoSansSC", "Source Han Sans SC", "PingFang SC", "Inter", system-ui, sans-serif',
     sub: '"Inter", "NotoSansSC", "Source Han Sans SC", "PingFang SC", sans-serif',
   },
 };
@@ -211,7 +211,7 @@ export interface LightDotCreditCardProps {
   fontSize?: number;
   /** 字符间距（像素步进，留足呼吸感避免复杂汉字笔画粘连） */
   charPitch?: number;
-  /** 旋聚成形时长（秒，默认 1.25s，留足 1.8s+ 定格呼吸时间） */
+  /** 旋聚成形基准时长（秒，默认 1.25s；末批粒子约于 1.6s × (coalesceDur/1.25) 停稳） */
   coalesceDur?: number;
   /** 确定性随机种子（保证多线程并发渲染逐帧零闪烁） */
   seed?: number;
@@ -290,7 +290,7 @@ export const LightDotCreditCard: React.FC<LightDotCreditCardProps> = ({
     fontFamily ??
     (fontPreset
       ? CREDIT_FONT_PRESETS[fontPreset].main
-      : '"LXGWWenKai", "STKaitiLocal", "STKaiti", "Kaiti SC", "KaiTi", "STXingkaiLocal", "NotoSerifSC", "Songti SC", serif');
+      : '"ZCOOLXiaoWei", "MaShanZheng", "LXGWWenKai", "STKaitiLocal", "STKaiti", "Kaiti SC", "KaiTi", "STXingkaiLocal", "NotoSerifSC", "Songti SC", serif');
   const resolvedSubFontFamily =
     subFontFamily ??
     (fontPreset
@@ -374,6 +374,9 @@ export const LightDotCreditCard: React.FC<LightDotCreditCardProps> = ({
     let released = false;
     const handle = delayRender(`LightDotCreditCard#${gen} font sampling (${effectiveText})`);
     const timer = setTimeout(() => {
+      if (!released) {
+        console.warn(`[LightDotCreditCard] Font/dot sampling timed out after 5000ms for "${effectiveText}"; continuing render.`);
+      }
       releaseOwn();
     }, 5000);
 
@@ -758,14 +761,15 @@ export const LightDotCreditCard: React.FC<LightDotCreditCardProps> = ({
       : 1;
   const eyebrowOp = Math.max(0, Math.min(1, (localSec - 0.15) / 0.65)) * screenOut;
   const lineProg = Math.max(0, Math.min(1, (localSec - 0.15) / 0.80));
+  const durScale = Math.max(0.5, coalesceDur) / 1.25;
   const eyebrowLineW = 96 * effScale * lineProg * (2 - lineProg);
-  const sealP = Math.max(0, Math.min(1, (localSec - 1.25) / 0.45));
+  const sealP = Math.max(0, Math.min(1, (localSec - 1.25 * durScale) / (0.45 * durScale)));
   const sealEase = sealP * sealP * (3 - 2 * sealP);
   const sealScale = 1.32 - 0.32 * sealEase;
   const sealSize = Math.round(48 * effScale);
   const sealLeft = Math.round(cx + mainCharMetrics.totalSpan / 2 + mainSize * 0.88);
   const sealTop = Math.round((layout === 'layered' ? cy + offH * 0.122 : cy) - sealSize * 0.5);
-  const footerP = Math.max(0, Math.min(1, (localSec - 1.15) / 0.60));
+  const footerP = Math.max(0, Math.min(1, (localSec - 1.15 * durScale) / (0.60 * durScale)));
   const sealChars = sealText ? Array.from<string>(sealText.trim()) : [];
 
   return (
@@ -843,6 +847,7 @@ export const LightDotCreditCard: React.FC<LightDotCreditCardProps> = ({
                 fontFamily: resolvedSubFontFamily,
                 fontSize: sealChars.length > 2 ? sealSize * 0.34 : sealSize * 0.38,
                 fontWeight: 900,
+                fontSynthesis: 'none',
                 lineHeight: 1.05,
                 color: '#E54E41',
               }}

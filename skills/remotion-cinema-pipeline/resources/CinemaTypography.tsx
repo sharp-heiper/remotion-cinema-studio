@@ -12,15 +12,16 @@ function easeOutCubic(t: number): number {
 
 /**
  * 0. 内置 6 款 SIL OFL 1.1 开源中文艺术字体目录与 8 套 Gate 0 排印预设：
- * 由 init-project.mjs 默认离线拷贝至 public/fonts/ 并自动注册到 FontLoader，零联网开箱即用：
- * - 'epic-serif'            ：史诗厚重衬线（纪念馆大片 / 红色微课主标题）
+ * 由 init-project.mjs 默认离线拷贝至 public/fonts/ 并自动注册到 FontLoader，零联网开箱即用；
+ * 6 款内置字体主司标题/碑铭/海报排印（各预设 titleFontFamily 第一顺位均为内置字体），正文字幕 captionFontFamily 默认采用宿主机系统无衬线黑体栈（若需跨机像素级固定字幕字形，可将开源黑体放入 public/fonts/ 并在 FontLoader 注册）：
+ * - 'epic-serif'            ：史诗厚重衬线（内置 ZCOOLXiaoWei 首选，兼顾思源/宋体回退）
  * - 'brush-monument'        ：雄浑毛笔碑铭（内置 MaShanZheng 马善政毛笔楷书）
- * - 'calligraphy-kaiti'     ：清雅楷书人文（霞鹜文楷 / 内置马善政与站酷小薇搭配）
+ * - 'calligraphy-kaiti'     ：清雅楷书人文（内置 MaShanZheng / ZCOOLXiaoWei 首选，兼顾霞鹜文楷）
  * - 'flowing-xingkai'       ：行楷飞白气韵（内置 ZhiMangXing 志莽行书 / LongCang 龙藏体）
  * - 'wild-cursive'          ：狂草泼墨张力（内置 LiuJianMaoCao 钟齐流江毛草 / LongCang）
  * - 'editorial-light-serif' ：国风人文细衬线（内置 ZCOOLXiaoWei 站酷小薇体 / 文化展陈）
  * - 'creative-poster'       ：现代几何创意（内置 ZCOOLQingKeHuangYou 站酷庆科黄油体）
- * - 'modern-geometric-sans' ：现代无衬线数据（科技发布 / 商业数据叙事 / 现代快节奏）
+ * - 'modern-geometric-sans' ：现代无衬线数据（内置 ZCOOLQingKeHuangYou 站酷庆科黄油体与无衬线黑体搭配）
  */
 export interface BundledArtisticFontMeta {
   family: string;
@@ -61,10 +62,10 @@ export interface TypographyPairingSpec {
 export const TYPOGRAPHY_PAIRING_PRESETS: Record<TypographyPairingPreset, TypographyPairingSpec> = {
   'epic-serif': {
     label: '史诗厚重衬线',
-    titleFontFamily: '"SourceHanHeavy", "NotoSerifSC", "ZCOOLXiaoWei", "Source Han Serif SC", "Songti SC", "STSong", Georgia, serif',
+    titleFontFamily: '"ZCOOLXiaoWei", "SourceHanHeavy", "NotoSerifSC", "Source Han Serif SC", "Songti SC", "STSong", Georgia, serif',
     subtitleFontFamily: '"ZCOOLXiaoWei", "NotoSansSC", "Source Han Sans SC", "PingFang SC", "Microsoft YaHei", "Inter", system-ui, sans-serif',
     captionFontFamily: '"NotoSansSC", "Source Han Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif',
-    titleWeight: 800,
+    titleWeight: 400,
     baseTrackingEm: 0.20,
   },
   'brush-monument': {
@@ -77,7 +78,7 @@ export const TYPOGRAPHY_PAIRING_PRESETS: Record<TypographyPairingPreset, Typogra
   },
   'calligraphy-kaiti': {
     label: '清雅楷书人文',
-    titleFontFamily: '"LXGWWenKai", "ZCOOLXiaoWei", "MaShanZheng", "STKaitiLocal", "STKaiti", "Kaiti SC", "KaiTi", "NotoSerifSC", serif',
+    titleFontFamily: '"MaShanZheng", "ZCOOLXiaoWei", "LXGWWenKai", "STKaitiLocal", "STKaiti", "Kaiti SC", "KaiTi", "NotoSerifSC", serif',
     subtitleFontFamily: '"ZCOOLXiaoWei", "NotoSerifSC", "Source Han Serif SC", "Songti SC", "STSong", Georgia, serif',
     captionFontFamily: '"NotoSansSC", "Source Han Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif',
     titleWeight: 400,
@@ -117,10 +118,10 @@ export const TYPOGRAPHY_PAIRING_PRESETS: Record<TypographyPairingPreset, Typogra
   },
   'modern-geometric-sans': {
     label: '现代几何无衬线',
-    titleFontFamily: '"NotoSansSC", "ZCOOLQingKeHuangYou", "Source Han Sans SC", "PingFang SC", "Microsoft YaHei", "Inter", system-ui, sans-serif',
+    titleFontFamily: '"ZCOOLQingKeHuangYou", "NotoSansSC", "Source Han Sans SC", "PingFang SC", "Microsoft YaHei", "Inter", system-ui, sans-serif',
     subtitleFontFamily: '"Inter", "NotoSansSC", "Source Han Sans SC", "PingFang SC", system-ui, sans-serif',
     captionFontFamily: '"NotoSansSC", "Source Han Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif',
-    titleWeight: 700,
+    titleWeight: 400,
     baseTrackingEm: 0.10,
   },
 };
@@ -458,6 +459,10 @@ export const CinemaSubtitles: React.FC<CinemaSubtitlesProps> = ({
             fontWeight: 400,
             lineHeight: 1.45,
             letterSpacing: '0.06em',
+            lineBreak: 'strict',
+            wordBreak: 'keep-all',
+            overflowWrap: 'anywhere',
+            textWrap: 'balance',
             color: primaryCol,
             textShadow: shadow,
           }}
@@ -500,6 +505,10 @@ export const CinemaSubtitles: React.FC<CinemaSubtitlesProps> = ({
               fontWeight: 300,
               lineHeight: 1.4,
               letterSpacing: '0.04em',
+              lineBreak: 'strict',
+              wordBreak: 'normal',
+              overflowWrap: 'break-word',
+              textWrap: 'balance',
               color: secondaryCol,
               marginTop: Math.round(6 * resScale),
               textShadow: shadow,

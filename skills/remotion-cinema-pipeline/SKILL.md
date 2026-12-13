@@ -3,7 +3,9 @@ name: remotion-cinema-pipeline
 description: 通用纯代码 Remotion 视频全流程工程与质检规范（全题材/全画幅）：坚持剧本驱动与纯代码/真 3D 优先（严禁默认推静态底图），按需调度 Three.js 混合舞台、真 3D 网格星尘雕塑、6-DOF 运镜、3D 地形沙盘、动机化切境、真 HDR 着色器与红色微课模板；强制分镜确认、4–6+ 套跨流派样片比选及五道硬质检门禁（2× 审片、分段热修补、闪帧与 True-Peak 验收）。
 ---
 
-# 通用纯代码 Remotion 视频制片与质检规范（v3.25.1）
+# 通用纯代码 Remotion 视频制片与质检规范（v3.29.0）
+
+> 全局跨题材创作与工程底线见 [rules/AGENTS.md](../../rules/AGENTS.md)。
 
 本技能沉淀不限题材、不限画幅（16:9 / 9:16 竖屏 / 1:1 / 2.39:1 宽银幕）的纯代码 **Remotion 视频**全流程制作与质量保障标准。
 
@@ -12,7 +14,7 @@ description: 通用纯代码 Remotion 视频全流程工程与质检规范（全
 ## 视听引擎与专项技能工具箱（能用尽用、可改可扩、允许自研）
 - **一键新项目起盘脚手架**：[scripts/init-project.mjs](./scripts/init-project.mjs)（`node init-project.mjs <dir> --template general|red-microcourse --aspect 16:9|9:16|1:1|21:9 --fonts all|core|none [--engines three|--with-three] [--install] [--pm auto|pnpm|npm]`，开箱预置 `pnpm-workspace.yaml` 全局硬链接秒装、`remotion.config.ts` 自动复用本机 Chrome/Edge（跳过每项目 ~130 MB 无头浏览器下载）、系统 `PATH` `ffmpeg`/`ffprobe` 优先调用、4 幕全能力串联——含同源 6-DOF 运镜、3D 沙盘地图、动机化切境光缝、`4–6+` 套 `A..F` 跨流派候选样片并支持 `sceneVariants`/`sceneOverrides` 按镜头混搭、全 4 幕统一步调与布局缩放（`cameraPace`/`elementPace`/`durationScale`/`subtitleBottomPx`）与多画幅同源合成、**离线内置 6 款 SIL OFL 1.1 免费可商用开源中文艺术字体自动拷入与注册**、独立尾屏时长豁免、事务性 `--force` 预检回滚与 `export:deliverables`）。
 - **2D 动效、动态排印、2.5D 视差与数据可视化指南**：[motion-graphics-and-data-viz](../motion-graphics-and-data-viz/SKILL.md)（内置 [KineticMotionKit.tsx](../motion-graphics-and-data-viz/resources/KineticMotionKit.tsx) 与 [EditorialOverlays.tsx](../motion-graphics-and-data-viz/resources/EditorialOverlays.tsx)：`FocusCamera2D` 2D 虚拟聚焦运镜、`<ParallaxStage25D>` 2.5D 照片/插画分层视差舞台（内置 `delayRender` 资源锁）、`KineticText` 动态排印、`AnimatedCounter` 数据计数、`SvgPathReveal` SVG 路径演进及 6 款无框电影叙事版式）。
-- **跨平台自动化质检门禁、小样预演、意见驱动迭代、真局部重做与 NLE 交接脚本**：[scripts/qa-gate-runner.mjs](./scripts/qa-gate-runner.mjs)（零外部依赖，以 `resolveRenderManifest()` 作为唯一事实源，一键跑 `manifest`、`choice <show|apply|rollback>`（持久化 `project_choices.json`，支持 `"B+C"` 速写混搭与按幕回滚）、`feedback --at <timecode> --note <text>`、`preview --scene` 局部动态小样、`render-segments` 分段并行渲染（默认缓存持久化至 `out/.segments_<CompId>` 零污染 `scratch/`；低空闲内存 `< 4.8 GB` 锁 `1×≤2` 页、单分片入缓存前白闪/骤黑自动拦截与 WebGL2/GPU 故障 `4→2→1`/`3→2→1` 阶梯降档重试；支持 `--only-scenes <id1,id2>` 跨改代码/素材真局部重做复用未改动分片、`--patch-from <已有成片.mp4>` 单遍精准切片热修补与 `--clean-cache`）、`deliverables` 导出 4 轨 SRT（`bilingual`/`primary`/`secondary`/`sdh`，含 `speaker` 与 `soundCue`）+ `shot_sheet.json/.csv`、`export-nle` 导出 `FCPXML v1.9`（`.fcpxml`）与 `CMX3600 EDL`（`.edl`）并用 `validateNleTimelineRoundTrip()` 校验回读、`gate1` 静检含 OpenType `cmap` 缺字审计与反向 `smoothstep` 拦截，以及 `gate4` `ffprobe` + **`loudnorm`-first True-Peak (`dBTP`)** 终验及全片单帧白闪/WebGL 瞬黑自动扫描（`Frame Glitch Audit`）与 `--report` JSON 归档）。
+- **跨平台自动化质检门禁、小样预演、意见驱动迭代、真局部重做与 NLE 交接脚本**：[scripts/qa-gate-runner.mjs](./scripts/qa-gate-runner.mjs)（零外部依赖，以 `resolveRenderManifest()` 作为唯一事实源，一键跑 `manifest`、`choice <show|apply|rollback>`（持久化 `project_choices.json`，支持 `"B+C"` 速写混搭与按幕回滚）、`feedback --at <timecode> --note <text>`、`preview --scene` 局部动态小样、`render-segments` 分段并行渲染（默认缓存持久化至 `out/.segments_<CompId>` 零污染 `scratch/`；未显式指定 `--workers`/`--concurrency` 且空闲内存 `< 4.8 GB` 时自动收敛至 `1×≤2` 页、单分片入缓存前白闪/骤黑自动拦截与 WebGL2/GPU 故障 `4→2→1`/`3→2→1` 阶梯降档重试；支持 `--only-scenes <id1,id2>` 跨改代码/素材真局部重做复用未改动分片、`--patch-from <已有成片.mp4>` 单遍精准切片热修补与 `--clean-cache`）、`deliverables` 导出 4 轨 SRT（`bilingual`/`primary`/`secondary`/`sdh`，含 `speaker` 与 `soundCue`）+ `shot_sheet.json/.csv`、`export-nle` 导出 `FCPXML v1.9`（`.fcpxml`）与 `CMX3600 EDL`（`.edl`）并用 `validateNleTimelineRoundTrip()` 校验回读（挂载独立分轨时默认静音视频内嵌音轨 `<adjust-volume amount="-96dB"/>` 防混音 `+6 dB` 叠加，传 `--keep-video-audio` 可保留）、`gate1` 静检含 OpenType `cmap` 缺字审计与反向 `smoothstep` 拦截，以及 `gate4` `ffprobe` + **`loudnorm`-first True-Peak (`dBTP`)** 终验及全片单帧白闪/WebGL 瞬黑自动扫描（`Frame Glitch Audit`）与 `--report` JSON 归档）。
 - **全景 + 镜头交接对照 + 运动序列拼图 + HUD 审片与局部 2× 放大审片脚本**：[scripts/qa-stills-template.mjs](./scripts/qa-stills-template.mjs)（零外部 npm 依赖，纯 `node:zlib` 图像管线 + `--cut-pairs` 镜头交接叠加对照 + `--only-range` 核对画幅、源码、媒体、输入与 PNG 内容的增量缓存并输出 `qa_stills_report.json` + 单持久页面 `--check-order` 同帧顺序污染拦截 + `--stamp-hud` 烧录 `S# MM:SS.d R#` 审片角标 + 自动读取 `project_choices.json`）。
 - **一源多用时间码、真实数据/GeoJSON 导入、4 轨字幕与 NLE 交接工具**：[resources/TimelineSync.ts](./resources/TimelineSync.ts)（`parseSrt()`、`formatSrt()`、`exportSubtitleTracks()`、`exportShotSheetJson()`、`exportShotSheetCsv()`、`cuesToVoiceWindows()`、`sampleBeatBand()`、`getAspectSafeZone()`、`computeAffectedTimeRanges()`、`getActiveScene()`、`resolveEffectiveScenes()`、`parseCsvDataset()`、`validateDataSeries()`、`parseGeoJsonToSandbox()`、`buildDataDrivenCues()`、`parseTimecodeToSec()`、`locateFeedbackTimecode()`、`parseChoiceShorthand()`、`exportFcpxml19()`、`exportCmx3600Edl()` 与 `validateNleTimelineRoundTrip()`）。
 - **多文法动机化切境与光学光缝引擎**：[resources/CinemaTransitions.tsx](./resources/CinemaTransitions.tsx)（`<CinemaShot>` 按时间窗自动挂载/卸载省上下文 + 16 种切境文法（含 `reverse-iris` / `horizon-split` / `shutter-cut` / `ribbon-sweep` 星河丝带波峰绽放）+ 18 种无 Hook 光学接缝导演 `<CinemaTransitionDirector>`（含 `ribbon-stream` 流光））。
@@ -33,6 +35,8 @@ description: 通用纯代码 Remotion 视频全流程工程与质检规范（全
 - **五道门禁、导演分级路由与快修闭环清单**：[references/quality-gate-checklist.md](./references/quality-gate-checklist.md)（动工前同步扫读下方高危实战台账防重蹈覆辙）。
 - **插件一体化自验与经验沉淀闭环（双向自我进化）**：[references/experience-distillation.md](./references/experience-distillation.md) + [scripts/verify-plugin.mjs](./scripts/verify-plugin.mjs)（`L01`–`L14` 活台账**动工前必扫读防坑** + Gate 4 交付后按双落盘红线沉淀，并用 `verify-plugin.mjs --type-root <dir> --require-full` 一键实测入库）。
 
+- **多版本批量出片、可选百炼配音、工程搬家与剪映交付包（按需可选）**：[references/production-workflows.md](./references/production-workflows.md)（零外部依赖 CLI：[scripts/render-variants.mjs](./scripts/render-variants.mjs) 按 `variants.json` 批量渲染并结合 `--only-scenes`/`--patch-from` 安全复用未改镜头；[scripts/cinema-voice.mjs](./scripts/cinema-voice.mjs) 按需经用户逐次明确授权调用阿里云百炼做音色复刻、试听与多角色表演配音；[scripts/project-pack.mjs](./scripts/project-pack.mjs) 过滤敏感配置/依赖、扫描静态资源引用并校验打包迁移；[scripts/jianying-pack.mjs](./scripts/jianying-pack.mjs) 封装 `publish`/`edit` 通用媒体交付包，不冒充原生剪映草稿）。
+
 ## 0. 强制前置环节：高配能力调度 + 专项模板推荐 + 4–6+ 套样图必选（含独立光点风）
 
 **风格与配色由剧本生长，高配视听能力坚持「能用尽用」，候选样片打破死板 3 套局限。新建视频或重大视觉改版必须先完成以下拍板**：
@@ -52,15 +56,15 @@ description: 通用纯代码 Remotion 视频全流程工程与质检规范（全
 
 | 阶段 | AI 协作与沟通原则 | 工程落盘命令 / 动作 |
 |---|---|---|
-| **1. 接到需求** | 先回显简短**立项卡**（用途、受众、时长、画幅、现有素材），只追问会改变成片的缺项；字体、焦距与特效参数先给默认推荐；已答过的内容直接沿用。 | `init-project.mjs` + `qa-gate-runner.mjs manifest --project <dir>` |
-| **2. 分镜确认** | 每幕用**一句话**说清「观众看到什么、感受到什么」，再附运镜曲线、转场、星尘焦外与沙盘/真 3D/留白/动效看点（不主动推销静态底图）；主动确认独立署名尾屏。 | 真实数据先跑 `parseCsvDataset()` / `parseGeoJsonToSandbox()`，再锁定 `timeline.ts` |
+| **1. 接到需求** | 先回显简短**立项卡**（用途、受众、时长、画幅、现有素材），只追问会改变成片的缺项，并主动询问是否需要配音（无配音纯配乐 / 自有干声 / 可选内置阿里百炼 `cinema-voice.mjs` / 宿主其他语音工具，未经授权绝不调用云服务）；若用户选定百炼声音复刻，须按选角名单主动向用户索要每位配音成员的 `16 kHz+ / 5–60s` PCM WAV 参考干声（或已有 `voiceId`）与逐人授权，经 `check-cast` 1 对 1 预检及逐人试听后再批量合成；字体、焦距与特效参数先给默认推荐；已答过的内容直接沿用。 | `init-project.mjs` + `qa-gate-runner.mjs manifest --project <dir>` |
+| **2. 分镜确认** | 每幕用**一句话**说清「观众看到什么、感受到什么」，再附运镜曲线、转场、星尘焦外与沙盘/真 3D/留白/动效看点（不主动推销静态底图）；主动确认是否需要配音及配音来源、以及是否追加独立署名尾屏。 | 真实数据先跑 `parseCsvDataset()` / `parseGeoJsonToSandbox()`，再锁定 `timeline.ts` |
 | **3. 定调选样** | 输出 `4–6+` 套流派差异明显的候选与一句创作理由；支持「按推荐做」、`"B+C"` 混搭或「更克制」；仅当在意运动/声音差异时，才并排试映同一段 `4–6s` 动效对比。 | `qa-gate-runner.mjs choice apply "<expr>" --project <dir>` 写入 `project_choices.json` |
 | **4. 自然语言/时间码改稿** | 接收自然语言或时间码意见（如「`00:05` 眼神挺好，字幕提一点，第三幕再紧凑些」），不反问像素/缓动系数，直接映射 `subtitleBottomPx`/`durationScale`/`cameraPace`。 | `feedback --at <timecode> --note <text>` 保存批注版本，`feedback --replay <编号>` 回看当时的合成与候选（预览默认落盘 `out/.previews/` 零污染 `scratch/`）。用 `qa-stills-template.mjs --stamp-hud --only-range` 制作对照图 |
 | **5. 验收与二创交付** | 出示前后对照图与 `gate4` 真峰值结果；交付成片时按需附带 4 轨外挂字幕、`speaker/soundCue` 镜头表、分轨 WAV 与可二次剪辑工程。 | `render-segments` / `deliverables` / `export-nle` + `gate4 --report` |
 
 ### 0.3 分镜确认与核心关键帧 4–6+ 套跨流派样图必选
 
-1. **分镜与创意方案确认**：呈现分镜表——**明确标出每一幕的运镜曲线、转场文法、纯净微米星尘氛围与真 3D 舞台/沙盘/光点雕塑/动效看点**，如属红色微课或纪实类主动推荐内置成套模板，并主动询问是否追加独立署名尾屏（明确说明不计入正片时长要求）。
+1. **分镜与创意方案确认**：呈现分镜表——**明确标出每一幕的运镜曲线、转场文法、纯净微米星尘氛围与真 3D 舞台/沙盘/光点雕塑/动效看点**，如属红色微课或纪实类主动推荐内置成套模板，主动询问是否需要配音（兼容无配音纯配乐、自有录音干声、经确认调用内置阿里百炼 `cinema-voice.mjs` 或宿主其他语音工具，未经授权绝不调用云端；若选定百炼声音复刻，须按选角名单主动索要每位配音成员的 `16 kHz+ / 5–60s` PCM WAV 参考干声或已有 `voiceId` 与逐人授权，经 `check-cast` 1 对 1 预检及逐人试听后再批量合成）与是否追加独立署名尾屏（明确说明不计入正片时长要求）。
 2. **核心关键帧多套（建议 `4–6` 套，可更多）跨流派样图必选（含纯净微米星尘 vs 大圆焦外对照、写意↔拟真梯度与多套字体样图）**：
    - 同帧渲染 **`4–6` 套（或更多）真正拉开流派、色调与技术差距的候选样图**（建议覆盖：推荐「真 3D/微米星尘雕塑 + 纯净细星点（零大圆斑）」、按需 Three.js 真 3D 鎏金浮雕/三维水墨、3D 地形沙盘/空间视角、宣纸水墨层峦、极简亮底排版、赛博/体积光影、可选大圆斑浅景深风格等）；
    - 将**「真 3D/微米星尘雕塑 + 纯净细星点」**列为常驻重点推荐候选项（有人物或核心意象时优先标 `(Recommended)`，严禁在未获用户确认前默认套满大圆焦外圆斑）；
@@ -112,9 +116,9 @@ description: 通用纯代码 Remotion 视频全流程工程与质检规范（全
 按片长与复杂度自适应执行 [references/quality-gate-checklist.md](./references/quality-gate-checklist.md) 中的分级流程（≤ 30s 轻量快节奏，> 30s 全套审片）：
 1. **Gate 0 + 历史高危台账回读**：剧本自主路由（含红色/纪实微课成套模板主动推荐）+ 动工前快速扫读 [experience-distillation.md](./references/experience-distillation.md) 第 4 节高危台账 + 分镜对齐 + **核心帧 `4–6+` 套跨流派样图（单列推荐「微米星尘雕塑 + 纯净细星点」常驻选项，大圆焦外仅作可选对照）用户必选**（可用 `COMPARE_GROUPS` 自动排成多行宫格总览图辅助比选或混搭）；
 2. **Gate 1**：运行 `node qa-gate-runner.mjs gate1 --project <dir>` 自动完成 `tsc`、零源码拦截、`Math.random()`、隐私路径、条件化 WebGL2 循环及反向 `smoothstep`、**Font Integrity & OpenType `cmap` 缺字审计**与 **严格 SRT/WebVTT 时间轴守卫**；
-3. **Gate 2**：运行 `qa-stills-template.mjs`（可选 `--stamp-hud` 在右上角烧录 `S# MM:SS.d R#` 审片角标）产出关键帧全景（等比例适配防短片越界）+ 2× 局部放大（`crops`）+ **镜头交接对比卡（`--cut-pairs`）** + 运动序列拼图（`STRIPS`）+ 局部高光死白过曝量化 + `onBrowserLog` 报错拦截 + 可选 `--only-range` 绑定尺寸/哈希的可追溯缓存（生成 `qa_stills_report.json`）/ 单持久页面 `--check-order` 帧序污染拦截；必要时用 `node qa-gate-runner.mjs preview <CompId> --scene act-2 --project <dir>` 秒出严格裁剪到清单区间的局部 540p 动态小样，或用 `feedback --at <tc> --note "..."` 记录改稿意见；若发现局部瑕疵，走**缺陷定点快修闭环**；
-4. **Gate 3**：有音轨时完成 48kHz 立体声 / 磁盘 WAV 优先 `8×` 过采样真峰值（`dBTP`） / 静默覆盖核查，并用共享立体声联动限幅包络的 `export_audio_stems()` 导出可与 `reconstruct_master_from_stems()` `< 1e-4` 重混一致的分轨 WAV；
-5. **Gate 4**：成片落地后运行 `node qa-gate-runner.mjs gate4 out/<output>.mp4 --project <dir> --expected-frames <N> --report out/gate4_report.json`（**`loudnorm`-first True-Peak (`dBTP`) 主导判定** + 采样峰值兜底，叠加**单分片入缓存前及全片单帧白闪/WebGL 瞬黑扫描（`Frame Glitch Audit`）**，严禁高采样间峰或 `[UNVERIFIED]`/`NaN` 误放行），再跑 `deliverables` 导出 4 轨 SRT（`bilingual`/`primary`/`secondary`/`sdh`）+ `shot_sheet.json/.csv` 与 `export-nle` 导出 `FCPXML v1.9` + `CMX3600 EDL`，随后清理临时目录；
+3. **Gate 2**：运行 `qa-stills-template.mjs`（可选 `--stamp-hud` 在左上角烧录 `S# MM:SS.d R#` 审片角标）产出关键帧全景（等比例适配防短片越界）+ 2× 局部放大（`crops`）+ **镜头交接对比卡（`--cut-pairs`）** + 运动序列拼图（`STRIPS`）+ 局部高光死白过曝量化 + `onBrowserLog` 报错拦截 + 可选 `--only-range` 绑定尺寸/哈希的可追溯缓存（生成 `qa_stills_report.json`）/ 单持久页面 `--check-order` 帧序污染拦截；必要时用 `node qa-gate-runner.mjs preview <CompId> --scene act-2 --project <dir>` 秒出严格裁剪到清单区间的局部 540p 动态小样，或用 `feedback --at <tc> --note "..."` 记录改稿意见；若发现局部瑕疵，走**缺陷定点快修闭环**；
+4. **Gate 3**：有音轨时完成 48kHz 立体声 / 磁盘 WAV 优先 `8×` 过采样真峰值（`dBTP`） / 静默覆盖核查，并用共享立体声联动限幅包络的 `export_audio_stems()` 导出可与 `reconstruct_master_from_stems()` `<= 1e-3` 重混一致的分轨 WAV；
+5. **Gate 4**：成片落地后运行 `node qa-gate-runner.mjs gate4 out/<output>.mp4 --project <dir> --expected-frames <N> --report out/gate4_report.json`（**`loudnorm`-first True-Peak (`dBTP`) 主导判定** + 采样峰值兜底，叠加**单分片入缓存前及全片单帧白闪/WebGL 瞬黑扫描（`Frame Glitch Audit`）**，严禁高采样间峰或 `[UNVERIFIED]`/`NaN` 误放行），再跑 `deliverables` 导出 4 轨 SRT（`bilingual`/`primary`/`secondary`/`sdh`）+ `shot_sheet.json/.csv` 与 `export-nle` 导出 `FCPXML v1.9` + `CMX3600 EDL`（挂载音频分轨时默认静音视频内嵌音轨，需要保留时传 `--keep-video-audio`），随后清理临时目录；
 6. **Gate 4+（可选 · 双向经验沉淀反哺）**：若本片出现新踩坑根治经验或可跨项目复用的新组件/着色器/配方，按 [references/experience-distillation.md](./references/experience-distillation.md) 在交付末尾简明提案，经用户确认后执行双落盘（先固化进代码/动工必读指南，再同步索引）并用 `verify-plugin.mjs` 全量实测入库（无新发现则跳过）。
 
 ## 6. 跨平台 GPU 硬件加速渲染与终验闭环（Gate 4）

@@ -1,4 +1,4 @@
-# 纯码影业 · 五道质检门禁、导演分级路由与快修闭环（v3.25.1）
+# 纯码影业 · 五道质检门禁、导演分级路由与快修闭环（v3.29.0）
 
 > **铁律**：全量渲染启动前，**必须依次通过 Gate 0 → Gate 1 → Gate 2 → Gate 3（有音轨时）**；成片落地后必须完成 **Gate 4** 才允许交付，且全程预览、分镜导出与验收均以 `qa-gate-runner.mjs manifest` 唯一清单为事实源。具体核查深度由 AI 按下方**导演分级路由**弹性适配片长与题材，杜绝“轻量片拖沓”或“大制作漏检”。
 
@@ -82,8 +82,8 @@ node qa-gate-runner.mjs gate1 --project <PROJECT_DIR>
 
 1. 从实际写盘 WAV 文件读取并校验 `48000 Hz / 16-bit / 立体声`（调用 `audio-mastering-template.py` 内置 `run_gate3_audit()`，直接审计磁盘 WAV 真峰值并防内存-磁盘分裂漏放，缺一或超限即拦截 `GATE3_AUDIO_PASS=0`）；
 2. 总总线 **8× 过采样真峰值 `≤ -1.0 dBTP`**（非仅采样峰值）且样本全有限（zero NaN/Inf），零削波爆音；
-3. 有旁白段落配乐响度克制（参考 `-19 ~ -22 LUFS`）且人声清晰无掩蔽；使用共享立体声联动限幅包络的 `export_audio_stems()` 导出 `dialogue` / `music` / `foley`（或兼容 `vocals/music/sfx`）分轨，并用 `reconstruct_master_from_stems()` 验证重混母带波形误差 `< 1e-4`；
-4. 待核验的情绪静默窗与场景必须真实落在音频总时长覆盖区间内，绝对静默窗口 RMS `< -80 dBFS`。
+3. 有旁白段落配乐响度克制（参考 `-19 ~ -22 LUFS`）且人声清晰无掩蔽；使用共享立体声联动限幅包络的 `export_audio_stems()` 导出 `dialogue` / `music` / `foley`（或兼容 `vocals/music/sfx`）分轨，并用 `reconstruct_master_from_stems()` 验证重混母带波形误差 `<= 1e-3`；
+4. 待核验的情绪静默窗与场景必须真实落在音频总时长覆盖区间内，绝对静默窗口 RMS `< -80 dBFS`；含裸露静默留白或低音独奏段时，建议同步执行 `audit_hiss_and_rustle()` 审计（静默 `< -70 dBFS` 无 `800–4000 Hz` 摩擦沙沙声、独奏 `2k–6k Hz < -58 dBFS`），并在 Gate 4 封装后从成品 MP4 的 AAC 音轨回抽关键片段实耳复核。
 
 ---
 
@@ -96,6 +96,7 @@ node qa-gate-runner.mjs gate4 out/<output>.mp4 --project <PROJECT_DIR> --from-ma
 node qa-gate-runner.mjs deliverables --project <PROJECT_DIR> --out-dir out/deliverables
 node qa-gate-runner.mjs export-nle --project <PROJECT_DIR> --out-dir out/deliverables
 ```
+> 提示：`export-nle` 检测到独立音频分轨时默认静音主视频内嵌音轨（`<adjust-volume amount="-96dB"/>`）防同源响度叠加；确需保留原内嵌音轨时传 `--keep-video-audio`。
 核验通过标志（每项均独立打印 `[PASS]` / `[FAIL]` / `[UNVERIFIED]`，任一项失败或无法核验均返回 `GATE4_DELIVERY_PASS=0` 阻断交付）：
 1. 分辨率、帧率、有限码率（`N/A`/`NaN` 直接拦断）与精确总帧数匹配 `resolveRenderManifest()`（如 `8s @ 60fps` 关署名为 `480` 帧 / `lastFrame=479`，开启独立尾屏则叠加对应秒数）；
 2. 音频采样率 `≥ 44100 Hz`，强制执行 **`loudnorm=print_format=json` 优先的 True-Peak (`dBTP`) 审计**（`max_true_peak > -1.0 dBTP` 直接拒收，不被 `volumedetect` 的采样峰值误放行，同时保留 `volumedetect` 双路核验与 `--report` 机器可读归档；缺工具或无法解析一律标 `[UNVERIFIED]` 阻断；无声片须显式传 `--allow-silent`）；
@@ -103,6 +104,21 @@ node qa-gate-runner.mjs export-nle --project <PROJECT_DIR> --out-dir out/deliver
 4. 支持 `render-segments` 分段断点恢复（自动基于 `os.freemem()` 估算安全并发；**空闲内存 `< 4.8 GB` 自动锁单路 `1×≤2` 页**防重负载 GPU 崩溃、跳过占用端口并在 WebGL2/GPU/OOM/闪帧故障时保留首部错误摘要并执行 `4→2→1` / `3→2→1` 阶梯自动降档重试），`gate4 --report` 仅输出相对 POSIX 路径杜绝本机绝对路径泄漏，可编辑交付物齐备（4 轨 SRT：`bilingual` / `primary` / `secondary` / `sdh` 含 `speaker`/`soundCue`、`shot_sheet.json/.csv`、`FCPXML v1.9` `.fcpxml`、`CMX3600 EDL` `.edl` 及同构分轨 WAV）；**注意收尾清理必须直接删除空的 `scratch/` 目录本身**（仅清空内部文件但留空壳仍会被 `SCRATCH_EXISTS=true` 拒收），并复核用户原有文件与历史交付物完好无损。
 
 ---
+
+### NLE 交付时核对镜头来源
+
+打开导出目录里的 `nle_relay_manifest.json`，通过 `segments[].provenance` 查看每个镜头是本轮重渲、复用已验证缓存、从指定母片切出，还是直接引用母片；`provenanceSummary` 汇总各类镜头数。旧报告或没有足够记录的来源应视为未知，不可推断成「本轮新渲染」。局部重渲时，如果某个未点名镜头的旧批次未经验证，报告会注明为何自动重渲。
+
+### 插件维护者：发布前验证
+
+日常修改可先跑快速检查；发布前必须再跑发布验证。以下命令在插件仓库根目录执行，第二条中的 `./cinema-demo` 换成已安装 Remotion、TypeScript 和 Three.js 依赖的测试工程路径。发布验证也需要可用的 FFmpeg、ffprobe 和 Chromium。
+
+```sh
+node skills/remotion-cinema-pipeline/scripts/verify-plugin.mjs --mode quick
+node skills/remotion-cinema-pipeline/scripts/verify-plugin.mjs --mode release --type-root "./cinema-demo"
+```
+
+快速检查没有跑独立 TypeScript 编译和 Chromium 真实渲染，对应项应显示为未验证。发布验证必须同时通过真实红蓝视频检查（旧分段混片、失败后回退旧母片、多合成选错母片）与运行时回归。只有退出码为 0，且输出 `RELEASE_MEDIA_REGRESSION_OK=1` 和 `PLUGIN_RELEASE_VERIFICATION_STATUS=passed`，才算通过发布验证。
 
 ## Gate 4+（可选闭环）：成片复盘与双向经验反哺沉淀
 

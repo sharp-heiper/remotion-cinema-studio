@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useRef } from 'react';
-import { AbsoluteFill, useCurrentFrame, useVideoConfig } from 'remotion';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { AbsoluteFill, cancelRender, continueRender, delayRender, useCurrentFrame, useVideoConfig } from 'remotion';
 
 export type TerrainVec3 = readonly [number, number, number];
 
@@ -10,10 +10,13 @@ export interface TerrainCameraInput {
   up?: TerrainVec3;
   fov?: number;
   roll?: number;
-  /** 可选物理对焦距离（>0 时标牌随离焦程度平滑虚化，与 ParticleSculptureCanvas 保持一致） */
+  upPreRolled?: boolean;
+  /** 可选物理对焦距离（>0 时标牌与地形纹理随离焦程度平滑虚化，与 ParticleSculptureCanvas 保持一致） */
   focusDistance?: number;
-  /** 可选标牌景深虚化系数（默认 0.65） */
+  /** 可选标牌与地形景深虚化系数（默认 0.65） */
   aperture?: number;
+  /** 可选光学散焦覆盖（0..1，直接承接 CinemaCameraRig.evaluateCameraRig 的 defocus 输出） */
+  defocus?: number;
 }
 
 export interface TerrainPointLight {
@@ -280,6 +283,9 @@ uniform vec3 u_lightPos;
 uniform vec3 u_lightCol;
 uniform float u_lightInt;
 uniform float u_lightRad;
+uniform float u_focusDist;
+uniform float u_aperture;
+uniform float u_defocus;
 
 float hash21(vec2 p) {
   p = fract(p * vec2(234.34, 435.345));
@@ -360,8 +366,13 @@ void main() {
   if (!usedHint) {
     float ay = abs(fwd.y);
     float tPole = smoothstep(0.85, 0.995, ay);
-    float poleZ = fwd.y <= 0.0 ? -1.0 : 1.0;
-    vec3 worldUp = normalize(vec3(0.0, 1.0 - tPole, poleZ * tPole));
+    float hMax = max(abs(fwd.x), abs(fwd.z));
+    float poleSign = fwd.y <= 0.0 ? 1.0 : -1.0;
+    vec2 hDir = hMax > 1e-12 ? normalize(fwd.xz / hMax) : vec2(0.0, fwd.y <= 0.0 ? -1.0 : 1.0);
+    vec3 poleDir = hMax > 1e-12
+      ? vec3(poleSign * hDir.x, 0.0, poleSign * hDir.y)
+      : vec3(0.0, 0.0, fwd.y <= 0.0 ? -1.0 : 1.0);
+    vec3 worldUp = normalize(vec3(poleDir.x * tPole, 1.0 - tPole, poleDir.z * tPole));
     vec3 rc = cross(fwd, worldUp);
     if (dot(rc, rc) < 1e-6) rc = vec3(1.0, 0.0, 0.0);
     right0 = normalize(rc);
@@ -423,13 +434,19 @@ void main() {
       surf -= vec3(0.06) * rim;
     }
 
+    float coc = clamp(
+      (u_focusDist > 0.01 ? abs(t - u_focusDist) * u_aperture * 0.22 : 0.0) + u_defocus * 0.85,
+      0.0,
+      1.0
+    );
+
     // fwidth 抗锯齿等高线
     if (u_contourDensity > 0.5) {
       float ch = h * u_contourDensity;
       float cDist = abs(fract(ch - 0.5) - 0.5) / max(0.001, fwidth(ch));
-      float cLine = 1.0 - smoothstep(0.75, 1.65, cDist);
-      float major = 1.0 - smoothstep(0.75, 1.65, abs(fract(ch * 0.25 - 0.5) - 0.5) / max(0.001, fwidth(ch * 0.25)));
-      float cMix = clamp(cLine * 0.34 + major * 0.42, 0.0, 0.78);
+      float cLine = 1.0 - smoothstep(0.75, 1.65 + coc * 1.4, cDist);
+      float major = 1.0 - smoothstep(0.75, 1.65 + coc * 1.4, abs(fract(ch * 0.25 - 0.5) - 0.5) / max(0.001, fwidth(ch * 0.25)));
+      float cMix = clamp((cLine * 0.34 + major * 0.42) * (1.0 - coc * 0.72), 0.0, 0.78);
       surf = mix(surf, u_contourCol, cMix);
     }
 
@@ -437,8 +454,8 @@ void main() {
     if (u_gridStrength > 0.01) {
       vec2 gp = pos.xz * 2.4;
       vec2 gd = abs(fract(gp - 0.5) - 0.5) / max(vec2(0.001), fwidth(gp));
-      float gLine = 1.0 - smoothstep(0.7, 1.5, min(gd.x, gd.y));
-      surf = mix(surf, u_gridCol, gLine * u_gridStrength * 0.45);
+      float gLine = 1.0 - smoothstep(0.7, 1.5 + coc * 1.3, min(gd.x, gd.y));
+      surf = mix(surf, u_gridCol, gLine * u_gridStrength * 0.45 * (1.0 - coc * 0.75));
     }
 
     // 动态演进贴地路线
@@ -457,12 +474,12 @@ void main() {
     if (u_lightInt > 0.001) {
       float lDist = length(pos - u_lightPos);
       float lAtt = exp(-lDist / max(0.08, u_lightRad));
-      float lDot = clamp(dot(nrm, normalize(u_lightPos - pos)), 0.0, 1.0);
+      float lDot = clamp(dot(nrm, (u_lightPos - pos) / max(lDist, 1e-5)), 0.0, 1.0);
       surf += u_lightCol * lAtt * u_lightInt * (0.28 + 0.72 * lDot);
     }
 
-    // 大气距离雾自然融向地平线
-    float fog = smoothstep(4.2, 12.2, t);
+    // 大气距离雾与光学移焦柔化自然融向地平线
+    float fog = clamp(smoothstep(4.2, 12.2, t) + coc * 0.28, 0.0, 1.0);
     col = mix(surf, u_skyHorizon, fog);
   }
 
@@ -499,14 +516,71 @@ function compileTerrainProgram(gl: WebGL2RenderingContext): WebGLProgram {
   return prog;
 }
 
-export type TerrainResolvedCamera = Omit<Required<TerrainCameraInput>, 'up'> & {
+export type TerrainResolvedCamera = Omit<Required<TerrainCameraInput>, 'up' | 'upPreRolled'> & {
   up?: TerrainVec3;
+  upPreRolled?: boolean;
 };
 
 function norm3TS(x: number, y: number, z: number, fallback: TerrainVec3 = [0, 0, -1]): [number, number, number] {
   const len = Math.hypot(x, y, z);
   if (len <= 1e-7) return [fallback[0], fallback[1], fallback[2]];
   return [x / len, y / len, z / len];
+}
+
+function computeTerrainDefaultUnrolledTS(fwd: TerrainVec3): {
+  right0: [number, number, number];
+  up0: [number, number, number];
+} {
+  const ay = Math.abs(fwd[1]);
+  const t = Math.max(0, Math.min(1, (ay - 0.85) / 0.145));
+  const tPole = t * t * (3 - 2 * t);
+  const hMax = Math.max(Math.abs(fwd[0]), Math.abs(fwd[2]));
+  const hLen = Math.hypot(fwd[0], fwd[2]);
+  const poleSign = fwd[1] <= 0 ? 1 : -1;
+  const poleX = hMax > 1e-12 ? poleSign * (fwd[0] / hLen) : 0;
+  const poleZ = hMax > 1e-12 ? poleSign * (fwd[2] / hLen) : (fwd[1] <= 0 ? -1 : 1);
+  const wu = norm3TS(poleX * tPole, 1 - tPole, poleZ * tPole, [0, 1, 0]);
+  let rx0 = fwd[1] * wu[2] - fwd[2] * wu[1];
+  let ry0 = fwd[2] * wu[0] - fwd[0] * wu[2];
+  let rz0 = fwd[0] * wu[1] - fwd[1] * wu[0];
+  if (rx0 * rx0 + ry0 * ry0 + rz0 * rz0 < 1e-6) {
+    rx0 = 1;
+    ry0 = 0;
+    rz0 = 0;
+  }
+  const right0 = norm3TS(rx0, ry0, rz0, [1, 0, 0]);
+  const up0 = norm3TS(
+    right0[1] * fwd[2] - right0[2] * fwd[1],
+    right0[2] * fwd[0] - right0[0] * fwd[2],
+    right0[0] * fwd[1] - right0[1] * fwd[0],
+    [0, 1, 0]
+  );
+  return { right0, up0 };
+}
+
+function isTerrainCameraUpPreRolled(cam: TerrainCameraInput): boolean {
+  if (cam.upPreRolled === true) return true;
+  if (cam.upPreRolled === false) return false;
+  if ((cam.up as { __cinemaRigPreRolled?: boolean } | undefined)?.__cinemaRigPreRolled === true) return true;
+  const rawRoll = cam.roll ?? 0;
+  if (!cam.up || !Number.isFinite(rawRoll) || Math.abs(rawRoll) <= 1e-7) return false;
+  const fwd = norm3TS(cam.target[0] - cam.pos[0], cam.target[1] - cam.pos[1], cam.target[2] - cam.pos[2], [0, 0, -1]);
+  const d = cam.up[0] * fwd[0] + cam.up[1] * fwd[1] + cam.up[2] * fwd[2];
+  const ux = cam.up[0] - fwd[0] * d;
+  const uy = cam.up[1] - fwd[1] * d;
+  const uz = cam.up[2] - fwd[2] * d;
+  if (Math.hypot(ux, uy, uz) <= 1e-5) return false;
+  const uNorm = norm3TS(ux, uy, uz, [0, 1, 0]);
+  const def = computeTerrainDefaultUnrolledTS(fwd);
+  const cr = Math.cos(rawRoll);
+  const sr = Math.sin(rawRoll);
+  const preUpX = -def.right0[0] * sr + def.up0[0] * cr;
+  const preUpY = -def.right0[1] * sr + def.up0[1] * cr;
+  const preUpZ = -def.right0[2] * sr + def.up0[2] * cr;
+  const diff = Math.hypot(uNorm[0] - preUpX, uNorm[1] - preUpY, uNorm[2] - preUpZ);
+  const angMod = Math.abs((((rawRoll + Math.PI) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2) - Math.PI);
+  const tol = Math.min(1e-4, Math.max(1e-7, angMod * 0.05));
+  return diff <= tol;
 }
 
 function computeTerrainBasisTS(cam: TerrainCameraInput): {
@@ -542,30 +616,12 @@ function computeTerrainBasisTS(cam: TerrainCameraInput): {
   }
 
   if (!right0 || !up0) {
-    const ay = Math.abs(fwd[1]);
-    const t = Math.max(0, Math.min(1, (ay - 0.85) / 0.145));
-    const tPole = t * t * (3 - 2 * t);
-    const poleZ = fwd[1] <= 0 ? -1 : 1;
-    const wu = norm3TS(0, 1 - tPole, poleZ * tPole, [0, 1, 0]);
-    let rx0 = fwd[1] * wu[2] - fwd[2] * wu[1];
-    let ry0 = fwd[2] * wu[0] - fwd[0] * wu[2];
-    let rz0 = fwd[0] * wu[1] - fwd[1] * wu[0];
-    if (rx0 * rx0 + ry0 * ry0 + rz0 * rz0 < 1e-6) {
-      rx0 = 1;
-      ry0 = 0;
-      rz0 = 0;
-    }
-    right0 = norm3TS(rx0, ry0, rz0);
-    up0 = norm3TS(
-      right0[1] * fwd[2] - right0[2] * fwd[1],
-      right0[2] * fwd[0] - right0[0] * fwd[2],
-      right0[0] * fwd[1] - right0[1] * fwd[0]
-    );
+    const def = computeTerrainDefaultUnrolledTS(fwd);
+    right0 = def.right0;
+    up0 = def.up0;
   }
 
-  const isPreRolled = Boolean(
-    (cam.up as { __cinemaRigPreRolled?: boolean } | undefined)?.__cinemaRigPreRolled
-  );
+  const isPreRolled = usedHint ? isTerrainCameraUpPreRolled(cam) : false;
   const roll = usedHint && isPreRolled ? 0 : (cam.roll ?? 0);
   const cr = Math.cos(roll);
   const sr = Math.sin(roll);
@@ -678,32 +734,98 @@ export const TerrainSandboxCanvas: React.FC<TerrainSandboxCanvasProps> = ({
       up: camera?.up,
       fov: camera?.fov ?? 1.85,
       roll: camera?.roll ?? 0,
+      upPreRolled: camera?.upPreRolled,
       focusDistance: camera?.focusDistance ?? 0,
       aperture: camera?.aperture ?? 0.65,
+      defocus: camera?.defocus ?? 0,
     }),
     [camera, sec]
   );
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [contextEpoch, setContextEpoch] = useState(0);
+  const contextLostRef = useRef(false);
+  const disposingRef = useRef(false);
+  const pendingRestoreHandleRef = useRef<number | null>(null);
+  const restoreTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const glRef = useRef<{
     gl: WebGL2RenderingContext;
-    canvas: HTMLCanvasElement;
-    onLost: (e: Event) => void;
     prog: WebGLProgram;
     vao: WebGLVertexArrayObject | null;
     vbo: WebGLBuffer | null;
   } | null>(null);
 
+  const releasePendingRestore = () => {
+    if (restoreTimerRef.current !== null) {
+      clearTimeout(restoreTimerRef.current);
+      restoreTimerRef.current = null;
+    }
+    const h = pendingRestoreHandleRef.current;
+    if (h !== null) {
+      pendingRestoreHandleRef.current = null;
+      continueRender(h);
+    }
+  };
+
+  const triggerContextAwait = (reason: string) => {
+    contextLostRef.current = true;
+    if (pendingRestoreHandleRef.current === null) {
+      pendingRestoreHandleRef.current = delayRender(reason);
+    }
+    if (restoreTimerRef.current === null) {
+      restoreTimerRef.current = setTimeout(() => {
+        restoreTimerRef.current = null;
+        try {
+          cancelRender(new Error(`${reason} timed out after 8000ms.`));
+        } catch {
+          // cancelRender throws intentionally after recording failure
+        }
+        releasePendingRestore();
+      }, 8000);
+    }
+  };
+
   useEffect(() => {
+    disposingRef.current = false;
+    const canvas = canvasRef.current;
+    if (!canvas) return undefined;
+    const onLost = (e: Event) => {
+      if (disposingRef.current) return;
+      e.preventDefault();
+      glRef.current = null;
+      console.warn('TerrainSandboxCanvas: WebGL2 context lost, awaiting restore...');
+      triggerContextAwait('TerrainSandboxCanvas waiting for WebGL2 context restore');
+    };
+    const onRestored = () => {
+      if (disposingRef.current) return;
+      if (restoreTimerRef.current !== null) {
+        clearTimeout(restoreTimerRef.current);
+        restoreTimerRef.current = null;
+      }
+      contextLostRef.current = false;
+      glRef.current = null;
+      setContextEpoch((v) => v + 1);
+    };
+    canvas.addEventListener('webglcontextlost', onLost);
+    canvas.addEventListener('webglcontextrestored', onRestored);
     return () => {
+      disposingRef.current = true;
+      canvas.removeEventListener('webglcontextlost', onLost);
+      canvas.removeEventListener('webglcontextrestored', onRestored);
+      releasePendingRestore();
       const st = glRef.current;
       if (!st) return;
-      st.canvas.removeEventListener('webglcontextlost', st.onLost);
-      st.gl.deleteProgram(st.prog);
-      if (st.vao) st.gl.deleteVertexArray(st.vao);
-      if (st.vbo) st.gl.deleteBuffer(st.vbo);
-      if (!st.canvas.isConnected) {
-        st.gl.getExtension('WEBGL_lose_context')?.loseContext();
+      try {
+        if (!st.gl.isContextLost()) {
+          st.gl.deleteProgram(st.prog);
+          if (st.vao) st.gl.deleteVertexArray(st.vao);
+          if (st.vbo) st.gl.deleteBuffer(st.vbo);
+          if (!canvas.isConnected) {
+            st.gl.getExtension('WEBGL_lose_context')?.loseContext();
+          }
+        }
+      } catch {
+        // Ignore cleanup errors when context is already lost
       }
       glRef.current = null;
     };
@@ -711,8 +833,18 @@ export const TerrainSandboxCanvas: React.FC<TerrainSandboxCanvasProps> = ({
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
+    if (!canvas) return undefined;
+
+    const waitForContextRestore = (reason: string) => {
+      triggerContextAwait(reason);
+      return undefined;
+    };
+
     let st = glRef.current;
+    if (st && (st.gl.isContextLost() || contextLostRef.current)) {
+      glRef.current = null;
+      st = null;
+    }
     if (!st) {
       const gl = canvas.getContext('webgl2', {
         alpha: false,
@@ -720,16 +852,9 @@ export const TerrainSandboxCanvas: React.FC<TerrainSandboxCanvasProps> = ({
         preserveDrawingBuffer: true,
         powerPreference: 'high-performance',
       });
-      if (!gl) {
-        console.error('TerrainSandboxCanvas: failed to acquire WebGL2 rendering context.');
-        return;
+      if (!gl || gl.isContextLost() || contextLostRef.current) {
+        return waitForContextRestore('TerrainSandboxCanvas waiting for WebGL2 context restore');
       }
-      const onLost = (e: Event) => {
-        e.preventDefault();
-        console.error('TerrainSandboxCanvas: WebGL2 context lost.');
-        glRef.current = null;
-      };
-      canvas.addEventListener('webglcontextlost', onLost);
       const prog = compileTerrainProgram(gl);
       const vao = gl.createVertexArray();
       const vbo = gl.createBuffer();
@@ -738,7 +863,7 @@ export const TerrainSandboxCanvas: React.FC<TerrainSandboxCanvasProps> = ({
       gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]), gl.STATIC_DRAW);
       gl.enableVertexAttribArray(0);
       gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-      st = { gl, canvas, onLost, prog, vao, vbo };
+      st = { gl, prog, vao, vbo };
       glRef.current = st;
     }
 
@@ -754,9 +879,7 @@ export const TerrainSandboxCanvas: React.FC<TerrainSandboxCanvasProps> = ({
     gl.uniform3f(gl.getUniformLocation(prog, 'u_camPos'), cam.pos[0], cam.pos[1], cam.pos[2]);
     gl.uniform3f(gl.getUniformLocation(prog, 'u_camTarget'), cam.target[0], cam.target[1], cam.target[2]);
     const camUp = cam.up;
-    const isPreRolled = Boolean(
-      (camUp as { __cinemaRigPreRolled?: boolean } | undefined)?.__cinemaRigPreRolled
-    );
+    const isPreRolled = isTerrainCameraUpPreRolled(cam);
     gl.uniform3f(
       gl.getUniformLocation(prog, 'u_camUp'),
       camUp ? camUp[0] : 0,
@@ -824,9 +947,23 @@ export const TerrainSandboxCanvas: React.FC<TerrainSandboxCanvasProps> = ({
     gl.uniform3f(gl.getUniformLocation(prog, 'u_lightCol'), lc[0], lc[1], lc[2]);
     gl.uniform1f(gl.getUniformLocation(prog, 'u_lightInt'), pointLight?.intensity ?? 0);
     gl.uniform1f(gl.getUniformLocation(prog, 'u_lightRad'), pointLight?.radius ?? 0.9);
+    gl.uniform1f(gl.getUniformLocation(prog, 'u_focusDist'), cam.focusDistance);
+    gl.uniform1f(gl.getUniformLocation(prog, 'u_aperture'), cam.aperture);
+    gl.uniform1f(gl.getUniformLocation(prog, 'u_defocus'), cam.defocus);
 
     gl.drawArrays(gl.TRIANGLES, 0, 6);
-  }, [peaks, routes, cam, pal, undulation, contourDensity, gridStrength, pointLight, sec, renderW, renderH]);
+    gl.flush();
+    if (gl.isContextLost() || contextLostRef.current) {
+      glRef.current = null;
+      contextLostRef.current = true;
+      return waitForContextRestore('TerrainSandboxCanvas lost WebGL2 context mid-frame');
+    }
+    if (pendingRestoreHandleRef.current !== null) {
+      gl.finish();
+      releasePendingRestore();
+    }
+    return undefined;
+  }, [peaks, routes, cam, pal, undulation, contourDensity, gridStrength, pointLight, sec, renderW, renderH, contextEpoch]);
 
   const resScale = Math.min(renderW / 1920, renderH / 1080);
 
@@ -854,13 +991,16 @@ export const TerrainSandboxCanvas: React.FC<TerrainSandboxCanvasProps> = ({
               : computePinVisibility([pin.x, (baseY + topY) * 0.5, pin.z], cam.pos, peaks, undulation);
             const pOp = pOpBase * visFactor;
             let pinBlurPx = 0;
-            if (camera?.focusDistance && camera.focusDistance > 0.01) {
+            if (cam.focusDistance > 0.01) {
               const { fwd } = computeTerrainBasisTS(cam);
               const dFocus =
                 (pin.x - cam.pos[0]) * fwd[0] +
                 ((baseY + topY) * 0.5 - cam.pos[1]) * fwd[1] +
                 (pin.z - cam.pos[2]) * fwd[2];
-              pinBlurPx = Math.min(4.2, Math.abs(dFocus - camera.focusDistance) * (camera.aperture ?? 0.65) * 1.4);
+              pinBlurPx += Math.min(4.2, Math.abs(dFocus - cam.focusDistance) * cam.aperture * 1.4);
+            }
+            if (cam.defocus > 0.005) {
+              pinBlurPx = Math.min(4.8, pinBlurPx + cam.defocus * 3.6);
             }
             const accent = pin.color ?? pal.pinAccent;
 

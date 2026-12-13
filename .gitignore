@@ -23,6 +23,11 @@ pnpm-debug.log*
 *.local
 *.local.*
 
+# Python bytecode & local workspace tooling metadata
+__pycache__/
+*.py[cod]
+.mimosa/
+
 # Temporary QA, scratch & rendered media outputs
 scratch/
 qa_stills/

@@ -89,6 +89,10 @@ float ridgeFbm(vec2 p) {
   return v;
 }
 
+float sq(float x) {
+  return x * x;
+}
+
 vec3 filmGrade(vec3 col, vec2 uv) {
   col = max(col, vec3(0.0));
   if (u_skipFilmGrade == 1) {
@@ -146,7 +150,7 @@ void main() {
 
   float slopeX = p.x - (0.38 - uv.y) * angle + u_lightX * 0.04 + camParallaxShift(0.16, 0.0).x;
   float beamSpread = 0.11 + (1.0 - uv.y) * 0.26;
-  float mainShaft = exp(-pow(slopeX / beamSpread, 2.0)) * smoothstep(0.04, 0.96, uv.y);
+  float mainShaft = exp(-sq(slopeX / beamSpread)) * smoothstep(0.04, 0.96, uv.y);
   float rayCoord = slopeX * 14.0 / (0.55 + (1.0 - uv.y) * 0.95);
   float rayStreaks = 0.62 + 0.38 * sin(rayCoord * 2.1 + 0.6) * cos(rayCoord * 0.95 - 0.4);
   float shaftMist = 0.68 + 0.32 * fbm4(vec2(p.x * 3.4 - u_time * 0.045, p.y * 2.4 - u_time * 0.035));
@@ -259,8 +263,8 @@ void main() {
     float persp = 1.0 / (0.04 + (horiz - uv.y));
     float rip = fbm4(vec2((uv.x + cShift.x * 0.75) * 16.0 + u_time * spd * 0.5, persp * 1.4 - u_time * spd));
     vec3 wCol = mix(skyColTop * 0.65, skyColTop * 2.8, rip);
-    float lightPath = exp(-pow((uv.x - lightPos.x + (rip - 0.5) * 0.06) / (0.028 + (horiz - uv.y) * 0.18), 2.0));
-    wCol += glowCol * lightPath * (0.35 + 0.65 * pow(rip, 2.0)) * 0.62;
+    float lightPath = exp(-sq((uv.x - lightPos.x + (rip - 0.5) * 0.06) / (0.028 + (horiz - uv.y) * 0.18)));
+    wCol += glowCol * lightPath * (0.35 + 0.65 * sq(rip)) * 0.62;
     col = wCol;
   }
 
@@ -289,7 +293,7 @@ void main() {
  * 可选 Uniforms: u_swoop (0..1), 共享 3D 机位 (cameraToShaderUniforms), u_skyTint (vec3), u_sunTint (vec3)
  */
 export const VOLUMETRIC_CLOUD_SEA_SHADER = `${PRESET_COMMON_GLSL}
-#define ZERO (min(int(u_time), 0))
+#define ZERO (min(int(u_res.x), 0))
 
 uniform float u_swoop;
 uniform vec3 u_skyTint;
@@ -317,7 +321,7 @@ void main() {
   float hiCloud = fbm4(vec2((uv.x + cShift.x * 0.5) * 2.4 - u_time * 0.025, uv.y * 3.4));
   skyCol = mix(skyCol, skyTone * 1.55, smoothstep(0.46, 0.85, hiCloud) * smoothstep(0.42, 0.95, uv.y) * 0.40);
 
-  float zenithBeam = exp(-pow((p.x + cShift.x * 0.3 + (0.45 - uv.y) * 0.36) / (0.18 + (1.0 - uv.y) * 0.28), 2.0)) * smoothstep(0.10, 0.98, uv.y);
+  float zenithBeam = exp(-sq((p.x + cShift.x * 0.3 + (0.45 - uv.y) * 0.36) / (0.18 + (1.0 - uv.y) * 0.28))) * smoothstep(0.10, 0.98, uv.y);
   skyCol += sunTone * zenithBeam * 0.24;
 
   vec3 col = skyCol;
@@ -439,7 +443,7 @@ void main() {
 
   vec3 col = mix(primaryCol * 0.32, primaryCol * 1.15, diff * 0.88 + 0.12) * weave;
   col += hiCol * spec * 0.34;
-  float ray = exp(-pow((uv.x * 0.85 - uv.y * 0.55 - 0.12 + sin(t * 0.15) * 0.08) / 0.26, 2.0));
+  float ray = exp(-sq((uv.x * 0.85 - uv.y * 0.55 - 0.12 + sin(t * 0.15) * 0.08) / 0.26));
   col += hiCol * ray * 0.16;
 
   fragColor = vec4(filmGrade(col, v_uv), 1.0);
@@ -475,7 +479,7 @@ void main() {
 
   // 1. 深邃夜空、城市暖光穹顶与连绵远山剪影（远景底座自然溶入谷雾防硬边）
   vec3 skyCol = mix(skyDeep * 2.15, skyDeep * 0.72, smoothstep(horiz, 1.0, uv.y));
-  float dome = exp(-pow((uv.x - 0.50 + cShift.x * 0.25) / 0.42, 2.0)) * exp(-max(0.0, uv.y - horiz) * 7.8);
+  float dome = exp(-sq((uv.x - 0.50 + cShift.x * 0.25) / 0.42)) * exp(-max(0.0, uv.y - horiz) * 7.8);
   skyCol += lightWarm * dome * 0.18 * glowAmp;
 
   float ridgeFar = horiz + 0.045 + ridgeFbm(vec2((uv.x + cShift.x * 0.42) * 2.6 + 0.9, 1.2)) * 0.115;
@@ -535,7 +539,7 @@ void main() {
               float luvX = 0.5 - camPanX + wp.x / max(0.25, wp.y * 0.42);
               float distIso = length((uv - vec2(luvX, luvY)) * vec2(aspect, 1.0));
               float dotRad = mix(0.0014, 0.0044, clamp(ld * 2.2, 0.0, 1.0)) * (0.72 + 0.56 * h3);
-              float core = exp(-pow(distIso / max(0.00055, dotRad), 2.0));
+              float core = exp(-sq(distIso / max(0.00055, dotRad)));
               float halo = exp(-distIso / max(0.0016, dotRad * 3.1)) * 0.24;
               float twinkle = 0.78 + 0.22 * sin(u_time * (1.8 + h2 * 2.8) + h1 * 6.2831);
               vec3 lc = mix(lightWarm, lightCool, step(0.84, h3) * 0.72);
@@ -604,7 +608,7 @@ void main() {
   // 斜贯深谷的寂静丁达尔天光（营造苍茫纵深天光！）
   vec2 dRay = (uv - sunPos) * vec2(aspect, 1.0);
   float rayAxis = dRay.x + dRay.y * 0.45;
-  float beam = exp(-pow(rayAxis / 0.32, 2.0)) * smoothstep(0.05, 0.88, uv.y);
+  float beam = exp(-sq(rayAxis / 0.32)) * smoothstep(0.05, 0.88, uv.y);
   float streaks = 0.60 + 0.40 * sin(rayAxis * 22.0 + 0.4) * cos(rayAxis * 11.0);
   col += vec3(0.98, 0.90, 0.76) * beam * streaks * 0.24;
 
@@ -621,7 +625,7 @@ void main() {
 
     // 峡谷间滚滚流淌的银白云瀑
     float mistH = ridgeH - 0.04;
-    float mistBand = exp(-pow((uv.y - mistH) / (0.095 - du * 0.015), 2.0));
+    float mistBand = exp(-sq((uv.y - mistH) / (0.095 - du * 0.015)));
     float mistBillow = fbm4(vec2(uv.x * 3.4 - u_time * (0.032 + fl * 0.010), uv.y * 6.5 + fl * 2.1));
     vec3 mistCol = mix(vec3(0.58, 0.64, 0.70), vec3(0.88, 0.84, 0.76), exp(-sDist * 2.0) * 0.55);
     col = mix(col, mistCol, mistBand * smoothstep(0.24, 0.78, mistBillow) * (0.58 - du * 0.08));
@@ -685,7 +689,7 @@ void main() {
   // 炽烈 HDR 白金朝阳核心 + 漫射体积丁达尔神光柱
   vec2 toSun = (uv - sunPos) * vec2(aspect, 1.0);
   float sDist = length(toSun);
-  float sAng = atan(toSun.y, toSun.x);
+  float sAng = sDist > 1e-5 ? atan(toSun.y, toSun.x) : 0.0;
   float rays = pow(0.5 + 0.5 * sin(sAng * 14.0 + fbm4(vec2(sAng * 3.0, u_time * 0.07)) * 3.2), 2.4);
   col += vec3(1.0, 0.86, 0.50) * exp(-sDist * 2.15) * (0.48 + 0.34 * rays);
   col += vec3(1.08, 1.02, 0.90) * (1.0 - smoothstep(0.032, 0.056, sDist)) * 1.35;
@@ -701,7 +705,7 @@ void main() {
   for (int i = 0; i < 5; i++) {
     float fi = float(i);
     float baseY = 0.62 - fi * 0.066;
-    float basinDip = exp(-pow((uv.x - 0.54) / 0.35, 2.0)) * (0.04 + fi * 0.025) * (0.45 + 0.55 * vm);
+    float basinDip = exp(-sq((uv.x - 0.54) / 0.35)) * (0.04 + fi * 0.025) * (0.45 + 0.55 * vm);
     float px = uv.x * (1.82 + fi * 0.42) + u_pan * (0.20 + fi * 0.24) + fi * 2.4;
     float mtnShape = ridgeFbm(vec2(px, 1.2 + fi * 1.5)) * (0.18 - fi * 0.018);
     float ridge = baseY - basinDip + mtnShape - 0.05;
@@ -760,14 +764,14 @@ void main() {
       float rip = fbm4(vec2(uv.x * 25.0 + u_time * 0.18, perspW * 2.4 - u_time * 0.32));
       float microSparkle = pow(max(0.0, sin(uv.y * 215.0 - u_time * 3.2 + rip * 10.0)), 4.0);
       vec3 riverCol = mix(vec3(0.13, 0.40, 0.49), vec3(0.26, 0.56, 0.63), rip);
-      float glint = exp(-pow((uv.x - riverCenter - 0.018 + (rip - 0.5) * 0.042) / (riverHalfW * 0.52), 2.0));
+      float glint = exp(-sq((uv.x - riverCenter - 0.018 + (rip - 0.5) * 0.042) / (riverHalfW * 0.52)));
       riverCol += vec3(1.0, 0.88, 0.52) * glint * (0.48 + 0.72 * microSparkle);
       float shoreShadow = smoothstep(riverHalfW - 0.038, riverHalfW, rDist);
       riverCol = mix(riverCol, vec3(0.09, 0.24, 0.18), shoreShadow * 0.52);
       col = mix(col, riverCol, inRiver * (1.0 - smoothstep(0.360, 0.385, uv.y)) * vm);
     }
 
-    float horizMist = exp(-pow((uv.y - 0.368) / 0.045, 2.0)) * (0.45 + 0.55 * fbm4(vec2(uv.x * 4.0 - u_time * 0.02, uv.y * 12.0)));
+    float horizMist = exp(-sq((uv.y - 0.368) / 0.045)) * (0.45 + 0.55 * fbm4(vec2(uv.x * 4.0 - u_time * 0.02, uv.y * 12.0)));
     col = mix(col, vec3(0.98, 0.93, 0.78), horizMist * 0.44 * vm);
   }
 
@@ -833,7 +837,7 @@ void main() {
   // 3. 底部逆光熔金水面柔和倒影
   float waterBand = 1.0 - smoothstep(0.0, 0.24, uv.y);
   float rip = fbm4(vec2(uv.x * 30.0 - u_time * 0.16, uv.y * 65.0));
-  float sunCol = exp(-pow((uv.x - sunPos.x) / 0.22, 2.0));
+  float sunCol = exp(-sq((uv.x - sunPos.x) / 0.22));
   col += vec3(1.0, 0.74, 0.34) * waterBand * sunCol * (0.32 + 0.68 * rip) * 0.34;
 
   float openFlash = 1.0 - clamp(u_dawnOpen, 0.0, 1.0);
@@ -888,8 +892,8 @@ void main() {
       vec3 mCol = mineral[li] * (0.70 + 0.56 * cun) - lacquerTex * 0.5;
 
       // 标志性 24K 泥金勾勒双线山脊（国画重彩金碧山水神韵！）
-      float goldLine1 = exp(-pow(below * 22.0, 2.0));
-      float goldLine2 = exp(-pow((below - 0.18) * 28.0, 2.0)) * 0.42;
+      float goldLine1 = exp(-sq(below * 22.0));
+      float goldLine2 = exp(-sq((below - 0.18) * 28.0)) * 0.42;
       mCol += vec3(1.00, 0.80, 0.36) * (goldLine1 * 0.92 + goldLine2);
 
       // 山脚洒金云烟带
@@ -966,7 +970,7 @@ void main() {
     float lx = 0.50 + float(i) * 0.30;
     vec3 lDir = normalize(vec3(lx - uv.x, 1.12 - uv.y, 0.42));
     float spread = 0.16 + (1.0 - uv.y) * 0.26;
-    float cone = exp(-pow((uv.x - lx) / spread, 2.0)) * smoothstep(0.04, 0.96, uv.y);
+    float cone = exp(-sq((uv.x - lx) / spread)) * smoothstep(0.04, 0.96, uv.y);
     float diff = clamp(dot(nrm, lDir), 0.0, 1.0);
     float dust = 0.88 + 0.12 * fbm4(vec2(uv.x * 4.0 + u_time * 0.03, uv.y * 2.5 - u_time * 0.05));
     col += stoneAlbedo * diff * cone * dust * vec3(1.06, 0.99, 0.88) * (i == 0 ? 1.10 : 0.65);
@@ -1140,7 +1144,7 @@ void main() {
       float fm = float(m);
       float mFreq = 2.1 + fm * 0.85;
       float farH = (0.48 - fm * 0.065) + cliffRidge3(vec2(uv.x * mFreq + fm * 3.1 - climbX * (0.25 + fm * 0.15), 1.4 + fm * 1.9)) * (0.18 - fm * 0.03);
-      float ridgeMist = exp(-pow((uv.y - (farH - 0.03)) / 0.075, 2.0));
+      float ridgeMist = exp(-sq((uv.y - (farH - 0.03)) / 0.075));
       float mistTex = 0.55 + 0.45 * noise(vec2(uv.x * 3.2 - u_time * 0.025, uv.y * 6.0 + fm));
       col += vec3(0.11, 0.16, 0.23) * ridgeMist * mistTex * (0.30 - fm * 0.08);
       if (uv.y < farH) {
@@ -1193,7 +1197,7 @@ void main() {
  * - 三尺度域扭曲立体岩壁 + 平方反比篝火漫射 + 洞口冷青漫射（u_entry 控制洞内展开度）
  */
 export const CAVE_HEARTH_GLOW_SHADER = `${PRESET_COMMON_GLSL}
-#define ZERO (min(int(u_time), 0))
+#define ZERO (min(int(u_res.x), 0))
 uniform float u_entry; // 0 = 洞口初探幽暗, 1 = 洞内围火温暖展开
 
 float caveRockHeight(vec2 uv) {
@@ -1236,15 +1240,17 @@ void main() {
   vec3 wallCol = rockBase * vec3(0.14, 0.19, 0.27);
   wallCol += rockBase * vec3(1.00, 0.62, 0.26) * (0.14 + 0.94 * diff) * atten * 1.44 * flick;
   // 极克制的石棱火光次表面暖反光（取决于岩面斜度而非描边线）
-  float grazingLit = pow(clamp(1.0 - normal.z, 0.0, 1.0), 1.6) * max(0.0, dot(normal.xy, normalize(firePos - p)));
+  vec2 toFire = firePos - p;
+  vec2 fireDir2 = toFire / max(length(toFire), 1e-5);
+  float grazingLit = pow(clamp(1.0 - normal.z, 0.0, 1.0), 1.6) * max(0.0, dot(normal.xy, fireDir2));
   wallCol += vec3(0.56, 0.34, 0.16) * grazingLit * atten * 0.48 * flick;
 
   // 2B. 右上方不规则自然暗石窟拱口（斜洒柔散冷蓝夜雾，彻底告别硬蓝光圈！）
   vec2 mouthCenter = vec2(0.86, 0.65);
   vec2 mRel = (uv - mouthCenter) * vec2(aspect * 1.15, 0.90);
-  float mAngle = atan(mRel.y, mRel.x);
-  float mouthEdgeR = 0.135 + (fbm4(vec2(mAngle * 2.1 + 1.4, 2.7)) - 0.45) * 0.068 + cos(mAngle * 2.0 + 0.4) * 0.024;
   float mDist = length(mRel);
+  float mAngle = mDist > 1e-5 ? atan(mRel.y, mRel.x) : 0.0;
+  float mouthEdgeR = 0.135 + (fbm4(vec2(mAngle * 2.1 + 1.4, 2.7)) - 0.45) * 0.068 + cos(mAngle * 2.0 + 0.4) * 0.024;
   float insideMouth = (1.0 - smoothstep(mouthEdgeR - 0.036, mouthEdgeR + 0.022, mDist)) * isWall;
 
   if (insideMouth > 0.005) {
@@ -1260,7 +1266,7 @@ void main() {
   wallCol += vec3(0.11, 0.19, 0.30) * coolSpill * spillMist * (0.35 + 0.45 * max(0.0, normal.x)) * 0.44;
 
   // 2C. 四周幽暗立体石洞穹顶与岩壁阴影过渡（宽柔过渡，彻底删除假亮橘边 rimUnderlit！）
-  float archH = 0.88 - pow((uv.x - 0.49) * 1.44, 2.0) * 0.46 + (ridgeFbm(vec2(uv.x * 5.2, 2.2)) - 0.44) * 0.10;
+  float archH = 0.88 - sq((uv.x - 0.49) * 1.44) * 0.46 + (ridgeFbm(vec2(uv.x * 5.2, 2.2)) - 0.44) * 0.10;
   float overhang = pow(ridgeFbm(vec2(uv.x * 12.0 + 2.7, 5.1)), 1.45) * 0.12 * smoothstep(0.56, 0.94, uv.y);
   float ceilingLine = archH - overhang;
   float inVaultRim = smoothstep(ceilingLine - 0.09, ceilingLine + 0.04, uv.y);
@@ -1279,7 +1285,7 @@ void main() {
   vec3 floorCol = floorAlbedo * vec3(0.18, 0.22, 0.28);
   float hearthProximity = exp(-length((uv - vec2(0.52, floorEdge - 0.078)) * vec2(2.0, 4.0)) * 1.9);
   floorCol += floorAlbedo * vec3(1.00, 0.62, 0.26) * hearthProximity * 1.15 * flick;
-  float baseShadow = exp(-pow((uv.y - (floorEdge - 0.014)) / 0.032, 2.0)) * smoothstep(0.08, 0.22, uv.x) * (1.0 - smoothstep(0.78, 0.92, uv.x));
+  float baseShadow = exp(-sq((uv.y - (floorEdge - 0.014)) / 0.032)) * smoothstep(0.08, 0.22, uv.x) * (1.0 - smoothstep(0.78, 0.92, uv.x));
   floorCol *= (1.0 - baseShadow * 0.56);
 
   vec3 col = mix(floorCol, wallCol, isWall);

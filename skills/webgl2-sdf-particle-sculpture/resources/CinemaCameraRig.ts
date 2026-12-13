@@ -25,6 +25,10 @@ export interface CameraKeyframe {
   roll?: number;
   /** 光学散焦强度（0 = 锐利合焦，1 = 浅景深柔化散焦，默认 0） */
   defocus?: number;
+  /** 可选物理对焦距离（>0 时同步驱动 TerrainSandboxCanvas / ParticleSculptureCanvas 景深移焦） */
+  focusDistance?: number;
+  /** 可选景深光圈系数（默认 0.65） */
+  aperture?: number;
   /** 仅在 intent='stop-at-keyframes' 或 mode='keyframe' 时生效：从本关键帧过渡到下一关键帧的缓动曲线 */
   easing?: CameraEasing;
 }
@@ -63,6 +67,8 @@ export interface CameraBasis {
   fwd: [number, number, number];
   right: [number, number, number];
   up: [number, number, number];
+  /** 标记返回的 up 是否已预施加非零横滚角 roll（可枚举，经 JSON 往返保留） */
+  upPreRolled?: boolean;
 }
 
 export interface CameraState {
@@ -73,7 +79,11 @@ export interface CameraState {
   up: [number, number, number];
   fov: number;
   roll: number;
+  /** 标记 up 向量是否已预施加横滚角 roll（可经 JSON 往返保留，防消费端二次叠加横滚） */
+  upPreRolled?: boolean;
   defocus: number;
+  focusDistance?: number;
+  aperture?: number;
   /** 自动解算的连续水平方位角（弧度），直接驱动背景着色器 u_camYaw 视差 */
   yaw: number;
   /** 自动解算的垂直俯仰角（弧度），直接驱动背景着色器 u_camPitch 视差 */
@@ -129,8 +139,57 @@ function cross3(a: Vec3, b: Vec3): [number, number, number] {
 }
 
 /**
- * 统一连续右手系 3D 摄影机正交基求解（无 0.98 俯拍翻转突变，横滚 roll 严格绕视线 fwd 施加）：
- * TerrainSandboxCanvas 与 ParticleSculptureCanvas 与此函数保持 100% 数学同构。
+ * 最小旋转平行传输（Bishop Frame / 最短弧罗德里格斯旋转）：
+ * 将上一帧参考上向量 prevUp 沿 prevFwd -> nextFwd 的最短球面测地线无扭转搬运至新视线，
+ * 使摄影机直接跨过天顶 (0, +1, 0) 或天底 (0, -1, 0) 时右轴与画面严格连续零翻转。
+ */
+export function parallelTransportUp(
+  prevFwd: Vec3,
+  nextFwd: Vec3,
+  prevUp: Vec3
+): [number, number, number] {
+  const f0 = normalize3(prevFwd[0], prevFwd[1], prevFwd[2], [0, 0, -1]);
+  const f1 = normalize3(nextFwd[0], nextFwd[1], nextFwd[2], f0);
+  const d0 = dot3(prevUp, f0);
+  const u0 = normalize3(
+    prevUp[0] - f0[0] * d0,
+    prevUp[1] - f0[1] * d0,
+    prevUp[2] - f0[2] * d0,
+    [0, 1, 0]
+  );
+  const c = clamp(dot3(f0, f1), -1, 1);
+  const axisRaw = cross3(f0, f1);
+  const s = Math.hypot(axisRaw[0], axisRaw[1], axisRaw[2]);
+  let u1: [number, number, number];
+  if (s > 1e-7) {
+    const kx = axisRaw[0] / s;
+    const ky = axisRaw[1] / s;
+    const kz = axisRaw[2] / s;
+    const kCrossU = cross3([kx, ky, kz], u0);
+    const kDotU = kx * u0[0] + ky * u0[1] + kz * u0[2];
+    const oneMinusC = 1 - c;
+    u1 = [
+      u0[0] * c + kCrossU[0] * s + kx * kDotU * oneMinusC,
+      u0[1] * c + kCrossU[1] * s + ky * kDotU * oneMinusC,
+      u0[2] * c + kCrossU[2] * s + kz * kDotU * oneMinusC,
+    ];
+  } else {
+    u1 = u0;
+  }
+  const d1 = dot3(u1, f1);
+  return normalize3(u1[0] - f1[0] * d1, u1[1] - f1[1] * d1, u1[2] - f1[2] * d1, u0);
+}
+
+/**
+ * 统一连续右手系 3D 摄影机正交基求解（所有 max(|fwd.x|, |fwd.z|) > 1e-12 方位角平滑无翻转，横滚 roll 严格绕视线 fwd 施加）：
+ * - 数学拓扑边界（Poincaré–Hopf 定理）：无状态单帧调用（省略 upHint）在水平赤道保持地平线水平时，
+ *   唯一不可避免的退化回退阈值严格收敛在 max(|fwd.x|, |fwd.z|) <= 1e-12 的正天顶/正天底 (0, ±1, 0)。
+ * - 若运镜轨迹需直接跨越正天顶/正天底，请通过 evaluateCameraRig()（内置最小旋转平行传输）、
+ *   parallelTransportUp() 逐帧搬运参考方向，或显式传入连续的 upHint。
+ * - 自定义 upHint 经 JSON 往返的兼容边界：若向 computeCameraBasis 传入了非默认 upHint 并带非零 roll，
+ *   序列化为 JSON 时须保留返回的 upPreRolled 标记（如展开 `{ pos, target, ...basis, roll }` 或使用 `evaluateCameraRig()`），
+ *   不要仅提取纯数组 `up` 丢弃 `upPreRolled`。
+ * - TerrainSandboxCanvas、ParticleSculptureCanvas、StardustSculptureCanvas 与 ThreeCinemaStage 与此函数 100% 数学同构。
  */
 export function computeCameraBasis(
   pos: Vec3,
@@ -156,11 +215,15 @@ export function computeCameraBasis(
   }
 
   if (!right0 || !up0) {
-    // 连续极区过渡（|fwd.y| 从 0.85 平滑过渡到 0.995），杜绝阈值突变翻转，同时支持纯顶视无奇点
+    // 连续极区过渡（|fwd.y| 从 0.85 平滑过渡到 0.995），沿水平视线方向对称俯仰，杜绝任意方位角亚天顶翻转
     const ay = Math.abs(fwd[1]);
     const tPole = smoothstep01((ay - 0.85) / 0.145);
-    const poleZ = fwd[1] <= 0 ? -1 : 1;
-    let worldUp = normalize3(0, 1 - tPole, poleZ * tPole, [0, 1, 0]);
+    const hMax = Math.max(Math.abs(fwd[0]), Math.abs(fwd[2]));
+    const hLen = Math.hypot(fwd[0], fwd[2]);
+    const poleSign = fwd[1] <= 0 ? 1 : -1;
+    const poleX = hMax > 1e-12 ? poleSign * (fwd[0] / hLen) : 0;
+    const poleZ = hMax > 1e-12 ? poleSign * (fwd[2] / hLen) : (fwd[1] <= 0 ? -1 : 1);
+    const worldUp = normalize3(poleX * tPole, 1 - tPole, poleZ * tPole, [0, 1, 0]);
     let rc = cross3(fwd, worldUp);
     if (dot3(rc, rc) < 1e-6) {
       rc = [1, 0, 0];
@@ -182,34 +245,48 @@ export function computeCameraBasis(
     -right0[1] * sr + up0[1] * cr,
     -right0[2] * sr + up0[2] * cr,
   ];
-  Object.defineProperty(up, '__cinemaRigPreRolled', { value: true, enumerable: false });
+  const isPreRolled = Number.isFinite(roll) && Math.abs(roll) > 1e-7;
+  if (isPreRolled) {
+    Object.defineProperty(up, '__cinemaRigPreRolled', { value: true, enumerable: false });
+  }
 
-  return { fwd, right, up };
+  return { fwd, right, up, upPreRolled: isPreRolled };
 }
 
-/** 平行传输计算关键帧序列对应的连续参考 up 向量，使俯仰/环绕经过天顶时不翻转 */
-function computeSequentialUpHints(keyframes: readonly CameraKeyframe[]): [number, number, number][] {
-  const hints: [number, number, number][] = [];
+/** 最小旋转平行传输计算关键帧序列对应的连续 (fwd, up) 参考系，使俯仰/大角度跨越天顶或天底时严格零翻转 */
+function computeSequentialUpHints(
+  keyframes: readonly CameraKeyframe[]
+): Array<{ fwd: [number, number, number]; up: [number, number, number] }> {
+  const hints: Array<{ fwd: [number, number, number]; up: [number, number, number] }> = [];
+  let prevFwd: [number, number, number] | null = null;
   let prevUp: [number, number, number] | null = null;
   for (let i = 0; i < keyframes.length; i++) {
     const k = keyframes[i];
-    const basis = computeCameraBasis(k.pos, k.target, 0, prevUp ?? undefined);
-    let nextUp = basis.up;
-    // 在非正俯/正仰正常角度区间温和锚定世界 +Y（防止长段累积滚转漂移），接近垂直极区时自动交由平行传输保持连续
-    const ay = Math.abs(basis.fwd[1]);
+    const curFwd = normalize3(k.target[0] - k.pos[0], k.target[1] - k.pos[1], k.target[2] - k.pos[2], prevFwd ?? [0, 0, -1]);
+    let nextUp: [number, number, number];
+    if (prevFwd && prevUp) {
+      nextUp = parallelTransportUp(prevFwd, curFwd, prevUp);
+    } else {
+      nextUp = computeCameraBasis(k.pos, k.target, 0).up;
+    }
+    // 在非正俯/正仰正常角度区间温和锚定世界 +Y（防止长段累积滚转漂移），跨过天顶倒置（dot <= 0）或接近极区时交由平行传输保持连续
+    const ay = Math.abs(curFwd[1]);
     if (ay < 0.90) {
       const horizonKeep = smoothstep01((0.90 - ay) / 0.15) * 0.65;
-      const worldYDot = dot3([0, 1, 0], basis.fwd);
-      const yOrtho = normalize3(-basis.fwd[0] * worldYDot, 1 - basis.fwd[1] * worldYDot, -basis.fwd[2] * worldYDot, nextUp);
+      const worldYDot = dot3([0, 1, 0], curFwd);
+      const yOrtho = normalize3(-curFwd[0] * worldYDot, 1 - curFwd[1] * worldYDot, -curFwd[2] * worldYDot, nextUp);
       if (dot3(yOrtho, nextUp) > 0) {
         nextUp = normalize3(
           lerp(nextUp[0], yOrtho[0], horizonKeep),
           lerp(nextUp[1], yOrtho[1], horizonKeep),
           lerp(nextUp[2], yOrtho[2], horizonKeep)
         );
+        const dFix = dot3(nextUp, curFwd);
+        nextUp = normalize3(nextUp[0] - curFwd[0] * dFix, nextUp[1] - curFwd[1] * dFix, nextUp[2] - curFwd[2] * dFix, nextUp);
       }
     }
-    hints.push(nextUp);
+    hints.push({ fwd: curFwd, up: nextUp });
+    prevFwd = curFwd;
     prevUp = nextUp;
   }
   return hints;
@@ -365,10 +442,20 @@ function evalRawPoseAtTime(
   target: [number, number, number];
   fov: number;
   roll: number;
+  /** 标记 up 向量是否已预施加横滚角 roll（可经 JSON 往返保留，防消费端二次叠加横滚） */
+  upPreRolled?: boolean;
   defocus: number;
+  focusDistance?: number;
+  aperture?: number;
   segIdx: number;
   segT: number;
 } {
+  const interpOpt = (a: number | undefined, b: number | undefined, t: number): number | undefined => {
+    if (a === undefined && b === undefined) return undefined;
+    const va = a ?? b ?? 0;
+    const vb = b ?? a ?? 0;
+    return lerp(va, vb, t);
+  };
   const first = keyframes[0];
   const last = keyframes[keyframes.length - 1];
   if (keyframes.length === 1 || sec <= first.sec) {
@@ -378,6 +465,8 @@ function evalRawPoseAtTime(
       fov: first.fov ?? 1.52,
       roll: first.roll ?? 0,
       defocus: first.defocus ?? 0,
+      focusDistance: first.focusDistance,
+      aperture: first.aperture,
       segIdx: 0,
       segT: 0,
     };
@@ -389,6 +478,8 @@ function evalRawPoseAtTime(
       fov: last.fov ?? 1.52,
       roll: last.roll ?? 0,
       defocus: last.defocus ?? 0,
+      focusDistance: last.focusDistance,
+      aperture: last.aperture,
       segIdx: Math.max(0, keyframes.length - 2),
       segT: 1,
     };
@@ -414,6 +505,8 @@ function evalRawPoseAtTime(
       fov: lerp(k1.fov ?? 1.52, k2.fov ?? 1.52, et),
       roll: lerp(k1.roll ?? 0, k2.roll ?? 0, et),
       defocus: lerp(k1.defocus ?? 0, k2.defocus ?? 0, et),
+      focusDistance: interpOpt(k1.focusDistance, k2.focusDistance, et),
+      aperture: interpOpt(k1.aperture, k2.aperture, et),
       segIdx: idx,
       segT: et,
     };
@@ -435,9 +528,87 @@ function evalRawPoseAtTime(
     fov: lerp(k1.fov ?? 1.52, k2.fov ?? 1.52, rawT),
     roll: lerp(k1.roll ?? 0, k2.roll ?? 0, rawT),
     defocus: lerp(k1.defocus ?? 0, k2.defocus ?? 0, rawT),
+    focusDistance: interpOpt(k1.focusDistance, k2.focusDistance, rawT),
+    aperture: interpOpt(k1.aperture, k2.aperture, rawT),
     segIdx: idx,
     segT: rawT,
   };
+}
+
+/** 对关键帧序列按时间戳 sec 稳定升序并消除重复/零间距以防插值除零 */
+function normalizeKeyframesOrder(keyframes: readonly CameraKeyframe[]): {
+  sorted: CameraKeyframe[];
+  hadOrderIssue: boolean;
+} {
+  if (keyframes.length <= 1) {
+    return { sorted: keyframes.map((k) => ({ ...k })), hadOrderIssue: false };
+  }
+  let nonIncreasing = false;
+  for (let i = 1; i < keyframes.length; i++) {
+    if (keyframes[i].sec <= keyframes[i - 1].sec + 1e-6) {
+      nonIncreasing = true;
+      break;
+    }
+  }
+  const indexed = keyframes.map((kf, origIdx) => ({ kf, origIdx }));
+  if (nonIncreasing) {
+    indexed.sort((a, b) => (a.kf.sec !== b.kf.sec ? a.kf.sec - b.kf.sec : a.origIdx - b.origIdx));
+  }
+  const sorted: CameraKeyframe[] = indexed.map(({ kf }, i) => {
+    const prevSec = i > 0 ? indexed[i - 1].kf.sec : -Infinity;
+    const adjustedSec = i > 0 && kf.sec <= prevSec + 1e-4 ? prevSec + 1e-4 : kf.sec;
+    indexed[i] = { ...indexed[i], kf: { ...kf, sec: adjustedSec } };
+    return indexed[i].kf;
+  });
+  return { sorted, hadOrderIssue: nonIncreasing };
+}
+
+function buildConstantSpeedArcTable(
+  orderedKfs: readonly CameraKeyframe[],
+  allowOvershoot: boolean,
+  times: number[],
+  posSlopes: [number[], number[], number[]],
+  tgtSlopes: [number[], number[], number[]]
+): { sampleT: number[]; cumLen: number[]; totalLen: number; t0: number; tEnd: number } | null {
+  if (orderedKfs.length < 2) return null;
+  const t0 = times[0];
+  const tEnd = times[times.length - 1];
+  if (!(tEnd > t0 + 1e-5)) return null;
+  const N = 64;
+  const sampleT = new Array<number>(N + 1);
+  const cumLen = new Array<number>(N + 1);
+  cumLen[0] = 0;
+  let prevP: [number, number, number] | null = null;
+  for (let i = 0; i <= N; i++) {
+    const ti = lerp(t0, tEnd, i / N);
+    sampleT[i] = ti;
+    const raw = evalRawPoseAtTime(ti, orderedKfs, 'pass-through', allowOvershoot, times, posSlopes, tgtSlopes);
+    if (prevP) {
+      cumLen[i] = cumLen[i - 1] + Math.hypot(raw.pos[0] - prevP[0], raw.pos[1] - prevP[1], raw.pos[2] - prevP[2]);
+    }
+    prevP = raw.pos;
+  }
+  const totalLen = cumLen[N];
+  return totalLen > 1e-5 ? { sampleT, cumLen, totalLen, t0, tEnd } : null;
+}
+
+function remapConstantSpeedTime(
+  sec: number,
+  table: { sampleT: number[]; cumLen: number[]; totalLen: number; t0: number; tEnd: number } | null
+): number {
+  if (!table || sec <= table.t0 || sec >= table.tEnd) return sec;
+  const { sampleT, cumLen, totalLen, t0, tEnd } = table;
+  const frac = (sec - t0) / (tEnd - t0);
+  const targetArc = frac * totalLen;
+  const N = sampleT.length - 1;
+  for (let i = 0; i < N; i++) {
+    if (targetArc <= cumLen[i + 1] || i === N - 1) {
+      const segArc = Math.max(1e-7, cumLen[i + 1] - cumLen[i]);
+      const localFrac = clamp((targetArc - cumLen[i]) / segArc, 0, 1);
+      return lerp(sampleT[i], sampleT[i + 1], localFrac);
+    }
+  }
+  return sec;
 }
 
 /**
@@ -458,6 +629,7 @@ export function evaluateCameraRig(
       up: basis.up,
       fov: 1.52,
       roll: 0,
+      upPreRolled: false,
       defocus: 0,
       yaw: 0,
       pitch: 0,
@@ -465,84 +637,71 @@ export function evaluateCameraRig(
     };
   }
 
+  const { sorted: orderedKfs } = normalizeKeyframesOrder(keyframes);
   const mode = options.mode ?? 'catmull-rom';
-  const intent: CameraTrajectoryIntent = options.intent ?? (mode === 'keyframe' ? 'stop-at-keyframes' : 'pass-through');
+  const intent: CameraTrajectoryIntent =
+    options.intent ??
+    (mode === 'keyframe' || (options.mode === undefined && orderedKfs.length === 2 && orderedKfs[0].easing !== undefined)
+      ? 'stop-at-keyframes'
+      : 'pass-through');
   const allowOvershoot = options.allowOvershoot ?? false;
   const minTargetDist = options.minTargetDistance ?? 0.18;
   const handheld = options.handheld ?? 0;
   const shakes = options.shakes ?? [];
   const seed = options.seed ?? 137;
-  const localOriginSec = options.localOriginSec ?? keyframes[0].sec;
+  const localOriginSec = options.localOriginSec ?? orderedKfs[0].sec;
   const localSec = sec - localOriginSec;
 
-  const times = keyframes.map((k) => k.sec);
+  const times = orderedKfs.map((k) => k.sec);
   const posSlopes: [number[], number[], number[]] = [
-    computeScalarSlopes(times, keyframes.map((k) => k.pos[0]), allowOvershoot),
-    computeScalarSlopes(times, keyframes.map((k) => k.pos[1]), allowOvershoot),
-    computeScalarSlopes(times, keyframes.map((k) => k.pos[2]), allowOvershoot),
+    computeScalarSlopes(times, orderedKfs.map((k) => k.pos[0]), allowOvershoot),
+    computeScalarSlopes(times, orderedKfs.map((k) => k.pos[1]), allowOvershoot),
+    computeScalarSlopes(times, orderedKfs.map((k) => k.pos[2]), allowOvershoot),
   ];
   const tgtSlopes: [number[], number[], number[]] = [
-    computeScalarSlopes(times, keyframes.map((k) => k.target[0]), allowOvershoot),
-    computeScalarSlopes(times, keyframes.map((k) => k.target[1]), allowOvershoot),
-    computeScalarSlopes(times, keyframes.map((k) => k.target[2]), allowOvershoot),
+    computeScalarSlopes(times, orderedKfs.map((k) => k.target[0]), allowOvershoot),
+    computeScalarSlopes(times, orderedKfs.map((k) => k.target[1]), allowOvershoot),
+    computeScalarSlopes(times, orderedKfs.map((k) => k.target[2]), allowOvershoot),
   ];
 
   // 'constant-speed' 模式：通过 64 段弧长重映射确保不等距关键帧区间匀速前进
-  let evalSec = sec;
-  if (intent === 'constant-speed' && keyframes.length >= 2) {
-    const t0 = times[0];
-    const tEnd = times[times.length - 1];
-    if (sec > t0 && sec < tEnd && tEnd > t0 + 1e-5) {
-      const N = 64;
-      const sampleT = new Array<number>(N + 1);
-      const cumLen = new Array<number>(N + 1);
-      cumLen[0] = 0;
-      let prevP: [number, number, number] | null = null;
-      for (let i = 0; i <= N; i++) {
-        const ti = lerp(t0, tEnd, i / N);
-        sampleT[i] = ti;
-        const raw = evalRawPoseAtTime(ti, keyframes, 'pass-through', allowOvershoot, times, posSlopes, tgtSlopes);
-        if (prevP) {
-          cumLen[i] = cumLen[i - 1] + Math.hypot(raw.pos[0] - prevP[0], raw.pos[1] - prevP[1], raw.pos[2] - prevP[2]);
-        }
-        prevP = raw.pos;
-      }
-      const totalLen = cumLen[N];
-      if (totalLen > 1e-5) {
-        const frac = (sec - t0) / (tEnd - t0);
-        const targetArc = frac * totalLen;
-        for (let i = 0; i < N; i++) {
-          if (targetArc <= cumLen[i + 1] || i === N - 1) {
-            const segArc = Math.max(1e-7, cumLen[i + 1] - cumLen[i]);
-            const localFrac = clamp((targetArc - cumLen[i]) / segArc, 0, 1);
-            evalSec = lerp(sampleT[i], sampleT[i + 1], localFrac);
-            break;
-          }
-        }
-      }
-    }
-  }
+  const arcTable = intent === 'constant-speed'
+    ? buildConstantSpeedArcTable(orderedKfs, allowOvershoot, times, posSlopes, tgtSlopes)
+    : null;
+  const evalSec = remapConstantSpeedTime(sec, arcTable);
 
-  const rawPose = evalRawPoseAtTime(evalSec, keyframes, intent, allowOvershoot, times, posSlopes, tgtSlopes);
-  let { pos, target, fov, roll, defocus, segIdx, segT } = rawPose;
+  const rawPose = evalRawPoseAtTime(evalSec, orderedKfs, intent, allowOvershoot, times, posSlopes, tgtSlopes);
+  let { pos, target, fov, roll, defocus, focusDistance, aperture, segIdx, segT } = rawPose;
 
   // C¹ 连续最小安全目标距离绕避保护，杜绝穿模与经过注视点时的反向跳变
   const firstFallbackBack = normalize3(
-    keyframes[0].pos[0] - keyframes[0].target[0],
-    keyframes[0].pos[1] - keyframes[0].target[1],
-    keyframes[0].pos[2] - keyframes[0].target[2],
+    orderedKfs[0].pos[0] - orderedKfs[0].target[0],
+    orderedKfs[0].pos[1] - orderedKfs[0].target[1],
+    orderedKfs[0].pos[2] - orderedKfs[0].target[2],
     [0, 0, 1]
   );
-  const lateralAxis = computeChordLateralAxis(keyframes, firstFallbackBack);
+  const lateralAxis = computeChordLateralAxis(orderedKfs, firstFallbackBack);
   pos = enforceContinuousMinTargetDistance(pos, target, minTargetDist, lateralAxis);
 
-  // 关键帧序列平行传输参考 up，在接近正俯仰时无翻转衔接
-  const upHints = computeSequentialUpHints(keyframes);
+  // 关键帧序列最小旋转平行传输参考 up，跨过正天顶/正天底及大角度俯仰时严格连续无翻转
+  const upHints = computeSequentialUpHints(orderedKfs);
   let baseUpHint: [number, number, number] | undefined;
   if (upHints.length > 0) {
-    const u0 = upHints[Math.min(segIdx, upHints.length - 1)];
-    const u1 = upHints[Math.min(segIdx + 1, upHints.length - 1)];
-    baseUpHint = normalize3(lerp(u0[0], u1[0], segT), lerp(u0[1], u1[1], segT), lerp(u0[2], u1[2], segT), u0);
+    const curFwd = normalize3(target[0] - pos[0], target[1] - pos[1], target[2] - pos[2], [0, 0, -1]);
+    const h0 = upHints[Math.min(segIdx, upHints.length - 1)];
+    const h1 = upHints[Math.min(segIdx + 1, upHints.length - 1)];
+    const uStart = parallelTransportUp(h0.fwd, curFwd, h0.up);
+    const uEnd = parallelTransportUp(h1.fwd, curFwd, h1.up);
+    const rStart = normalize3(...cross3(curFwd, uStart), [1, 0, 0]);
+    const deltaAng = Math.atan2(dot3(uEnd, rStart), dot3(uEnd, uStart));
+    const ca = Math.cos(deltaAng * segT);
+    const sa = Math.sin(deltaAng * segT);
+    baseUpHint = normalize3(
+      uStart[0] * ca + rStart[0] * sa,
+      uStart[1] * ca + rStart[1] * sa,
+      uStart[2] * ca + rStart[2] * sa,
+      uStart
+    );
   }
 
   // 计算确定性手持呼吸微晃与冲击震动（按镜头本地时间 localSec 与绝对冲击时间戳工作）
@@ -584,6 +743,8 @@ export function evaluateCameraRig(
       target[1] + shakeBasis.right[1] * sx * 0.35 + shakeBasis.up[1] * sy * 0.35,
       target[2] + shakeBasis.right[2] * sx * 0.35 + shakeBasis.up[2] * sy * 0.35,
     ];
+  }
+  if (Math.abs(sRoll) > 1e-6) {
     roll += sRoll;
   }
 
@@ -599,7 +760,10 @@ export function evaluateCameraRig(
     up: finalBasis.up,
     fov,
     roll,
+    upPreRolled: Boolean(finalBasis.upPreRolled),
     defocus,
+    ...(focusDistance !== undefined ? { focusDistance } : {}),
+    ...(aperture !== undefined ? { aperture } : {}),
     yaw,
     pitch,
     shakeOffset: [sx, sy],
@@ -771,8 +935,9 @@ export function buildCameraRigDebugData(
   if (keyframes.length === 0) {
     return { topViewPath: '', sideViewPath: '', samples: [], maxSpeed: 0, minTargetDist: 0 };
   }
-  const t0 = keyframes[0].sec;
-  const t1 = keyframes[keyframes.length - 1].sec;
+  const { sorted: orderedKfs } = normalizeKeyframesOrder(keyframes);
+  const t0 = orderedKfs[0].sec;
+  const t1 = orderedKfs[orderedKfs.length - 1].sec;
   const raw: { sec: number; pos: Vec3; target: Vec3; speed: number; fov: number }[] = [];
   let minTargetDist = Number.POSITIVE_INFINITY;
   let maxSpeed = 0;
@@ -783,7 +948,7 @@ export function buildCameraRigDebugData(
 
   for (let i = 0; i <= count; i++) {
     const s = lerp(t0, t1, i / count);
-    const st = evaluateCameraRig(s, keyframes, options);
+    const st = evaluateCameraRig(s, orderedKfs, options);
     const dTgt = Math.hypot(st.pos[0] - st.target[0], st.pos[1] - st.target[1], st.pos[2] - st.target[2]);
     minTargetDist = Math.min(minTargetDist, dTgt);
     let speed = 0;
@@ -1228,6 +1393,7 @@ export function preflightCameraConstraints(
     };
   }
 
+  const { sorted: orderedKfs, hadOrderIssue } = normalizeKeyframesOrder(keyframes);
   const fps = Math.max(1, constraints.fps ?? 30);
   const dt = 1 / fps;
   const w = constraints.width ?? 1920;
@@ -1237,23 +1403,26 @@ export function preflightCameraConstraints(
   const maxAngLimit = constraints.maxAngularDegPerSec ?? 150;
   const maxSpdJump = constraints.maxSpeedJumpRatio ?? 4.5;
 
-  const t0 = keyframes[0].sec;
-  const t1 = keyframes[keyframes.length - 1].sec;
+  const t0 = orderedKfs[0].sec;
+  const t1 = orderedKfs[orderedKfs.length - 1].sec;
   const steps = Math.max(2, Math.ceil(Math.max(dt, t1 - t0) / dt) + 1);
 
-  const times = keyframes.map((k) => k.sec);
+  const times = orderedKfs.map((k) => k.sec);
   const allowOvershoot = options.allowOvershoot ?? false;
   const intent: CameraTrajectoryIntent =
-    options.intent ?? (options.mode === 'keyframe' ? 'stop-at-keyframes' : 'pass-through');
+    options.intent ??
+    (options.mode === 'keyframe' || (options.mode === undefined && orderedKfs.length === 2 && orderedKfs[0].easing !== undefined)
+      ? 'stop-at-keyframes'
+      : 'pass-through');
   const posSlopes: [number[], number[], number[]] = [
-    computeScalarSlopes(times, keyframes.map((k) => k.pos[0]), allowOvershoot),
-    computeScalarSlopes(times, keyframes.map((k) => k.pos[1]), allowOvershoot),
-    computeScalarSlopes(times, keyframes.map((k) => k.pos[2]), allowOvershoot),
+    computeScalarSlopes(times, orderedKfs.map((k) => k.pos[0]), allowOvershoot),
+    computeScalarSlopes(times, orderedKfs.map((k) => k.pos[1]), allowOvershoot),
+    computeScalarSlopes(times, orderedKfs.map((k) => k.pos[2]), allowOvershoot),
   ];
   const tgtSlopes: [number[], number[], number[]] = [
-    computeScalarSlopes(times, keyframes.map((k) => k.target[0]), allowOvershoot),
-    computeScalarSlopes(times, keyframes.map((k) => k.target[1]), allowOvershoot),
-    computeScalarSlopes(times, keyframes.map((k) => k.target[2]), allowOvershoot),
+    computeScalarSlopes(times, orderedKfs.map((k) => k.target[0]), allowOvershoot),
+    computeScalarSlopes(times, orderedKfs.map((k) => k.target[1]), allowOvershoot),
+    computeScalarSlopes(times, orderedKfs.map((k) => k.target[2]), allowOvershoot),
   ];
 
   let minRawDist = Number.POSITIVE_INFINITY;
@@ -1262,6 +1431,15 @@ export function preflightCameraConstraints(
 
   const active = new Map<CameraConstraintIssueKind, { startSec: number; endSec: number; worstSec: number; worstVal: number; detail: string }>();
   const issues: CameraConstraintIssue[] = [];
+  if (hadOrderIssue) {
+    issues.push({
+      kind: 'speed-spike',
+      startSec: Number(t0.toFixed(4)),
+      endSec: Number(t1.toFixed(4)),
+      worstSec: Number(t0.toFixed(4)),
+      detail: '关键帧存在重复或非严格递增时间戳 sec，已按升序归一化防除零爆速；建议修正关键帧时间',
+    });
+  }
 
   const pushOrExtend = (kind: CameraConstraintIssueKind, secVal: number, severity: number, detail: string) => {
     const cur = active.get(kind);
@@ -1296,11 +1474,15 @@ export function preflightCameraConstraints(
 
   let prevCam: CameraState | null = null;
   let prevSpd = 0;
+  const arcTable = intent === 'constant-speed'
+    ? buildConstantSpeedArcTable(orderedKfs, allowOvershoot, times, posSlopes, tgtSlopes)
+    : null;
 
   for (let i = 0; i < steps; i++) {
     const u = steps === 1 ? 0 : i / (steps - 1);
     const secVal = lerp(t0, t1, u);
-    const rawPose = evalRawPoseAtTime(secVal, keyframes, intent, allowOvershoot, times, posSlopes, tgtSlopes);
+    const evalSec = remapConstantSpeedTime(secVal, arcTable);
+    const rawPose = evalRawPoseAtTime(evalSec, orderedKfs, intent, allowOvershoot, times, posSlopes, tgtSlopes);
     const rawDist = Math.hypot(
       rawPose.pos[0] - rawPose.target[0],
       rawPose.pos[1] - rawPose.target[1],
@@ -1308,7 +1490,7 @@ export function preflightCameraConstraints(
     );
     if (rawDist < minRawDist) minRawDist = rawDist;
 
-    const cam = evaluateCameraRig(secVal, keyframes, { ...options, minTargetDistance: minTargetDist });
+    const cam = evaluateCameraRig(secVal, orderedKfs, { ...options, minTargetDistance: minTargetDist });
     const resDist = Math.hypot(
       cam.pos[0] - cam.target[0],
       cam.pos[1] - cam.target[1],

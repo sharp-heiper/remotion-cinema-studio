@@ -3,7 +3,10 @@
  * 纯码影业 · 插件一体化自检与硬核验收脚本（verify-plugin.mjs）
  *
  * 用法：
- *   node verify-plugin.mjs [--type-root <remotion-project-dir>] [--require-full]
+ *   node verify-plugin.mjs --mode quick
+ *   node verify-plugin.mjs --mode workflow
+ *   node verify-plugin.mjs --mode release --type-root <remotion-project-dir>
+ *   兼容旧入口：无参数相当于 quick；--type-root 可运行扩展自检；--require-full 等同 release。
  *
  * 检查范围（零外部 npm 依赖，自动适配 Windows / macOS / Linux）：
  *   1. 插件文本文件换行符纯净度（严禁双 CR、混排及纯 CRLF，全量纯 LF）；
@@ -20,7 +23,20 @@
  *      - `v3.16.1` 选择全链路贯穿：默认出片/裸 `selectComposition` 同步（345f/E/credit）、候选反馈隔离、严格选片校验、多镜跨步回滚及 `credit`/`durationScale` 切点对齐。
  */
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync as rawExecFileSync, spawnSync as rawSpawnSync } from 'node:child_process';
+
+function withDefaultSubprocessTimeout(opts, defaultTimeoutMs = 240_000) {
+  if (!opts || typeof opts !== 'object') return { timeout: defaultTimeoutMs };
+  return opts.timeout === undefined ? { ...opts, timeout: defaultTimeoutMs } : opts;
+}
+
+function execFileSync(file, args = [], options = undefined) {
+  return rawExecFileSync(file, args, withDefaultSubprocessTimeout(options));
+}
+
+function spawnSync(command, args = [], options = undefined) {
+  return rawSpawnSync(command, args, withDefaultSubprocessTimeout(options));
+}
 import fs from 'node:fs';
 import Module, { createRequire } from 'node:module';
 import os from 'node:os';
@@ -35,19 +51,2145 @@ const GLSL_HDR_TOKEN = '#version ' + '300 es';
 const argv = process.argv.slice(2);
 let typeRoot = null;
 let requireFull = false;
+let explicitMode = null;
+
+function usageError(message) {
+  console.error(`[FAIL] ${message}`);
+  console.error('Usage: node verify-plugin.mjs --mode quick | --mode workflow | --mode release --type-root <remotion-project-dir>');
+  process.exit(1);
+}
+
 for (let i = 0; i < argv.length; i++) {
-  if (argv[i] === '--type-root' && argv[i + 1]) {
-    typeRoot = path.resolve(argv[++i]);
-  } else if (argv[i].startsWith('--type-root=')) {
-    typeRoot = path.resolve(argv[i].slice('--type-root='.length));
-  } else if (argv[i] === '--require-full') {
+  const arg = argv[i];
+  if (arg === '--type-root' || arg.startsWith('--type-root=')) {
+    const value = arg === '--type-root' ? argv[++i] : arg.slice('--type-root='.length);
+    if (!value || !value.trim() || value.startsWith('--')) usageError('--type-root requires a Remotion project directory.');
+    typeRoot = path.resolve(value);
+  } else if (arg === '--mode' || arg.startsWith('--mode=')) {
+    const value = arg === '--mode' ? argv[++i] : arg.slice('--mode='.length);
+    if (!['quick', 'workflow', 'release'].includes(value)) usageError('--mode must be quick, workflow or release.');
+    if (explicitMode && explicitMode !== value) usageError('Conflicting --mode values.');
+    explicitMode = value;
+  } else if (arg === '--require-full') {
     requireFull = true;
+  } else if (arg === '--help' || arg === '-h') {
+    console.log('Usage: node verify-plugin.mjs --mode quick | --mode workflow | --mode release --type-root <remotion-project-dir>');
+    process.exit(0);
+  } else {
+    usageError(`Unknown argument: ${arg}`);
   }
 }
 
-if (requireFull && !typeRoot) {
-  console.error('[FAIL] --require-full requires --type-root <remotion-project-dir>');
-  process.exit(1);
+if (['quick', 'workflow'].includes(explicitMode) && (typeRoot || requireFull)) {
+  usageError('--mode ' + explicitMode + ' cannot be combined with --type-root or --require-full.');
+}
+const verificationMode = explicitMode ?? (requireFull ? 'release' : typeRoot ? 'extended' : 'quick');
+const releaseMode = verificationMode === 'release';
+requireFull ||= releaseMode;
+if (requireFull && !typeRoot) usageError('Release verification requires --type-root <remotion-project-dir>.');
+if (releaseMode && !fs.statSync(typeRoot, { throwIfNoEntry: false })?.isDirectory()) {
+  usageError('Release verification --type-root must point to an existing Remotion project directory.');
+}
+console.log(`PLUGIN_VERIFICATION_MODE=${verificationMode}`);
+
+function runTimelineSyncNleContractRegression() {
+  const tempBase = fs.realpathSync(os.tmpdir());
+  const tmpCrossDir = fs.mkdtempSync(path.join(tempBase, 'cinema-tsync-nle-'));
+  try {
+    // #08 & #04/#06 & #07: TimelineSync.ts public TypeScript exportFcpxml19, exportCmx3600Edl & validateNleTimelineRoundTrip regression
+    const tsSrcPath = path.join(PLUGIN_ROOT, 'skills', 'remotion-cinema-pipeline', 'resources', 'TimelineSync.ts');
+    const tsCodeRaw = fs.readFileSync(tsSrcPath, 'utf8');
+    const tsCompilerPath = (() => {
+      for (const baseRoot of [typeRoot, PLUGIN_ROOT]) {
+        if (!baseRoot) continue;
+        try {
+          return createRequire(path.join(baseRoot, 'package.json')).resolve('typescript');
+        } catch {
+          // try next root
+        }
+      }
+      return null;
+    })();
+    const syncArg1 = {
+      projectName: 'SyncTest',
+      fps: 30,
+      width: 1920,
+      height: 1080,
+      totalFrames: 60,
+      segments: [
+        { id: 's1', filePath: '../cut#02.mp4', startFrame: 0, endFrame: 29, sourceStartFrame: 0 },
+        { id: 's2', filePath: '../s2.mp4', startFrame: 30, endFrame: 59, sourceStartFrame: 0 },
+      ],
+      audioStems: [{ role: 'music', filePath: '../stems/music.wav', durationFrames: 60 }],
+      cues: [
+        { startSec: 0.2, endSec: 0.5, text: 'first' },
+        { startSec: 1.2, endSec: 1.8, text: 'second' },
+        { startSec: 2.5, endSec: 3.0, text: 'oob' },
+      ],
+    };
+    const syncArg2 = {
+      projectName: 'SyncTest',
+      fps: 30,
+      width: 1920,
+      height: 1080,
+      totalFrames: 60,
+      segments: [
+        { id: 's1', filePath: '../cut#02.mp4', startFrame: 0, endFrame: 29, sourceStartFrame: 0 },
+        { id: 's2', filePath: '../s2.mp4', startFrame: 30, endFrame: 59, sourceStartFrame: 0 },
+      ],
+      audioStems: [{ role: 'music', filePath: '../stems/music.wav', durationFrames: 60 }],
+      cues: [
+        { startSec: 0.2, endSec: 0.5, text: 'first' },
+        { startSec: 2.5, endSec: 3.0, text: 'oob_edl' },
+      ],
+    };
+    const syncArgOffset = {
+      ...syncArg1,
+      segments: [
+        { id: 's1', filePath: '../cut#02.mp4', startFrame: 0, endFrame: 29, sourceStartFrame: 30, sourceDurationFrames: 90 },
+        { id: 's2', filePath: '../s2.mp4', startFrame: 30, endFrame: 59, sourceStartFrame: 0 },
+      ],
+    };
+    const syncRtOpts = { fps: 30, totalFrames: 60, segmentCount: 2, stemCount: 1 };
+    const buildBadSyncMarkerXml = (xml) => xml
+      .replace(/<asset-clip[^>]*name="s2"[^>]*>[\s\S]*?<\/asset-clip>/, '<asset-clip ref="r_v2" offset="30/30s" name="s2" start="0s" duration="30/30s"/>')
+      .replace('value="first"/>', 'value="first"/>\n            <marker start="36/30s" duration="18/30s" value="second"/>');
+    const crossPairsPayload = [];
+    const crossProj = path.join(tmpCrossDir, 'proj');
+    const runnerPath = path.join(SCRIPT_DIR, 'qa-gate-runner.mjs');
+    execFileSync(process.execPath, [path.join(SCRIPT_DIR, 'init-project.mjs'), crossProj, '--aspect', '9:16', '--fps', '60', '--duration', '8', '--engines', 'minimal', '--fonts', 'core', '--force'], { stdio: 'pipe' });
+    const crossMfPath = path.join(tmpCrossDir, 'cross_mf.json');
+    execFileSync(process.execPath, [runnerPath, 'manifest', 'MainComposition-Vertical', '--project', crossProj, '--out', crossMfPath], { stdio: 'pipe' });
+    const crossMf = JSON.parse(fs.readFileSync(crossMfPath, 'utf8'));
+    const nleNoStemDir = path.join(crossProj, 'out', 'nle_nostem');
+    execFileSync(process.execPath, [runnerPath, 'export-nle', 'MainComposition-Vertical', '--project', crossProj, '--out-dir', nleNoStemDir], { stdio: 'pipe' });
+    crossPairsPayload.push({
+      label: 'cli-8s60fps-nostem-B',
+      fcpxml: fs.readFileSync(path.join(nleNoStemDir, 'timeline.fcpxml'), 'utf8'),
+      edl: fs.readFileSync(path.join(nleNoStemDir, 'timeline.edl'), 'utf8'),
+      expected: { fps: 60, totalFrames: 480, segmentCount: crossMf.scenes.length, stemCount: 0, expectMutedVideoAudio: false, expectedVideoTracks: crossMf.scenes.map(() => 'B') },
+    });
+    fs.mkdirSync(path.join(crossProj, 'out', 'stems'), { recursive: true });
+    fs.writeFileSync(path.join(crossProj, 'out', 'stems', 'music.wav'), Buffer.alloc(44), 'utf8');
+    fs.writeFileSync(path.join(crossProj, 'out', 'stems', 'stems_manifest.json'), JSON.stringify({ stems: { music: { file: 'music.wav', gainDb: -3.021 } } }), 'utf8');
+    const nleMuteGainDir = path.join(crossProj, 'out', 'nle_mute_gain');
+    execFileSync(process.execPath, [runnerPath, 'export-nle', 'MainComposition-Vertical', '--project', crossProj, '--out-dir', nleMuteGainDir], { stdio: 'pipe' });
+    crossPairsPayload.push({
+      label: 'cli-8s60fps-mute-gain-VA',
+      fcpxml: fs.readFileSync(path.join(nleMuteGainDir, 'timeline.fcpxml'), 'utf8'),
+      edl: fs.readFileSync(path.join(nleMuteGainDir, 'timeline.edl'), 'utf8'),
+      expected: { fps: 60, totalFrames: 480, segmentCount: crossMf.scenes.length, stemCount: 1, expectMutedVideoAudio: true, expectedVideoTracks: crossMf.scenes.map(() => 'V') },
+    });
+    const nleKeepDir = path.join(crossProj, 'out', 'nle_keep_gain');
+    execFileSync(process.execPath, [runnerPath, 'export-nle', 'MainComposition-Vertical', '--project', crossProj, '--out-dir', nleKeepDir, '--keep-video-audio'], { stdio: 'pipe' });
+    crossPairsPayload.push({
+      label: 'cli-8s60fps-keep-gain-BA',
+      fcpxml: fs.readFileSync(path.join(nleKeepDir, 'timeline.fcpxml'), 'utf8'),
+      edl: fs.readFileSync(path.join(nleKeepDir, 'timeline.edl'), 'utf8'),
+      expected: { fps: 60, totalFrames: 480, segmentCount: crossMf.scenes.length, stemCount: 1, expectMutedVideoAudio: false, expectedVideoTracks: crossMf.scenes.map(() => 'B') },
+    });
+    const runTimelineSyncExtraAssertions = (mod) => {
+      const srtCues = mod.parseSrt('1\n00:00:00,000 --> 00:00:01,000\n&amp;lt;i&amp;gt;hi&amp;lt;/i&amp;gt; x < 10 && y > 5\n');
+      const formattedSrt = mod.formatSrt([{ startSec: 0, endSec: 1, text: 'line1\n\nline2' }]);
+      const choiceOk = mod.parseChoiceShorthand(
+        'fontPreset="brush-monument",creditText="A, B",sceneA.durationScale="1.5",sceneA.accentColor="#D4AF37"',
+        ['sceneA']
+      );
+      const choiceEmptySub = mod.parseChoiceShorthand('sub=', ['sceneA']);
+      const choiceBadNum = mod.parseChoiceShorthand('sceneA.durationScale=""', ['sceneA']);
+      const geoParsed = mod.parseGeoJsonToSandbox(
+        JSON.stringify({
+          type: 'FeatureCollection',
+          features: [
+            {
+              type: 'Feature',
+              geometry: { type: 'Point', coordinates: [116.4, 39.9] },
+              properties: { name: 'P', value: null },
+            },
+            {
+              type: 'Feature',
+              geometry: {
+                type: 'Polygon',
+                coordinates: [[[116.0, 39.5], [116.8, 39.5], [116.8, 40.2], [116.0, 39.5]]],
+              },
+              properties: { name: '  ', value: null },
+            },
+          ],
+        })
+      );
+      const creditBoundary = mod.locateFeedbackTimecode(
+        8,
+        [{ id: 'act-1', startSec: 0, endSec: 4 }, { id: 'act-2', startSec: 4, endSec: 8 }],
+        { showCredit: true, creditDurationSec: 3.5, contentDurationSec: 8 }
+      );
+      const nonCreditTail = mod.locateFeedbackTimecode(
+        8,
+        [{ id: 'act-1', startSec: 0, endSec: 4 }, { id: 'act-2', startSec: 4, endSec: 8 }],
+        { showCredit: false, creditDurationSec: 3.5, contentDurationSec: 8 }
+      );
+      const multilineInput = {
+        projectName: 'Demo\nProj',
+        fps: 30,
+        width: 1920,
+        height: 1080,
+        totalFrames: 60,
+        segments: [{ id: 's1', filePath: '../s1.mp4', startFrame: 0, endFrame: 59, sourceStartFrame: 0 }],
+        cues: [{ startSec: 0.2, endSec: 1.0, text: '第一行\n第二行' }],
+      };
+      const multilineFcpxml = mod.exportFcpxml19(multilineInput);
+      const multilineEdl = mod.exportCmx3600Edl(multilineInput);
+      const multilineEdlRtOk = mod.validateNleTimelineRoundTrip(multilineFcpxml, multilineEdl, { fps: 30, totalFrames: 60, segmentCount: 1, stemCount: 0, expectMutedVideoAudio: false, expectedVideoTracks: ['B'] });
+      const bareLineEdlBad = mod.validateNleTimelineRoundTrip(multilineFcpxml, multilineEdl + 'BARE_INJECTED_LINE\n', { fps: 30, totalFrames: 60, segmentCount: 1, stemCount: 0 });
+      const silentSegFcpxml = mod.exportFcpxml19({ ...multilineInput, segments: [{ id: 's1', filePath: '../s1.mp4', startFrame: 0, endFrame: 59, sourceStartFrame: 0, hasAudio: false }] });
+      const silentSegEdl = mod.exportCmx3600Edl({ ...multilineInput, segments: [{ id: 's1', filePath: '../s1.mp4', startFrame: 0, endFrame: 59, sourceStartFrame: 0, hasAudio: false }] });
+      const silentSegRtOk = mod.validateNleTimelineRoundTrip(silentSegFcpxml, silentSegEdl, { fps: 30, totalFrames: 60, segmentCount: 1, stemCount: 0, expectedVideoTracks: ['V'] });
+      const gainStemBase = {
+        projectName: 'GainMatrix',
+        fps: 30,
+        width: 1920,
+        height: 1080,
+        totalFrames: 60,
+        segments: [{ id: 's1', filePath: '../s1.mp4', startFrame: 0, endFrame: 59, sourceStartFrame: 0 }],
+        audioStems: [{ role: 'music', filePath: '../stems/music.wav', durationFrames: 60, gainDb: -3.021 }],
+        cues: [{ startSec: 0.2, endSec: 0.8, text: 'cue1' }],
+      };
+      const gainMuteXml = mod.exportFcpxml19({ ...gainStemBase, muteVideoAudioWhenStemsAttached: true });
+      const gainMuteEdl = mod.exportCmx3600Edl({ ...gainStemBase, muteVideoAudioWhenStemsAttached: true });
+      const gainMuteRtOk = mod.validateNleTimelineRoundTrip(gainMuteXml, gainMuteEdl, { fps: 30, totalFrames: 60, segmentCount: 1, stemCount: 1, expectMutedVideoAudio: true, expectedVideoTracks: ['V'] });
+      const gainKeepXml = mod.exportFcpxml19({ ...gainStemBase, muteVideoAudioWhenStemsAttached: false });
+      const gainKeepEdl = mod.exportCmx3600Edl({ ...gainStemBase, muteVideoAudioWhenStemsAttached: false });
+      const gainKeepRtOk = mod.validateNleTimelineRoundTrip(gainKeepXml, gainKeepEdl, { fps: 30, totalFrames: 60, segmentCount: 1, stemCount: 1, expectMutedVideoAudio: false, expectedVideoTracks: ['B'] });
+      const mixedSilentMuteOpts = {
+        ...gainStemBase,
+        segments: [
+          { id: 's1', filePath: '../s1.mp4', startFrame: 0, endFrame: 29, sourceStartFrame: 0 },
+          { id: 's2', filePath: '../s2_silent.mp4', startFrame: 30, endFrame: 59, sourceStartFrame: 0, hasAudio: false },
+        ],
+        muteVideoAudioWhenStemsAttached: true,
+      };
+      const mixedSilentMuteXml = mod.exportFcpxml19(mixedSilentMuteOpts);
+      const mixedSilentMuteEdl = mod.exportCmx3600Edl(mixedSilentMuteOpts);
+      const mixedSilentMuteRtOk = mod.validateNleTimelineRoundTrip(mixedSilentMuteXml, mixedSilentMuteEdl, {
+        fps: 30,
+        totalFrames: 60,
+        segmentCount: 2,
+        stemCount: 1,
+        expectMutedVideoAudio: true,
+        expectedVideoTracks: ['V', 'V'],
+      });
+      const edlNoAudioTrackBad = mod.validateNleTimelineRoundTrip(
+        gainMuteXml,
+        gainMuteEdl.split('\n').filter((l) => !/^\d{3}\s+\S+\s+A\s+C\s+/.test(l)).join('\n'),
+        { fps: 30, totalFrames: 60, segmentCount: 1, stemCount: 1, expectMutedVideoAudio: true }
+      );
+      const edlCrlfRtOk = mod.validateNleTimelineRoundTrip(
+        mixedSilentMuteXml,
+        mixedSilentMuteEdl.replace(/\n/g, '\r\n'),
+        { fps: 30, totalFrames: 60, segmentCount: 2, stemCount: 1, expectMutedVideoAudio: true, expectedVideoTracks: ['V', 'V'] }
+      );
+      const xmlBadSeqDur = mod.validateNleTimelineRoundTrip(
+        mixedSilentMuteXml.replace(/(<sequence\b[^>]*\bduration=")[^"]+(")/, '$130/30s$2'),
+        mixedSilentMuteEdl,
+        { fps: 30, totalFrames: 60, segmentCount: 2, stemCount: 1, expectMutedVideoAudio: true }
+      );
+      const xmlBadRef = mod.validateNleTimelineRoundTrip(
+        mixedSilentMuteXml.replace(/(<asset-clip\b[^>]*\bref=")r_v1(")/, '$1r_missing$2'),
+        mixedSilentMuteEdl,
+        { fps: 30, totalFrames: 60, segmentCount: 2, stemCount: 1, expectMutedVideoAudio: true }
+      );
+      const edlMidGapBad = mod.validateNleTimelineRoundTrip(
+        mixedSilentMuteXml,
+        mixedSilentMuteEdl.replace('00:00:01:00 00:00:02:00', '00:00:01:05 00:00:02:00'),
+        { fps: 30, totalFrames: 60, segmentCount: 2, stemCount: 1, expectMutedVideoAudio: true }
+      );
+      const edlCutShift1fBad = mod.validateNleTimelineRoundTrip(
+        mixedSilentMuteXml,
+        mixedSilentMuteEdl
+          .replace('00:00:00:00 00:00:01:00 00:00:00:00 00:00:01:00', '00:00:00:00 00:00:01:01 00:00:00:00 00:00:01:01')
+          .replace('00:00:00:00 00:00:01:00 00:00:01:00 00:00:02:00', '00:00:00:00 00:00:00:29 00:00:01:01 00:00:02:00'),
+        { fps: 30, totalFrames: 60, segmentCount: 2, stemCount: 1, expectMutedVideoAudio: true }
+      );
+      const edlSrcShiftBad = mod.validateNleTimelineRoundTrip(
+        mixedSilentMuteXml,
+        mixedSilentMuteEdl.replace('00:00:00:00 00:00:01:00 00:00:00:00 00:00:01:00', '00:00:00:05 00:00:01:05 00:00:00:00 00:00:01:00'),
+        { fps: 30, totalFrames: 60, segmentCount: 2, stemCount: 1, expectMutedVideoAudio: true }
+      );
+      const xmlRepointAssetBad = mod.validateNleTimelineRoundTrip(
+        mixedSilentMuteXml.replace(/(<asset-clip\b[^>]*\bref=")r_v2(")/, '$1r_v1$2'),
+        mixedSilentMuteEdl,
+        { fps: 30, totalFrames: 60, segmentCount: 2, stemCount: 1, expectMutedVideoAudio: true }
+      );
+      const dblSpaceOpts = {
+        projectName: 'DoubleSpace',
+        fps: 30,
+        width: 160,
+        height: 90,
+        totalFrames: 60,
+        segments: [
+          { id: 's1', filePath: '../cut  a.mp4', startFrame: 0, endFrame: 29, sourceStartFrame: 0, hasAudio: false },
+          { id: 's2', filePath: '../cut  a.mp4', startFrame: 30, endFrame: 59, sourceStartFrame: 30, hasAudio: false },
+        ],
+        audioStems: [
+          { role: 'music', filePath: '../stems/sfx  2.wav', durationFrames: 60, gainDb: 0 },
+          { role: 'foley', filePath: '../stems/foley.wav', durationFrames: 60, gainDb: -2.5 },
+        ],
+      };
+      const dblSpaceXml = mod.exportFcpxml19(dblSpaceOpts);
+      const dblSpaceEdl = mod.exportCmx3600Edl(dblSpaceOpts);
+      const dblSpaceExp = {
+        fps: 30,
+        totalFrames: 60,
+        segmentCount: 2,
+        stemCount: 2,
+        segments: dblSpaceOpts.segments,
+        audioStems: [
+          { role: 'music', filePath: '../stems/sfx  2.wav', clipDurationFrames: 60, assetDurationFrames: 60, gainDb: 0 },
+          { role: 'foley', filePath: '../stems/foley.wav', clipDurationFrames: 60, assetDurationFrames: 60, gainDb: -2.5 },
+        ],
+      };
+      const dblSpaceRtOk = mod.validateNleTimelineRoundTrip(dblSpaceXml, dblSpaceEdl, dblSpaceExp);
+      const dblSpaceBadCases = [
+        ['audio-offset-12', dblSpaceXml.replace('lane="-1" offset="0s"', 'lane="-1" offset="12/30s"'), dblSpaceEdl],
+        ['audio-xml-negative-offset', dblSpaceXml.replace('lane="-1" offset="0s"', 'lane="-1" offset="-12/30s"'), dblSpaceEdl],
+        ['audio-xml-bad-offset', dblSpaceXml.replace('lane="-1" offset="0s"', 'lane="-1" offset="invalid"'), dblSpaceEdl],
+        ['audio-both-wrong-file', dblSpaceXml.replace('ref="r_a1" lane="-1"', 'ref="r_a2" lane="-1"'), dblSpaceEdl.replace('FILE: ../stems/sfx  2.wav', 'FILE: ../stems/foley.wav')],
+        ['audio-xml-role', dblSpaceXml.replace('audioRole="music"', 'audioRole="foley"'), dblSpaceEdl],
+        ['audio-edl-role', dblSpaceXml, dblSpaceEdl.replace('ROLE: music', 'ROLE: foley')],
+        ['audio-xml-gain', dblSpaceXml.replace('amount="-2.5dB"', 'amount="+10dB"'), dblSpaceEdl],
+        ['audio-zero-drop-xml', dblSpaceXml.replace('<adjust-volume amount="-2.5dB"/>', ''), dblSpaceEdl],
+        ['audio-edl-gain', dblSpaceXml, dblSpaceEdl.replace('GAIN: -2.5dB', 'GAIN: +10dB')],
+        ['audio-zero-gain', dblSpaceXml.replace('audioRole="music"/>', 'audioRole="music"><adjust-volume amount="+10dB"/></asset-clip>'), dblSpaceEdl],
+        ['audio-wrong-xml-lane', dblSpaceXml.replace('lane="-2"', 'lane="-4"').replace('amount="-2.5dB"', 'amount="+10dB"'), dblSpaceEdl],
+        ['video-no-stream', dblSpaceXml.replace('hasVideo="1"', 'hasVideo="0"'), dblSpaceEdl],
+        ['audio-xml-noaudio', dblSpaceXml.replace('id="r_a1" name="music" start="0s" duration="60/30s" hasAudio="1"', 'id="r_a1" name="music" start="0s" duration="60/30s" hasAudio="0"'), dblSpaceEdl],
+        ['video-edl-extra-event', dblSpaceXml, dblSpaceEdl + '005  S2       V     D    010 00:00:00:00 00:00:01:00 00:00:01:00 00:00:02:00\n'],
+        ['video-edl-extra-broken', dblSpaceXml, dblSpaceEdl + '099  BROKEN\n'],
+      ].map(([label, x, e]) => ({ label, ok: mod.validateNleTimelineRoundTrip(x, e, dblSpaceExp).ok }));
+      // #11, #18, #22 twin regressions in TimelineSync.ts
+      const escRoleTsOpts = {
+        projectName: 'EscRoleTs',
+        fps: 30,
+        width: 160,
+        height: 90,
+        totalFrames: 30,
+        segments: [{ id: 's1', filePath: 'file:///C:/dir/cut #1.mp4', startFrame: 0, endFrame: 29, sourceStartFrame: 0, hasAudio: false }],
+        audioStems: [{ role: 'bgm&lt;main&gt;', filePath: '../stems/m.wav', durationFrames: 30, gainDb: 0 }],
+      };
+      const escRoleTsXml = mod.exportFcpxml19(escRoleTsOpts);
+      const escRoleTsEdl = mod.exportCmx3600Edl(escRoleTsOpts);
+      const escRoleTsRtOk = mod.validateNleTimelineRoundTrip(escRoleTsXml, escRoleTsEdl, {
+        fps: 30,
+        totalFrames: 30,
+        segmentCount: 1,
+        stemCount: 1,
+        segments: escRoleTsOpts.segments,
+        audioStems: [{ role: 'bgm&lt;main&gt;', filePath: '../stems/m.wav', clipDurationFrames: 30, assetDurationFrames: 30, gainDb: 0 }],
+      });
+      const geoNanRes = mod.parseGeoJsonToSandbox({
+        type: 'FeatureCollection',
+        features: [
+          { type: 'Feature', properties: { name: 'BadPt', value: 1 }, geometry: { type: 'Point', coordinates: [NaN, 30] } },
+          { type: 'Feature', properties: { name: 'GoodPt', value: 1 }, geometry: { type: 'Point', coordinates: [120, 30] } },
+        ],
+      });
+      const choiceNumColorErr = mod.parseChoiceShorthand(JSON.stringify({ sceneOverrides: { sceneA: { accentColor: 123 } } }));
+      return {
+        srtText: srtCues[0]?.text ?? '',
+        formattedSrt,
+        choiceOk,
+        choiceEmptySub,
+        choiceBadNum,
+        geoParsed,
+        creditBoundary,
+        nonCreditTail,
+        multilineEdl,
+        multilineEdlRtOk,
+        bareLineEdlBad,
+        silentSegRtOk,
+        gainMuteXml,
+        gainMuteEdl,
+        gainMuteRtOk,
+        gainKeepXml,
+        gainKeepEdl,
+        gainKeepRtOk,
+        mixedSilentMuteRtOk,
+        edlNoAudioTrackBad,
+        edlCrlfRtOk,
+        xmlBadSeqDur,
+        xmlBadRef,
+        edlMidGapBad,
+        edlCutShift1fBad,
+        edlSrcShiftBad,
+        xmlRepointAssetBad,
+        dblSpaceEdl,
+        dblSpaceRtOk,
+        dblSpaceBadCases,
+        escRoleTsXml,
+        escRoleTsRtOk,
+        geoNanRes,
+        choiceNumColorErr,
+      };
+    };
+    const assertTimelineSyncOutputs = ({ twoSegOut, edlSync, offsetXml, rtOk, rtBad, extraSync }) => {
+      assert.equal(rtOk.ok, true, `Expected TimelineSync round-trip ok, got ${JSON.stringify(rtOk.errors)}`);
+      assert.ok(twoSegOut.includes('../cut%2302.mp4'), 'TimelineSync must encode # to %23');
+      assert.ok(!twoSegOut.includes('value="oob"'), 'TimelineSync must omit out-of-range markers beyond totalFrames');
+      assert.ok(!edlSync.includes('oob_edl'), 'TimelineSync exportCmx3600Edl must omit out-of-range cues beyond totalFrames');
+      const offsetStemM = offsetXml.match(/<asset-clip[^>]*lane="-1"[^>]*>/);
+      assert.ok(offsetStemM && offsetStemM[0].includes('offset="30/30s"'), 'TimelineSync must align stem offset with first segment sourceStartFrame=30');
+      assert.ok(twoSegOut.includes('<adjust-volume amount="-96dB"/>'), 'TimelineSync must mute video audio when stems attached');
+      const stemIdx = twoSegOut.indexOf('lane="-1"');
+      const adjIdx = twoSegOut.indexOf('<adjust-volume amount="-96dB"/>');
+      assert.ok(adjIdx >= 0 && stemIdx > adjIdx, 'TimelineSync <adjust-volume> must appear before lane="-1" stems per FCPXML DTD');
+      const s2ClipM = twoSegOut.match(/<asset-clip[^>]*name="s2"[^>]*>([\s\S]*?)<\/asset-clip>/);
+      assert.ok(s2ClipM && s2ClipM[1].includes('start="6/30s"') && s2ClipM[1].includes('value="second"'), 'TimelineSync must place second-segment marker on s2 with local start=6/30s');
+      assert.equal(rtBad.ok, false, 'TimelineSync validateNleTimelineRoundTrip must catch out-of-bounds marker inside clip s1');
+      assert.equal(extraSync.srtText, '&lt;i&gt;hi&lt;/i&gt; x < 10 && y > 5', 'parseSrt must single-pass decode &amp;lt; and preserve math comparisons');
+      assert.ok(extraSync.formattedSrt.includes('line1\nline2') && !extraSync.formattedSrt.includes('line1\n\nline2'), 'formatSrt must fold blank lines inside cue text');
+      assert.equal(extraSync.choiceOk?.errors?.length, 0, `parseChoiceShorthand unexpected errors: ${JSON.stringify(extraSync.choiceOk?.errors)}`);
+      assert.equal(extraSync.choiceOk?.fontPreset, 'brush-monument');
+      assert.equal(extraSync.choiceOk?.creditText, 'A, B');
+      assert.equal(extraSync.choiceOk?.sceneOverrides?.sceneA?.durationScale, 1.5);
+      assert.equal(extraSync.choiceOk?.sceneOverrides?.sceneA?.accentColor, '#D4AF37');
+      assert.ok((extraSync.choiceEmptySub?.errors?.length ?? 0) > 0, 'parseChoiceShorthand must reject empty sub=');
+      assert.equal(extraSync.choiceEmptySub?.subtitleBottomPx, undefined);
+      assert.ok((extraSync.choiceBadNum?.errors?.length ?? 0) > 0, 'parseChoiceShorthand must reject invalid empty numeric prop');
+      assert.equal(Object.prototype.hasOwnProperty.call(extraSync.choiceBadNum?.sceneOverrides ?? {}, 'sceneA'), false, 'parseChoiceShorthand must not leave empty {} key on failed scene.prop');
+      assert.equal(extraSync.geoParsed?.pins?.length, 1, 'parseGeoJsonToSandbox must ignore blank polygon without finite value');
+      assert.equal(extraSync.geoParsed?.pins?.[0]?.sublabel, undefined, 'parseGeoJsonToSandbox must not coerce null value to 0 in sublabel');
+      assert.equal(extraSync.geoParsed?.peaks?.[0]?.height, 0.58, 'parseGeoJsonToSandbox must fall back to default height 0.58 for null value');
+      assert.equal(extraSync.creditBoundary?.sceneId, 'credit', 'locateFeedbackTimecode must map sec===contentDurationSec to credit when showCredit=true');
+      assert.equal(extraSync.nonCreditTail?.sceneId, 'act-2', 'locateFeedbackTimecode must map tail sec to last scene when showCredit=false');
+      assert.equal(
+        extraSync.multilineEdl.split(/\r?\n/).some((l) => l.trim().length > 0 && !/^(?:TITLE:|FCM:|\d{3}\s|\*\s)/.test(l)),
+        false,
+        'exportCmx3600Edl must strip newlines in projectName and cue text'
+      );
+      assert.equal(extraSync.bareLineEdlBad.ok, false, 'validateNleTimelineRoundTrip must reject malformed bare lines in EDL');
+      assert.equal(extraSync.multilineEdlRtOk?.ok, true, `Stemless AV round-trip failed: ${JSON.stringify(extraSync.multilineEdlRtOk?.errors)}`);
+      assert.equal(extraSync.silentSegRtOk?.ok, true, `Silent segment V-track round-trip failed: ${JSON.stringify(extraSync.silentSegRtOk?.errors)}`);
+      assert.equal(extraSync.gainMuteRtOk?.ok, true, `Muted master + gained stem round-trip failed: ${JSON.stringify(extraSync.gainMuteRtOk?.errors)}`);
+      assert.equal(extraSync.gainKeepRtOk?.ok, true, `Keep video audio + gained stem round-trip failed: ${JSON.stringify(extraSync.gainKeepRtOk?.errors)}`);
+      assert.equal(extraSync.mixedSilentMuteRtOk?.ok, true, `Mixed audio + silent self-closing segment muted round-trip failed: ${JSON.stringify(extraSync.mixedSilentMuteRtOk?.errors)}`);
+      assert.equal(extraSync.edlNoAudioTrackBad?.ok, false, 'TimelineSync validateNleTimelineRoundTrip must reject missing EDL A stem event when stemCount > 0');
+      assert.equal(extraSync.edlCrlfRtOk?.ok, true, `TimelineSync CRLF EDL round-trip failed: ${JSON.stringify(extraSync.edlCrlfRtOk?.errors)}`);
+      assert.equal(extraSync.xmlBadSeqDur?.ok, false, 'TimelineSync validateNleTimelineRoundTrip must reject mismatched <sequence duration>');
+      assert.equal(extraSync.xmlBadRef?.ok, false, 'TimelineSync validateNleTimelineRoundTrip must reject missing <asset-clip ref>');
+      assert.equal(extraSync.edlMidGapBad?.ok, false, 'TimelineSync validateNleTimelineRoundTrip must reject tampered intermediate EDL cut');
+      assert.equal(extraSync.edlCutShift1fBad?.ok, false, 'TimelineSync validateNleTimelineRoundTrip must reject 1-frame contiguous cut shift between FCPXML and EDL');
+      assert.equal(extraSync.edlSrcShiftBad?.ok, false, 'TimelineSync validateNleTimelineRoundTrip must reject simultaneous EDL source in/out shift');
+      assert.equal(extraSync.xmlRepointAssetBad?.ok, false, 'TimelineSync validateNleTimelineRoundTrip must reject repointing clip #2 to clip #1 declared asset');
+      assert.ok(extraSync.dblSpaceEdl?.includes('* FROM CLIP NAME: ../cut  a.mp4'), 'exportCmx3600Edl must preserve consecutive spaces in video path');
+      assert.ok(extraSync.dblSpaceEdl?.includes('FILE: ../stems/sfx  2.wav'), 'exportCmx3600Edl must preserve consecutive spaces in audio stem path');
+      assert.equal(extraSync.dblSpaceRtOk?.ok, true, `Double-space two-stem TimelineSync round-trip failed: ${JSON.stringify(extraSync.dblSpaceRtOk?.errors)}`);
+      for (const badCase of extraSync.dblSpaceBadCases ?? []) {
+        assert.equal(badCase.ok, false, `TimelineSync validateNleTimelineRoundTrip must reject tampered '${badCase.label}'`);
+      }
+      assert.ok(extraSync.gainKeepXml.includes('amount="-3.021dB"') && !extraSync.gainKeepXml.includes('amount="-96dB"'));
+      assert.notEqual(extraSync.gainMuteEdl, extraSync.gainKeepEdl, 'exportCmx3600Edl must change V->B when muteVideoAudioWhenStemsAttached=false');
+      assert.ok(extraSync.escRoleTsXml.includes('file:///C:/dir/cut%20%231.mp4'), 'TimelineSync toFcpxmlMediaSrc must percent-encode # and spaces in file:// URIs');
+      assert.equal(extraSync.escRoleTsRtOk?.ok, true, `TimelineSync single-pass XML unescape roundtrip failed: ${JSON.stringify(extraSync.escRoleTsRtOk?.errors)}`);
+      assert.equal(extraSync.geoNanRes?.pins?.length, 1, 'parseGeoJsonToSandbox must drop NaN coordinate features');
+      assert.ok((extraSync.choiceNumColorErr?.errors?.length ?? 0) > 0, 'parseChoiceShorthand JSON must reject numeric accentColor');
+    };
+    const runCrossNlePairs = (mod) => {
+      for (const pair of crossPairsPayload) {
+        const res = mod.validateNleTimelineRoundTrip(pair.fcpxml, pair.edl, pair.expected);
+        assert.equal(res.ok, true, `Cross CLI -> TimelineSync roundtrip '${pair.label}' failed: ${JSON.stringify(res.errors)}`);
+      }
+    };
+    if (tsCompilerPath) {
+      const ts = createRequire(import.meta.url)(tsCompilerPath);
+      const compiledSync = ts.transpileModule(tsCodeRaw, {
+        compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS, strict: true },
+      }).outputText;
+      const syncMod = { exports: {} };
+      const fn = new Function('exports', 'module', 'require', compiledSync);
+      fn(syncMod.exports, syncMod, createRequire(tsSrcPath));
+      const twoSegOut = syncMod.exports.exportFcpxml19(syncArg1);
+      const edlSync = syncMod.exports.exportCmx3600Edl(syncArg2);
+      const offsetXml = syncMod.exports.exportFcpxml19(syncArgOffset);
+      const rtOk = syncMod.exports.validateNleTimelineRoundTrip(twoSegOut, edlSync, syncRtOpts);
+      const rtBad = syncMod.exports.validateNleTimelineRoundTrip(buildBadSyncMarkerXml(twoSegOut), edlSync, syncRtOpts);
+      const extraSync = runTimelineSyncExtraAssertions(syncMod.exports);
+      assertTimelineSyncOutputs({ twoSegOut, edlSync, offsetXml, rtOk, rtBad, extraSync });
+      runCrossNlePairs(syncMod.exports);
+    } else if (Number(process.versions.node.split('.')[0]) >= 22) {
+      const nodeTsEval = [
+        'const mod = await import(process.env.TIMELINE_SYNC_URL);',
+        'const p = JSON.parse(process.env.TIMELINE_SYNC_PAYLOAD);',
+        'const twoSegOut = mod.exportFcpxml19(p.syncArg1);',
+        'const edlSync = mod.exportCmx3600Edl(p.syncArg2);',
+        'const offsetXml = mod.exportFcpxml19(p.syncArgOffset);',
+        'const rtOk = mod.validateNleTimelineRoundTrip(twoSegOut, edlSync, p.rtOpts);',
+        `const badXml = (${buildBadSyncMarkerXml.toString()})(twoSegOut);`,
+        'const rtBad = mod.validateNleTimelineRoundTrip(badXml, edlSync, p.rtOpts);',
+        `const extraSync = (${runTimelineSyncExtraAssertions.toString()})(mod);`,
+        'const crossResults = p.crossPairsPayload.map((pair) => ({ label: pair.label, res: mod.validateNleTimelineRoundTrip(pair.fcpxml, pair.edl, pair.expected) }));',
+        'process.stdout.write(JSON.stringify({ twoSegOut, edlSync, offsetXml, rtOk, rtBad, extraSync, crossResults }));',
+      ].join(' ');
+      const tsRun = spawnSync(process.execPath, ['--no-warnings', '--input-type=module', '-e', nodeTsEval], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          TIMELINE_SYNC_URL: pathToFileURL(tsSrcPath).href,
+          TIMELINE_SYNC_PAYLOAD: JSON.stringify({ syncArg1, syncArg2, syncArgOffset, rtOpts: syncRtOpts, crossPairsPayload }),
+        },
+      });
+      assert.equal(tsRun.status, 0, `TimelineSync Node native TS check failed: ${tsRun.stderr || tsRun.stdout}`);
+      const tsParsed = JSON.parse(tsRun.stdout);
+      assertTimelineSyncOutputs(tsParsed);
+      for (const cr of tsParsed.crossResults) {
+        assert.equal(cr.res.ok, true, `Cross CLI -> TimelineSync roundtrip '${cr.label}' failed: ${JSON.stringify(cr.res.errors)}`);
+      }
+    } else {
+      assert.ok(tsCodeRaw.includes('encodeURIComponent') && tsCodeRaw.includes('adjust-volume') && tsCodeRaw.includes('markersBySeg'), 'TimelineSync.ts must contain URI encoding, stem mute, and per-segment marker logic');
+    }
+    console.log('TIMELINE_SYNC_NLE_ROUNDTRIP_OK=1');
+  } finally {
+    if (path.dirname(tmpCrossDir) === tempBase && path.basename(tmpCrossDir).startsWith('cinema-tsync-nle-')) {
+      fs.rmSync(tmpCrossDir, { recursive: true, force: true });
+    }
+  }
+}
+
+function runWorkflowToolsRegression() {
+  const requiredScripts = [
+    'cinema-voice.mjs',
+    'project-pack.mjs',
+    'render-variants.mjs',
+    'jianying-pack.mjs',
+    'init-project.mjs',
+    'qa-gate-runner.mjs',
+  ];
+  for (const file of requiredScripts) {
+    assert.ok(
+      fs.lstatSync(path.join(SCRIPT_DIR, file), { throwIfNoEntry: false })?.isFile(),
+      `Missing required workflow tool script: ${file}`
+    );
+  }
+  const runNode = (args, label, opts = {}) => {
+    const res = spawnSync(process.execPath, args, {
+      cwd: opts.cwd ?? PLUGIN_ROOT,
+      env: opts.env ?? process.env,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      maxBuffer: 16 * 1024 * 1024,
+      timeout: opts.timeout ?? 240_000,
+      windowsHide: true,
+    });
+    if (res.error) throw res.error;
+    if (!opts.allowFailure && res.status !== 0) {
+      if (res.stdout) process.stdout.write(res.stdout);
+      if (res.stderr) process.stderr.write(res.stderr);
+      throw new Error(`${label} failed (exit ${res.status ?? res.signal ?? 'unknown'})`);
+    }
+    return res;
+  };
+  const runMediaBin = (bin, args, label) => {
+    const res = spawnSync(bin, args, {
+      cwd: PLUGIN_ROOT,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      maxBuffer: 16 * 1024 * 1024,
+      timeout: 120_000,
+      windowsHide: true,
+    });
+    if (res.error?.code === 'ENOENT') {
+      throw new Error(`Workflow tools regression requires ${bin} on PATH.`);
+    }
+    if (res.error) throw res.error;
+    assert.equal(res.status, 0, `${label} failed (${res.stderr || res.status})`);
+    return res;
+  };
+  runMediaBin('ffmpeg', ['-version'], 'Check ffmpeg');
+  runMediaBin('ffprobe', ['-version'], 'Check ffprobe');
+
+  // Strip provider API keys so optional voice tests run strictly offline against mocked transport.
+  const offlineEnv = Object.fromEntries(
+    Object.entries(process.env).filter(
+      ([key]) => !/^(?:DASHSCOPE_API_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|MINIMAX_API_KEY)$/i.test(key)
+    )
+  );
+  const voiceRes = runNode([path.join(SCRIPT_DIR, 'cinema-voice.mjs'), '--self-test'], 'cinema-voice --self-test', {
+    env: offlineEnv,
+  });
+  const voicePassed = voiceRes.stdout
+    .split(/\r?\n/)
+    .some((line) => line.startsWith('CINEMA_VOICE_SELFTEST_OK=1'));
+  assert.ok(voicePassed, 'Expected CINEMA_VOICE_SELFTEST_OK=1 from cinema-voice.mjs --self-test');
+  console.log('CINEMA_VOICE_SELFTEST_OK=1');
+
+  const tempBase = fs.realpathSync(os.tmpdir());
+  const wfTemp = fs.mkdtempSync(path.join(tempBase, 'cinema-workflow-tools-'));
+  try {
+    // 0b. cinema-voice.mjs check-cast CLI regression (strict 1-to-1 casting guard, strictly offline)
+    const voiceScript = path.join(SCRIPT_DIR, 'cinema-voice.mjs');
+    const castDir = path.join(wfTemp, 'cast');
+    fs.mkdirSync(castDir, { recursive: true });
+    const writeCastPlan = (name, doc) => {
+      const file = path.join(castDir, name);
+      fs.writeFileSync(file, JSON.stringify(doc, null, 2) + '\n', 'utf8');
+      return file;
+    };
+    const modelPlus = 'qwen-audio-3.1-tts-plus';
+    const modelFlash = 'qwen-audio-3.1-tts-flash';
+    const voiceA = `${modelPlus}-zhangsan-mock`;
+    const voiceB = `${modelFlash}-lisi-mock`;
+    const hashA = 'a'.repeat(64);
+    const hashB = 'b'.repeat(64);
+    const validCastPlan = writeCastPlan('valid-cast.json', {
+      version: 1,
+      roles: {
+        narrator: { voiceId: voiceA, model: modelPlus, authorized: true, roleName: '主讲人', memberId: 'zhangsan', memberName: '张三', sampleSha256: hashA },
+        student: { voiceId: voiceB, model: modelFlash, authorized: true, roleName: '提问学员', memberId: 'lisi', memberName: '李四', sampleSha256: hashB },
+      },
+      chapters: [
+        { id: 'c1', role: 'narrator', text: '大家好。' },
+        { id: 'c2', role: 'student', text: '请问这步怎么做？' },
+      ],
+    });
+    const castOkRes = runNode([voiceScript, 'check-cast', '--plan', validCastPlan], 'cinema-voice check-cast valid 1-to-1', {
+      env: offlineEnv,
+    });
+    const castOkJson = JSON.parse(castOkRes.stdout);
+    assert.equal(castOkJson.ok, true);
+    assert.equal(castOkJson.oneToOneStrict, true);
+    assert.equal(castOkJson.cast.length, 2);
+
+    const sharedVoicePlan = writeCastPlan('shared-voice.json', {
+      version: 1,
+      roles: {
+        narrator: { voiceId: voiceA, model: modelPlus, authorized: true, roleName: '甲角色', memberId: 'zhangsan', memberName: '张三', sampleSha256: hashA },
+        guest: { voiceId: voiceA, model: modelPlus, authorized: true, roleName: '乙角色', memberId: 'zhangsan', memberName: '张三', sampleSha256: hashA },
+      },
+      chapters: [
+        { id: 'c1', role: 'narrator', text: '台词一。' },
+        { id: 'c2', role: 'guest', text: '台词二。' },
+      ],
+    });
+    const sharedRejected = runNode([voiceScript, 'check-cast', '--plan', sharedVoicePlan], 'cinema-voice reject shared voice by default', {
+      env: offlineEnv,
+      allowFailure: true,
+    });
+    assert.notEqual(sharedRejected.status, 0);
+    const sharedAllowed = runNode([voiceScript, 'check-cast', '--plan', sharedVoicePlan, '--allow-shared-voice'], 'cinema-voice allow explicit shared voice', {
+      env: offlineEnv,
+    });
+    assert.equal(JSON.parse(sharedAllowed.stdout).oneToOneStrict, false);
+
+    const duplicateMemberPlan = writeCastPlan('dup-member.json', {
+      version: 1,
+      roles: {
+        narrator: { voiceId: voiceA, model: modelPlus, authorized: true, roleName: '主讲', memberId: 'zhangsan', memberName: '张三' },
+        student: { voiceId: voiceB, model: modelFlash, authorized: true, roleName: '学员', memberId: 'zhangsan', memberName: '李四' },
+      },
+      chapters: [
+        { id: 'c1', role: 'narrator', text: '台词一。' },
+        { id: 'c2', role: 'student', text: '台词二。' },
+      ],
+    });
+    assert.notEqual(
+      runNode([voiceScript, 'check-cast', '--plan', duplicateMemberPlan], 'cinema-voice reject duplicate memberId', {
+        env: offlineEnv,
+        allowFailure: true,
+      }).status,
+      0
+    );
+
+    const unusedRolePlan = writeCastPlan('unused-role.json', {
+      version: 1,
+      roles: {
+        narrator: { voiceId: voiceA, model: modelPlus, authorized: true, roleName: '主讲人', memberId: 'zhangsan' },
+        student: { voiceId: voiceB, model: modelFlash, authorized: true, roleName: '学员', memberId: 'lisi' },
+      },
+      chapters: [{ id: 'c1', role: 'narrator', text: '仅主讲人台词。' }],
+    });
+    assert.notEqual(
+      runNode([voiceScript, 'check-cast', '--plan', unusedRolePlan], 'cinema-voice reject unused role by default', {
+        env: offlineEnv,
+        allowFailure: true,
+      }).status,
+      0
+    );
+    const unusedAllowed = runNode([voiceScript, 'check-cast', '--plan', unusedRolePlan, '--allow-unused-roles'], 'cinema-voice allow partial scene cast', {
+      env: offlineEnv,
+    });
+    assert.equal(JSON.parse(unusedAllowed.stdout).allowUnusedRoles, true);
+
+    const upperHashPlan = writeCastPlan('upper-sha-cast.json', {
+      version: 1,
+      roles: {
+        narrator: { voiceId: voiceA, model: modelPlus, authorized: true, roleName: '主讲人', memberId: 'zhangsan', sampleSha256: hashA.toUpperCase() },
+        student: { voiceId: voiceB, model: modelFlash, authorized: true, roleName: '学员', memberId: 'lisi', sampleSha256: hashB.toUpperCase() },
+      },
+      chapters: [{ id: 'c1', role: 'narrator', text: '甲。' }, { id: 'c2', role: 'student', text: '乙。' }],
+    });
+    const upperCastJson = JSON.parse(runNode([voiceScript, 'check-cast', '--plan', upperHashPlan], 'cinema-voice accept uppercase sha256', { env: offlineEnv }).stdout);
+    assert.equal(upperCastJson.cast[0].sampleSha256, hashA);
+
+    const dupCaseHashPlan = writeCastPlan('dup-case-sha.json', {
+      version: 1,
+      roles: {
+        narrator: { voiceId: voiceA, model: modelPlus, authorized: true, roleName: '甲', memberId: 'zhangsan', sampleSha256: hashA },
+        student: { voiceId: voiceB, model: modelFlash, authorized: true, roleName: '乙', memberId: 'lisi', sampleSha256: hashA.toUpperCase() },
+      },
+      chapters: [{ id: 'c1', role: 'narrator', text: '甲。' }, { id: 'c2', role: 'student', text: '乙。' }],
+    });
+    assert.notEqual(
+      runNode([voiceScript, 'check-cast', '--plan', dupCaseHashPlan], 'cinema-voice reject case-variant duplicate sha256', {
+        env: offlineEnv,
+        allowFailure: true,
+      }).status,
+      0
+    );
+
+    const secretCastPlan = writeCastPlan('secret-cast.json', {
+      version: 1,
+      roles: { narrator: { voiceId: voiceA, model: modelPlus, authorized: true, roleName: '主讲人', memberId: 'zhangsan' } },
+      chapters: [{ id: 'c1', role: 'narrator', text: '台词', instruction: 'sk' + '-1234567890abcdef1234567890' }],
+    });
+    assert.notEqual(
+      runNode([voiceScript, 'check-cast', '--plan', secretCastPlan], 'cinema-voice reject secret in check-cast', {
+        env: offlineEnv,
+        allowFailure: true,
+      }).status,
+      0
+    );
+    console.log('VOICE_CAST_GUARD_OK=1');
+
+    // 1. project-pack.mjs regression (portable bundle, verification, tamper detection, privacy & dependency guards)
+    const packScript = path.join(SCRIPT_DIR, 'project-pack.mjs');
+    const packBase = path.join(wfTemp, 'pack');
+    const area1 = path.join(packBase, 'case1');
+    const proj1 = path.join(area1, 'source project');
+    const writeProj1 = (rel, data) => {
+      const dest = path.join(proj1, rel);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.writeFileSync(dest, data);
+    };
+    writeProj1('package.json', JSON.stringify({ name: 'project-pack-test', private: true }));
+    writeProj1(
+      'src/index.ts',
+      [
+        "import { staticFile } from 'remotion';",
+        "import './sub/setup.js';",
+        "staticFile('fonts/" + "test.woff2');",
+        'staticFile(`media/image.svg`);',
+      ].join('\n')
+    );
+    writeProj1('src/sub/setup.ts', 'export const n = 1;\n');
+    writeProj1('public/fonts/test.woff2', Buffer.from('app font'));
+    writeProj1('public/media/image.svg', '<svg/>');
+    writeProj1('node_modules/package-a/index.js', 'excluded');
+    writeProj1('out/old.mp4', 'excluded');
+    writeProj1('custom/notes.txt', 'excluded');
+    writeProj1('production.env.local', 'excluded');
+
+    const packed1 = path.join(area1, 'published project');
+    const pack1Res = runNode([packScript, '--project', proj1, '--out', packed1], 'project-pack clean bundle');
+    assert.ok(pack1Res.stdout.includes('PROJECT_PACK_OK=1'), 'Expected PROJECT_PACK_OK=1');
+    const manifest1 = JSON.parse(fs.readFileSync(path.join(packed1, 'project-pack-manifest.json'), 'utf8'));
+    assert.deepEqual(
+      manifest1.files.map(({ path: name }) => name),
+      ['package.json', 'public/fonts/test.woff2', 'public/media/image.svg', 'src/index.ts', 'src/sub/setup.ts']
+    );
+    assert.equal(manifest1.status, 'no-known-blockers');
+    assert.deepEqual(manifest1.unresolved, []);
+
+    const relocated1 = path.join(area1, 'independent work');
+    fs.renameSync(packed1, relocated1);
+    fs.renameSync(proj1, path.join(area1, 'original not available'));
+    const verifyOk = runNode([packScript, '--verify', relocated1], 'project-pack verify relocated');
+    assert.ok(verifyOk.stdout.includes('PROJECT_PACK_VERIFY_OK=1'));
+    fs.writeFileSync(path.join(relocated1, 'public/media/image.svg'), '<svg changed="1"/>');
+    const verifyTampered = runNode([packScript, '--verify', relocated1], 'project-pack detect tampering', { allowFailure: true });
+    assert.equal(verifyTampered.status, 1);
+    assert.match(verifyTampered.stderr, /missing or changed: public\/media\/image\.svg/);
+
+    const area2 = path.join(packBase, 'case2');
+    const proj2 = path.join(area2, 'unsafe project');
+    const writeProj2 = (rel, data) => {
+      const dest = path.join(proj2, rel);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.writeFileSync(dest, data);
+    };
+    writeProj2(
+      'package.json',
+      JSON.stringify({ name: 'project-pack-test', private: true, dependencies: { 'missing-local': 'file:../missing-local' } })
+    );
+    writeProj2(
+      'src/index.ts',
+      [
+        "staticFile('assets/missing.png');",
+        'staticFile(assetName);',
+        "staticFile('junction/personal.svg');",
+        "new URL('../../outside/personal.svg', import.meta.url);",
+      ].join('\n')
+    );
+    writeProj2('src/settings.ts', ['export const api', 'Key = "unverified-test-value-1234567";'].join(''));
+    writeProj2('src/machine.ts', 'export const media = "C:/' + 'Users/' + 'Example/Desktop/safe";');
+    writeProj2('src/credentials.json', '{}');
+    writeProj2('.env.local', 'EXAMPLE=1');
+    fs.mkdirSync(path.join(proj2, 'public'), { recursive: true });
+    const outside2 = path.join(area2, 'outside');
+    fs.mkdirSync(outside2, { recursive: true });
+    fs.writeFileSync(path.join(outside2, 'personal.svg'), '<svg/>');
+    fs.symlinkSync(outside2, path.join(proj2, 'public/junction'), process.platform === 'win32' ? 'junction' : 'dir');
+
+    const blockedOut2 = path.join(area2, 'output');
+    const blockedPack2 = runNode([packScript, '--project', proj2, '--out', blockedOut2], 'project-pack reject unsafe', {
+      allowFailure: true,
+    });
+    assert.equal(blockedPack2.status, 1);
+    assert.equal(fs.existsSync(blockedOut2), false);
+    assert.match(blockedPack2.stderr, /No package created/);
+
+    const partialPack2 = runNode(
+      [packScript, '--project', proj2, '--out', blockedOut2, '--allow-missing'],
+      'project-pack partial bundle'
+    );
+    assert.ok(partialPack2.stdout.includes('PROJECT_PACK_OK=1'));
+    const mf2 = JSON.parse(fs.readFileSync(path.join(blockedOut2, 'project-pack-manifest.json'), 'utf8'));
+    assert.equal(mf2.status, 'partial');
+    assert.equal(mf2.unresolved.length, 4);
+    assert.ok(mf2.uncertain.some(({ reason }) => reason === 'computed-reference-not-statically-verifiable'));
+    assert.equal(mf2.excludedCounts['possible-embedded-secret'], 1);
+    assert.equal(mf2.excludedCounts['embedded-private-absolute-path'], 1);
+    assert.ok(mf2.unresolved.some(({ reason }) => reason === 'link'));
+    assert.ok(mf2.unresolved.some(({ reason }) => reason === 'outside-project'));
+    assert.ok(!JSON.stringify(mf2).includes(area2));
+    assert.deepEqual(
+      mf2.files.map(({ path: name }) => name),
+      ['package.json', 'src/index.ts']
+    );
+    assert.equal(
+      runNode([packScript, '--project', proj2, '--out', blockedOut2, '--allow-missing'], 'project-pack no overwrite', {
+        allowFailure: true,
+      }).status,
+      1
+    );
+    assert.equal(
+      runNode([packScript, '--project', proj2, '--out', path.join(proj2, 'child')], 'project-pack reject inside project', {
+        allowFailure: true,
+      }).status,
+      1
+    );
+
+    const initProj = path.join(packBase, 'scaffolded-red');
+    runNode(
+      [path.join(SCRIPT_DIR, 'init-project.mjs'), initProj, '--template', 'red-microcourse', '--aspect', '16:9'],
+      'init red-microcourse for project-pack'
+    );
+    // design-tokens.ts must be packed cleanly without private-name false positive, while auth-token.json remains blocked;
+    // nested non-existent --out parent dirs must also succeed without exposing local filesystem paths on errors.
+    fs.mkdirSync(path.join(initProj, 'src', 'styles'), { recursive: true });
+    fs.writeFileSync(path.join(initProj, 'src', 'styles', 'design-tokens.ts'), "export const TOKEN_GOLD = '#F5C451';\n", 'utf8');
+    fs.writeFileSync(path.join(initProj, 'src', 'styles', 'auth-token.json'), '{"secret":true}\n', 'utf8');
+    const packedScaffoldDir = path.join(packBase, 'scaffolded-dir');
+    const packedNestedZip = path.join(packBase, 'nested-parent', 'sub', 'scaffolded.zip');
+    runNode([packScript, '--project', initProj, '--out', packedScaffoldDir], 'project-pack scaffold dir with design-tokens');
+    runNode([packScript, '--verify', packedScaffoldDir], 'project-pack verify scaffold dir');
+    const nestedMf = JSON.parse(fs.readFileSync(path.join(packedScaffoldDir, 'project-pack-manifest.json'), 'utf8'));
+    assert.ok(nestedMf.files.some((f) => f.path === 'src/styles/design-tokens.ts'), 'design-tokens.ts must be included');
+    assert.ok(!nestedMf.files.some((f) => f.path.includes('auth-token.json')), 'auth-token.json must stay excluded');
+    assert.equal(nestedMf.excludedCounts['private-name'], 1);
+    runNode([packScript, '--project', initProj, '--out', packedNestedZip], 'project-pack nested zip');
+    const zipStat = fs.statSync(packedNestedZip, { throwIfNoEntry: false });
+    assert.ok(zipStat?.isFile() && zipStat.size > 100_000, 'Expected non-empty ZIP archive from project-pack.mjs');
+    const zipHead = fs.readFileSync(packedNestedZip).subarray(0, 512);
+    if (zipHead.length >= 30 && zipHead.readUInt32LE(0) === 0x04034b50) {
+      const firstNameLen = zipHead.readUInt16LE(26);
+      const firstZipEntry = zipHead.subarray(30, 30 + firstNameLen).toString('utf8');
+      assert.ok(!firstZipEntry.startsWith('./'), `Expected portable ZIP entries without './' prefix, got '${firstZipEntry}'`);
+    }
+
+    const blockedNoTrailDir = path.join(area2, 'notrail_src');
+    const blockedNoTrailOut = path.join(area2, 'notrail_out');
+    fs.mkdirSync(path.join(blockedNoTrailDir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(blockedNoTrailDir, 'package.json'), JSON.stringify({ name: 'notrail', version: '1.0.0' }), 'utf8');
+    fs.writeFileSync(path.join(blockedNoTrailDir, 'src', 'index.ts'), 'export const ok = 1;\n', 'utf8');
+    fs.writeFileSync(
+      path.join(blockedNoTrailDir, 'src', 'leak.ts'),
+      'export const w = "C:\\\\' + 'Users' + '\\\\alice";\nexport const u = "/' + 'home' + '/bob";\n',
+      'utf8'
+    );
+    const blockedNoTrailRes = runNode([packScript, '--project', blockedNoTrailDir, '--out', blockedNoTrailOut], 'project-pack reject home path without trailing slash', {
+      allowFailure: true,
+    });
+    assert.equal(blockedNoTrailRes.status, 1);
+    assert.equal(fs.existsSync(blockedNoTrailOut), false);
+    const allowNoTrailRes = runNode([packScript, '--project', blockedNoTrailDir, '--out', blockedNoTrailOut, '--allow-missing'], 'project-pack exclude home path without trailing slash');
+    assert.ok(allowNoTrailRes.stdout.includes('PROJECT_PACK_OK=1'));
+    const noTrailMf = JSON.parse(fs.readFileSync(path.join(blockedNoTrailOut, 'project-pack-manifest.json'), 'utf8'));
+    assert.equal(noTrailMf.excludedCounts['embedded-private-absolute-path'], 1);
+
+    // #14: .mtl missing texture & .obj missing .mtl checks; voice-samples privacy exclusion by default + --include-voice-samples opt-in
+    const mtlProj = path.join(packBase, 'mtl-voice-proj');
+    const writeMtlProj = (rel, data) => {
+      const dest = path.join(mtlProj, rel);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.writeFileSync(dest, data);
+    };
+    writeMtlProj('package.json', JSON.stringify({ name: 'mtl-voice-proj', private: true }));
+    writeMtlProj('src/index.ts', 'export const M = 1;\n');
+    writeMtlProj('public/models/scene.obj', 'mtllib scene.mtl\nv 0 0 0\n');
+    writeMtlProj('public/models/scene.mtl', 'newmtl mat0\nmap_Kd missing-texture.png\n');
+    writeMtlProj('public/audio/voice-samples/member1.wav', 'FAKE-WAV-BYTES');
+    const blockedMtlPack = runNode([packScript, '--project', mtlProj, '--out', path.join(packBase, 'mtl-blocked')], 'project-pack reject missing .mtl texture', { allowFailure: true });
+    assert.equal(blockedMtlPack.status, 1);
+    assert.match(blockedMtlPack.stderr, /missing-texture\.png/);
+
+    writeMtlProj('public/models/missing-texture.png', Buffer.from([137, 80, 78, 71]));
+    const voiceExcludedOut = path.join(packBase, 'mtl-voice-default');
+    runNode([packScript, '--project', mtlProj, '--out', voiceExcludedOut], 'project-pack default exclude voice-samples');
+    const voiceExMf = JSON.parse(fs.readFileSync(path.join(voiceExcludedOut, 'project-pack-manifest.json'), 'utf8'));
+    assert.equal(voiceExMf.files.some((f) => f.path.includes('voice-samples')), false, 'voice-samples must be excluded by default');
+    assert.equal(voiceExMf.excludedCounts['voice-samples-excluded'], 1);
+
+    const voiceIncludedOut = path.join(packBase, 'mtl-voice-included');
+    runNode([packScript, '--project', mtlProj, '--out', voiceIncludedOut, '--include-voice-samples'], 'project-pack --include-voice-samples');
+    const voiceInMf = JSON.parse(fs.readFileSync(path.join(voiceIncludedOut, 'project-pack-manifest.json'), 'utf8'));
+    assert.equal(voiceInMf.files.some((f) => f.path === 'public/audio/voice-samples/member1.wav'), true, '--include-voice-samples must include member voice WAV');
+
+    writeMtlProj('public/models/broken.obj', 'mtllib nonexistent.mtl\nv 0 0 0\n');
+    assert.equal(runNode([packScript, '--project', mtlProj, '--out', path.join(packBase, 'obj-missing-mtl')], 'project-pack reject missing obj mtllib', { allowFailure: true }).status, 1);
+
+    // P2-2: .mtl optioned map_*, multi-file mtllib, staticFile('../package.json'), block comments, bare CSS @import
+    const scanProj = path.join(packBase, 'scan-edge-proj');
+    const writeScanProj = (rel, data) => {
+      const dest = path.join(scanProj, rel);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.writeFileSync(dest, data);
+    };
+    writeScanProj('package.json', JSON.stringify({ name: 'scan-edge-proj', private: true }));
+    writeScanProj('src/index.ts', "/*\nimport './removed_legacy_file';\n*/\nexport const OK = 1;\n");
+    writeScanProj('public/models/multi.obj', 'mtllib m1.mtl m2.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n');
+    writeScanProj('public/models/m1.mtl', 'newmtl M1\n');
+    writeScanProj('public/models/m2.mtl', 'newmtl M2\n');
+    const cleanCommentMultiOut = path.join(packBase, 'scan-edge-clean-out');
+    runNode([packScript, '--project', scanProj, '--out', cleanCommentMultiOut], 'project-pack allow block-comment imports and multi-file mtllib');
+
+    writeScanProj('public/models/m2.mtl', 'newmtl M2\nmap_Bump -bm 1.0 missing-bump.png\n');
+    assert.equal(runNode([packScript, '--project', scanProj, '--out', path.join(packBase, 'mtl-opt-bad')], 'project-pack reject missing optioned .mtl texture', { allowFailure: true }).status, 1);
+    writeScanProj('public/models/m2.mtl', 'newmtl M2\n');
+
+    writeScanProj('src/index.ts', "import { staticFile } from 'remotion';\nexport const P = staticFile('../package.json');\n");
+    assert.equal(runNode([packScript, '--project', scanProj, '--out', path.join(packBase, 'static-escape-bad')], 'project-pack reject staticFile escaping public/', { allowFailure: true }).status, 1);
+
+    writeScanProj('src/index.ts', "import './app.css';\nexport const OK = 1;\n");
+    writeScanProj('src/app.css', "@import '../shared/missing.css';\n");
+    assert.equal(runNode([packScript, '--project', scanProj, '--out', path.join(packBase, 'css-import-bad')], 'project-pack reject missing bare CSS @import', { allowFailure: true }).status, 1);
+
+    // 2026-12 audit regressions: regex literal /[/*]/ before staticFile + >64KiB chunk-boundary UTF-8 mtllib
+    writeScanProj('src/app.css', "body { color: #fff; }\n");
+    writeScanProj(
+      'src/index.ts',
+      "import { staticFile } from 'remotion';\nexport const rx = /[/*]/;\nexport const IMG = staticFile('missing-after-regex.png');\n"
+    );
+    assert.equal(
+      runNode([packScript, '--project', scanProj, '--out', path.join(packBase, 'regex-class-static-bad')], 'project-pack /[/*]/ regex class still catches missing staticFile', { allowFailure: true }).status,
+      1
+    );
+    writeScanProj('src/index.ts', "export const OK = 1;\n");
+    const boundaryPad = '# ' + 'a'.repeat(65525) + '\nmtllib 雕塑.mtl\nv 0 0 0\n';
+    writeScanProj('public/models/boundary-utf8.obj', boundaryPad);
+    assert.equal(
+      runNode([packScript, '--project', scanProj, '--out', path.join(packBase, 'obj-utf8-chunk-bad')], 'project-pack catch missing UTF-8 mtllib across 64KiB boundary', { allowFailure: true }).status,
+      1
+    );
+    writeScanProj('public/models/雕塑.mtl', 'newmtl M_UTF8\n');
+    runNode([packScript, '--project', scanProj, '--out', path.join(packBase, 'obj-utf8-chunk-ok')], 'project-pack accept present UTF-8 mtllib across 64KiB boundary');
+    writeScanProj('src/index.ts', 'export const x = 1\nimport "./missing-style.css"\n');
+    assert.equal(
+      runNode([packScript, '--project', scanProj, '--out', path.join(packBase, 'semi-less-missing-import-bad')], 'project-pack catch semi-less missing import after export', { allowFailure: true }).status,
+      1
+    );
+    writeScanProj('src/index.ts', 'export const safe = (x: string) => `v:${x.replace("`", "")}`; // import "./commented-missing.css"\n');
+    runNode([packScript, '--project', scanProj, '--out', path.join(packBase, 'odd-backtick-comment-ok')], 'project-pack keep template backtick nested quotes isolated from // comment');
+    writeScanProj('src/index.ts', 'export const OK = 1;\n');
+    writeScanProj('public/models/m2.mtl', 'newmtl M2\nmap_Kd metal_50%.png\n');
+    assert.equal(
+      runNode([packScript, '--project', scanProj, '--out', path.join(packBase, 'mtl-pct-missing-bad')], 'project-pack catch missing .mtl texture containing percent sign', { allowFailure: true }).status,
+      1
+    );
+    writeScanProj('public/models/metal_50%.png', Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    runNode([packScript, '--project', scanProj, '--out', path.join(packBase, 'mtl-pct-present-ok')], 'project-pack accept present .mtl texture containing percent sign');
+    // JSON/CSS descriptive strings containing JS-like snippets must not false-fail or trigger uncertain notes
+    writeScanProj('public/models/m2.mtl', 'newmtl M2\n');
+    writeScanProj('src/data/copy.json', JSON.stringify({ note: "示例说明：使用 staticFile('demo.png') 与 import './example' 加载本地资源" }, null, 2) + '\n');
+    writeScanProj('src/app.css', ".tip::after { content: \"import './ghost'\"; }\n");
+    const jsonCssLiteralOut = path.join(packBase, 'json-css-literal-ok');
+    runNode([packScript, '--project', scanProj, '--out', jsonCssLiteralOut], 'project-pack ignore JS tokens inside JSON/CSS literals');
+    const jsonCssLiteralMf = JSON.parse(fs.readFileSync(path.join(jsonCssLiteralOut, 'project-pack-manifest.json'), 'utf8'));
+    assert.equal(jsonCssLiteralMf.unresolved.length, 0);
+    assert.equal(jsonCssLiteralMf.uncertain.length, 0);
+    // Genuine JSON media key reference still catches missing file
+    writeScanProj('src/data/copy.json', JSON.stringify({ audioPath: 'audio/missing_track.wav' }, null, 2) + '\n');
+    assert.equal(
+      runNode([packScript, '--project', scanProj, '--out', path.join(packBase, 'json-real-media-missing-bad')], 'project-pack still catch genuine missing JSON media key', { allowFailure: true }).status,
+      1
+    );
+    // #27: pre-install strict verify vs post-install --allow-installed (node_modules + newly-generated root package-lock.json, still rejecting .env and tampered shipped lockfile)
+    const lockVerifyOut = path.join(packBase, 'post-install-lock-verify');
+    fs.cpSync(jsonCssLiteralOut, lockVerifyOut, { recursive: true });
+    runNode([packScript, '--verify', lockVerifyOut], 'project-pack strict pre-install verify passes');
+    fs.mkdirSync(path.join(lockVerifyOut, 'node_modules', 'dummy'), { recursive: true });
+    fs.writeFileSync(path.join(lockVerifyOut, 'node_modules', 'dummy', 'index.js'), 'module.exports = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(lockVerifyOut, 'package-lock.json'), JSON.stringify({ name: 'scan-edge-proj', lockfileVersion: 3 }) + '\n', 'utf8');
+    assert.equal(
+      runNode([packScript, '--verify', lockVerifyOut], 'project-pack strict verify rejects post-install node_modules/package-lock.json', { allowFailure: true }).status,
+      1
+    );
+    runNode([packScript, '--verify', lockVerifyOut, '--allow-installed'], 'project-pack --allow-installed accepts post-install node_modules and generated root package-lock.json');
+    fs.writeFileSync(path.join(lockVerifyOut, '.env'), 'SECRET=1\n', 'utf8');
+    assert.equal(
+      runNode([packScript, '--verify', lockVerifyOut, '--allow-installed'], 'project-pack --allow-installed still rejects unexpected .env', { allowFailure: true }).status,
+      1
+    );
+    console.log('PROJECT_PACK_REGRESSION_OK=1');
+
+    // 2. render-variants.mjs regression (CLI validation, real manifest dry-run, mock-runner patch reuse & failure isolation)
+    const variantsScript = path.join(SCRIPT_DIR, 'render-variants.mjs');
+    const varBase = path.join(wfTemp, 'variants');
+    const varProj = path.join(varBase, 'proj');
+    fs.mkdirSync(path.join(varProj, 'src', 'data'), { recursive: true });
+    fs.writeFileSync(path.join(varProj, 'src', 'index.ts'), 'export const entry = true;\n', 'utf8');
+    fs.writeFileSync(
+      path.join(varProj, 'src', 'data', 'timeline.ts'),
+      [
+        'export const FPS = 30;',
+        'export const WIDTH = 160;',
+        'export const HEIGHT = 90;',
+        'export const CONTENT_DURATION_SEC = 2;',
+        'export const CREDIT_DURATION_SEC = 3.5;',
+        "export const SCENES = [{ id: 'a', startSec: 0, endSec: 1 }, { id: 'b', startSec: 1, endSec: 2 }];",
+        "export const SUBTITLE_CUES = [{ startSec: 0.2, endSec: 1.5, text: '字幕' }];",
+        '',
+      ].join('\n'),
+      'utf8'
+    );
+
+    const helpRes = runNode([variantsScript, '--help'], 'render-variants --help');
+    assert.ok(helpRes.stdout.includes('--dry-run'));
+
+    const writePlan = (name, doc) => {
+      const p = path.join(varBase, name);
+      fs.writeFileSync(p, JSON.stringify(doc, null, 2) + '\n', 'utf8');
+      return p;
+    };
+    const badMissingAffected = writePlan('bad-missing-affected.json', {
+      version: 1,
+      variants: [{ id: 'base', props: {} }, { id: 'b', props: {}, reuseFrom: 'base' }],
+    });
+    const badForwardRef = writePlan('bad-forward.json', {
+      version: 1,
+      variants: [
+        { id: 'first', props: {}, reuseFrom: 'second', affectedScenes: ['a'] },
+        { id: 'second', props: {} },
+      ],
+    });
+    const badSceneId = writePlan('bad-scene.json', {
+      version: 1,
+      variants: [
+        { id: 'base', props: {} },
+        { id: 'alt', props: {}, reuseFrom: 'base', affectedScenes: ['unknown-scene'] },
+      ],
+    });
+    const okMiniPlan = writePlan('ok-mini.json', { version: 1, variants: [{ id: 'v1', props: {} }] });
+    for (const [label, extraArgs] of [
+      ['missing-affected', ['--plan', badMissingAffected]],
+      ['forward-ref', ['--plan', badForwardRef]],
+      ['unknown-scene', ['--plan', badSceneId]],
+      ['out-in-src', ['--plan', okMiniPlan, '--out-dir', path.join(varProj, 'src', 'bad')]],
+      ['out-in-scripts', ['--plan', okMiniPlan, '--out-dir', path.join(varProj, 'scripts', 'bad')]],
+      ['out-in-scratch', ['--plan', okMiniPlan, '--out-dir', path.join(varProj, 'scratch', 'bad')]],
+    ]) {
+      const r = runNode([variantsScript, '--project', varProj, ...extraArgs, '--dry-run'], `render-variants reject ${label}`, {
+        allowFailure: true,
+      });
+      assert.notEqual(r.status, 0, `Expected render-variants to reject ${label}`);
+    }
+
+    const dryPlanPath = writePlan('dry-plan.json', {
+      version: 1,
+      composition: 'MainComposition',
+      entry: 'src/index.ts',
+      muted: true,
+      baseProps: { sceneOverrides: { a: { accentColor: '#111111' } } },
+      variants: [
+        { id: 'base', props: {} },
+        { id: 'patch-a', props: { sceneOverrides: { a: { accentColor: '#222222' } } }, reuseFrom: 'base', affectedScenes: ['a'] },
+        { id: 're-all', props: { headline: 'both' }, reuseFrom: 'base', affectedScenes: ['a', 'b'] },
+        { id: 'credit-on', props: { showCredit: true }, reuseFrom: 'base', affectedScenes: ['a'] },
+      ],
+    });
+    const dryOutDir = path.join(varBase, 'dry-out-never-created');
+    const dryRes = runNode(
+      [variantsScript, '--project', varProj, '--plan', dryPlanPath, '--out-dir', dryOutDir, '--dry-run'],
+      'render-variants --dry-run'
+    );
+    assert.ok(dryRes.stdout.includes('RENDER_VARIANTS_DRY_RUN_OK=1'), 'Expected RENDER_VARIANTS_DRY_RUN_OK=1');
+    assert.equal(fs.existsSync(dryOutDir), false, '--dry-run must not create output directory');
+    const dryJsonText = dryRes.stdout.slice(dryRes.stdout.indexOf('{'), dryRes.stdout.lastIndexOf('}') + 1);
+    const dryReport = JSON.parse(dryJsonText);
+    assert.equal(dryReport.status, 'planned');
+    assert.deepEqual(
+      dryReport.variants.map((v) => [v.id, v.plannedMode, v.plannedReason]),
+      [
+        ['base', 'full', 'no_scene_mapping'],
+        ['patch-a', 'reuse', 'explicit_scene_mapping'],
+        ['re-all', 'full', 'all_scenes_affected'],
+        ['credit-on', 'full', 'incompatible_reference_timing_or_assets'],
+      ]
+    );
+    assert.equal(dryReport.variants[0].frames, 60);
+    assert.ok(dryReport.variants[3].frames > 60, 'Expected showCredit variant to expand total frames');
+
+    const varFixtureMp4 = path.join(varBase, 'fixture.mp4');
+    runMediaBin(
+      'ffmpeg',
+      ['-v', 'error', '-nostdin', '-f', 'lavfi', '-i', 'color=c=green:s=160x90:r=30:d=1', '-c:v', 'libx264', '-threads', '1', '-pix_fmt', 'yuv420p', varFixtureMp4],
+      'Generate variants MP4 fixture'
+    );
+    const harnessDir = path.join(varBase, 'harness');
+    fs.mkdirSync(harnessDir, { recursive: true });
+    const harnessVariants = path.join(harnessDir, 'render-variants.mjs');
+    fs.copyFileSync(variantsScript, harnessVariants);
+    const stubRunnerSource = [
+      "import fs from 'node:fs';",
+      "import path from 'node:path';",
+      "import { spawnSync } from 'node:child_process';",
+      'const argv = process.argv.slice(2);',
+      'const cmd = argv[0];',
+      "const val = (k) => { const idx = argv.indexOf(k); return idx >= 0 ? argv[idx + 1] : undefined; };",
+      "if (cmd === 'manifest') {",
+      '  const real = process.env.REAL_QA_RUNNER_PATH;',
+      "  const res = spawnSync(process.execPath, [real, ...argv], { encoding: 'utf8', windowsHide: true });",
+      '  if (res.stdout) process.stdout.write(res.stdout);',
+      '  if (res.stderr) process.stderr.write(res.stderr);',
+      '  process.exit(res.status ?? 1);',
+      '}',
+      "if (cmd === 'render-segments') {",
+      "  const segDir = val('--seg-dir');",
+      "  const out = val('--out');",
+      "  const propsPath = val('--props');",
+      "  const onlyScenes = val('--only-scenes') ?? null;",
+      "  const patchFrom = val('--patch-from') ?? null;",
+      "  const muted = argv.includes('--muted');",
+      "  const props = propsPath ? JSON.parse(fs.readFileSync(propsPath, 'utf8')) : {};",
+      '  const logFile = process.env.VARIANTS_CALL_LOG;',
+      "  if (logFile) fs.appendFileSync(logFile, JSON.stringify({ onlyScenes, patchFrom, muted, props }) + '\\n');",
+      "  if (props.failMode === 'partial') {",
+      '    fs.mkdirSync(path.dirname(out), { recursive: true });',
+      "    fs.writeFileSync(out, 'unverified partial mp4');",
+      '    process.exit(1);',
+      '  }',
+      '  fs.mkdirSync(segDir, { recursive: true });',
+      '  fs.mkdirSync(path.dirname(out), { recursive: true });',
+      '  fs.copyFileSync(process.env.VARIANTS_FIXTURE_MP4, out);',
+      '  const runId = "vr-run-1";',
+      '  const usePatch = Boolean(patchFrom) && !props.rebuildAll;',
+      '  const state = {',
+      "    status: 'completed',",
+      '    renderRunId: runId,',
+      '    pendingSegments: [],',
+      '    segments: {',
+      "      a: { status: 'ready', renderRunId: runId, provenance: { kind: 'rendered', reason: props.rebuildAll ? 'cache_reset' : (usePatch ? 'requested_or_required_rerender' : 'no_matching_cache') } },",
+      "      b: { status: 'ready', renderRunId: runId, provenance: usePatch ? { kind: 'patch_master_slice', reason: 'sliced_patch_master' } : { kind: 'rendered', reason: props.rebuildAll ? 'cache_reset' : 'no_matching_cache' } },",
+      '    },',
+      '  };',
+      "  fs.writeFileSync(path.join(segDir, 'segments_state.json'), JSON.stringify(state));",
+      "  console.log('SEGMENTS_RENDER_OK=1');",
+      '  process.exit(0);',
+      '}',
+      'process.exit(1);',
+      '',
+    ].join('\n');
+    fs.writeFileSync(path.join(harnessDir, 'qa-gate-runner.mjs'), stubRunnerSource, 'utf8');
+
+    const callLogSuccess = path.join(varBase, 'calls-ok.jsonl');
+    const okPlanPath = writePlan('render-ok-plan.json', {
+      version: 1,
+      composition: 'MainComposition',
+      entry: 'src/index.ts',
+      muted: true,
+      variants: [
+        { id: 'base', props: {} },
+        { id: 'patch-a', props: { variantTag: 'patch' }, reuseFrom: 'base', affectedScenes: ['a'] },
+        { id: 'rebuild-all', props: { rebuildAll: true }, reuseFrom: 'base', affectedScenes: ['a'] },
+      ],
+    });
+    const okOutDir = path.join(varBase, 'render-ok-out');
+    const okRes = runNode([harnessVariants, '--project', varProj, '--plan', okPlanPath, '--out-dir', okOutDir], 'render-variants full workflow', {
+      env: {
+        ...process.env,
+        REAL_QA_RUNNER_PATH: path.join(SCRIPT_DIR, 'qa-gate-runner.mjs'),
+        VARIANTS_FIXTURE_MP4: varFixtureMp4,
+        VARIANTS_CALL_LOG: callLogSuccess,
+      },
+    });
+    assert.ok(okRes.stdout.includes('RENDER_VARIANTS_OK=1'), 'Expected RENDER_VARIANTS_OK=1');
+    const okReport = JSON.parse(fs.readFileSync(path.join(okOutDir, 'render-variants-report.json'), 'utf8'));
+    assert.equal(okReport.status, 'complete');
+    assert.equal(okReport.variants[0].mode, 'full');
+    assert.deepEqual(okReport.variants[0].segments, { rendered: 2, referenceSlices: 0, verifiedCache: 0 });
+    assert.equal(okReport.variants[1].mode, 'reuse');
+    assert.deepEqual(okReport.variants[1].segments, { rendered: 1, referenceSlices: 1, verifiedCache: 0 });
+    assert.equal(okReport.variants[2].mode, 'full');
+    assert.equal(okReport.variants[2].reason, 'runner_rebuilt_all_scenes');
+    assert.ok(okReport.variants.every((v) => v.status === 'complete' && /^[a-f0-9]{64}$/.test(v.sha256) && fs.statSync(path.join(okOutDir, v.file)).isFile()));
+    assert.deepEqual(
+      fs.readdirSync(okOutDir).filter((name) => name.includes('.tmp')),
+      [],
+      'Expected zero leftover report temp files in render-variants output'
+    );
+    const callEntries = fs.readFileSync(callLogSuccess, 'utf8').trim().split(/\r?\n/).map((line) => JSON.parse(line));
+    assert.equal(callEntries.length, 3);
+    assert.equal(callEntries[0].onlyScenes, null);
+    assert.equal(callEntries[0].patchFrom, null);
+    assert.equal(callEntries[0].muted, true);
+    assert.equal(callEntries[1].onlyScenes, 'a');
+    assert.equal(path.resolve(callEntries[1].patchFrom), path.resolve(path.join(okOutDir, 'base.mp4')));
+
+    assert.equal(
+      runNode([harnessVariants, '--project', varProj, '--plan', okPlanPath, '--out-dir', okOutDir], 'render-variants reject existing out-dir', {
+        allowFailure: true,
+        env: { ...process.env, REAL_QA_RUNNER_PATH: path.join(SCRIPT_DIR, 'qa-gate-runner.mjs'), VARIANTS_FIXTURE_MP4: varFixtureMp4 },
+      }).status,
+      1
+    );
+
+    // #09: Two-level sceneOverrides merge preserves baseProps.sceneOverrides.a.durationScale when variant sets a.fidelity
+    const deepMergePlan = writePlan('deep-merge-plan.json', {
+      version: 1,
+      composition: 'MainComposition',
+      entry: 'src/index.ts',
+      muted: true,
+      baseProps: { sceneOverrides: { a: { durationScale: 2 } } },
+      variants: [
+        { id: 'base', props: {} },
+        { id: 'fidelity-only', props: { sceneOverrides: { a: { fidelity: 'photoreal' } } } },
+      ],
+    });
+    const deepMergeDry = runNode([variantsScript, '--project', varProj, '--plan', deepMergePlan, '--out-dir', path.join(varBase, 'deep-merge-never-created'), '--dry-run'], 'render-variants deep merge sceneOverrides --dry-run');
+    const deepJson = JSON.parse(deepMergeDry.stdout.slice(deepMergeDry.stdout.indexOf('{'), deepMergeDry.stdout.lastIndexOf('}') + 1));
+    assert.equal(deepJson.variants[0].frames, 90);
+    assert.equal(deepJson.variants[1].frames, 90, 'Expected sceneOverrides.a.durationScale=2 preserved when overriding fidelity');
+
+    const failPlanPath = writePlan('render-fail-plan.json', {
+      version: 1,
+      composition: 'MainComposition',
+      entry: 'src/index.ts',
+      variants: [
+        { id: 'base', props: {} },
+        { id: 'broken', props: { failMode: 'partial' }, reuseFrom: 'base', affectedScenes: ['a'] },
+      ],
+    });
+    const failOutDir = path.join(varBase, 'render-fail-out');
+    const failRes = runNode([harnessVariants, '--project', varProj, '--plan', failPlanPath, '--out-dir', failOutDir], 'render-variants failure quarantine', {
+      allowFailure: true,
+      env: { ...process.env, REAL_QA_RUNNER_PATH: path.join(SCRIPT_DIR, 'qa-gate-runner.mjs'), VARIANTS_FIXTURE_MP4: varFixtureMp4 },
+    });
+    assert.notEqual(failRes.status, 0);
+    const failReport = JSON.parse(fs.readFileSync(path.join(failOutDir, 'render-variants-report.json'), 'utf8'));
+    assert.equal(failReport.status, 'failed');
+    assert.equal(failReport.variants[0].status, 'complete');
+    assert.equal(failReport.variants[1].status, 'failed');
+    assert.equal(failReport.variants[1].file, undefined);
+    assert.equal(failReport.variants[1].unverifiedFile, 'broken.unverified.mp4');
+    assert.equal(fs.existsSync(path.join(failOutDir, 'broken.mp4')), false);
+    assert.equal(fs.existsSync(path.join(failOutDir, 'broken.unverified.mp4')), true);
+    assert.deepEqual(
+      fs.readdirSync(failOutDir).filter((name) => name.includes('.tmp')),
+      []
+    );
+    console.log('RENDER_VARIANTS_REGRESSION_OK=1');
+
+    // 3. jianying-pack.mjs offline media packaging regression
+    const mediaProject = path.join(wfTemp, 'jianying-proj');
+    const src = path.join(mediaProject, 'media');
+    const stems = path.join(mediaProject, 'stems');
+    fs.mkdirSync(src, { recursive: true });
+    fs.mkdirSync(stems, { recursive: true });
+    const master = path.join(src, 'source.mp4');
+    const narration = path.join(stems, 'narration.wav');
+    runMediaBin(
+      'ffmpeg',
+      ['-v', 'error', '-nostdin', '-f', 'lavfi', '-i', 'color=c=blue:s=160x90:r=30:d=1', '-c:v', 'libx264', '-threads', '1', '-pix_fmt', 'yuv420p', '-t', '1', master],
+      'Generate Jianying MP4 fixture'
+    );
+    runMediaBin(
+      'ffmpeg',
+      ['-v', 'error', '-nostdin', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=1', '-c:a', 'pcm_s16le', narration],
+      'Generate Jianying WAV fixture'
+    );
+    const srt = (end) => `1\n00:00:00,000 --> 00:00:0${end},000\n本地字幕\n`;
+    fs.writeFileSync(path.join(src, 'captions.srt'), srt(1), 'utf8');
+    fs.writeFileSync(path.join(src, 'bad.srt'), srt(4), 'utf8');
+    const pack = [path.join(SCRIPT_DIR, 'jianying-pack.mjs'), '--project', mediaProject, '--video', 'media/source.mp4'];
+    runNode([...pack, '--mode', 'publish'], 'Jianying publish packaging');
+    runNode([...pack, '--mode', 'edit', '--srt', 'media/captions.srt', '--stems-dir', 'stems'], 'Jianying edit packaging');
+    const publishDir = path.join(mediaProject, 'out', 'jianying-publish');
+    const editDir = path.join(mediaProject, 'out', 'jianying-edit');
+    const read = (dir, file) => fs.readFileSync(path.join(dir, file));
+    const publish = JSON.parse(read(publishDir, 'manifest.json'));
+    const edit = JSON.parse(read(editDir, 'manifest.json'));
+    assert.equal(publish.mode, 'publish');
+    assert.equal(publish.subtitles, null);
+    assert.equal(edit.mode, 'edit');
+    assert.equal(edit.nativeJianyingDraft, false);
+    assert.equal(edit.burnedSubtitlesChecked, false);
+    assert.equal(edit.subtitles?.cueCount, 1);
+    assert.equal(edit.stems.length, 1);
+    assert.equal(edit.stems[0].file, 'stems/001-narration.wav');
+    assert.deepEqual(read(publishDir, 'publish.mp4'), fs.readFileSync(master));
+    assert.deepEqual(read(editDir, 'master.mp4'), fs.readFileSync(master));
+    assert.deepEqual(read(editDir, edit.stems[0].file), fs.readFileSync(narration));
+    assert.ok(read(editDir, 'captions.srt').toString('utf8').includes('本地字幕'));
+    const badSrt = runNode(
+      [...pack, '--mode', 'edit', '--srt', 'media/bad.srt', '--out-dir', 'out/rejected-captions'],
+      'Jianying reject over-long SRT',
+      { allowFailure: true }
+    );
+    assert.equal(badSrt.status, 1);
+    assert.ok((badSrt.stderr ?? '').includes('exceeds master duration'), 'Jianying did not reject the out-of-range subtitle');
+    assert.ok(!fs.existsSync(path.join(mediaProject, 'out', 'rejected-captions')));
+
+    // #03: Truncated/corrupt MP4 (header 60 frames, only ~30 decodable) must fail jianying-pack publish & edit
+    const master60 = path.join(src, 'source60.mp4');
+    const corrupt60 = path.join(src, 'corrupt60.mp4');
+    runMediaBin(
+      'ffmpeg',
+      ['-v', 'error', '-nostdin', '-f', 'lavfi', '-i', 'color=c=blue:s=160x90:r=30:d=2', '-frames:v', '60', '-c:v', 'libx264', '-threads', '1', '-pix_fmt', 'yuv420p', master60],
+      'Generate 60f MP4 fixture for jianying-pack'
+    );
+    const corruptBuf = Buffer.from(fs.readFileSync(master60));
+    const mdatPos = corruptBuf.indexOf(Buffer.from('mdat'));
+    if (mdatPos >= 8) {
+      const mdatSize = corruptBuf.readUInt32BE(mdatPos - 4);
+      const dataStart = mdatPos + 4;
+      const halfStart = dataStart + Math.floor((mdatSize - 8) / 2);
+      const dataEnd = Math.min(corruptBuf.length, mdatPos - 4 + mdatSize);
+      if (dataEnd > halfStart) corruptBuf.fill(0, halfStart, dataEnd);
+    }
+    fs.writeFileSync(corrupt60, corruptBuf);
+    const badPackRes = runNode(
+      [path.join(SCRIPT_DIR, 'jianying-pack.mjs'), '--project', mediaProject, '--video', 'media/corrupt60.mp4', '--mode', 'publish', '--out-dir', 'out/rejected-corrupt'],
+      'Jianying reject truncated/corrupt MP4',
+      { allowFailure: true }
+    );
+    assert.equal(badPackRes.status, 1, 'Expected jianying-pack publish to reject corrupted MP4');
+    assert.ok(!fs.existsSync(path.join(mediaProject, 'out', 'rejected-corrupt')), 'Expected rejected publish pack dir not created');
+
+    // P1-2 & P2-1: jianying-pack rejects 1s video + 2s audio mismatched MP4 & tail-truncated WAV stem
+    const avMismatchMp4 = path.join(src, 'v1s_a2s.mp4');
+    runMediaBin(
+      'ffmpeg',
+      ['-v', 'error', '-nostdin', '-f', 'lavfi', '-i', 'color=c=blue:s=160x90:r=30:d=1', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=2', '-c:v', 'libx264', '-threads', '1', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-ar', '48000', '-ac', '2', avMismatchMp4],
+      'Generate 1sV+2sA mismatched MP4 fixture'
+    );
+    const badAvRes = runNode(
+      [path.join(SCRIPT_DIR, 'jianying-pack.mjs'), '--project', mediaProject, '--video', 'media/v1s_a2s.mp4', '--mode', 'publish', '--out-dir', 'out/rejected-av-mismatch'],
+      'Jianying reject 1sV+2sA duration mismatch MP4',
+      { allowFailure: true }
+    );
+    assert.equal(badAvRes.status, 1, 'Expected jianying-pack publish to reject 1sV+2sA mismatched MP4');
+    const badStemsDir = path.join(mediaProject, 'bad_stems');
+    fs.mkdirSync(badStemsDir, { recursive: true });
+    const fullNarBytes = fs.readFileSync(narration);
+    fs.writeFileSync(path.join(badStemsDir, 'narration.wav'), fullNarBytes.subarray(0, fullNarBytes.length - 4000));
+    const badWavRes = runNode(
+      [...pack, '--mode', 'edit', '--srt', 'media/captions.srt', '--stems-dir', 'bad_stems', '--out-dir', 'out/rejected-trunc-wav'],
+      'Jianying reject tail-truncated WAV stem',
+      { allowFailure: true }
+    );
+    assert.equal(badWavRes.status, 1, 'Expected jianying-pack edit to reject tail-truncated WAV stem');
+
+    const badBlockAlignDir = path.join(mediaProject, 'bad_blockalign_stems');
+    fs.mkdirSync(badBlockAlignDir, { recursive: true });
+    const badBaWav = Buffer.alloc(60, 0);
+    badBaWav.write('RIFF', 0, 'ascii');
+    badBaWav.writeUInt32LE(52, 4);
+    badBaWav.write('WAVEfmt ', 8, 'ascii');
+    badBaWav.writeUInt32LE(16, 16);
+    badBaWav.writeUInt16LE(1, 20); // PCM
+    badBaWav.writeUInt16LE(2, 22); // stereo
+    badBaWav.writeUInt32LE(48000, 24);
+    badBaWav.writeUInt32LE(192000, 28);
+    badBaWav.writeUInt16LE(2, 32); // corrupt blockAlign (must be 4)
+    badBaWav.writeUInt16LE(16, 34);
+    badBaWav.write('data', 36, 'ascii');
+    badBaWav.writeUInt32LE(16, 40);
+    fs.writeFileSync(path.join(badBlockAlignDir, 'narration.wav'), badBaWav);
+    const badBaRes = runNode(
+      [...pack, '--mode', 'edit', '--srt', 'media/captions.srt', '--stems-dir', 'bad_blockalign_stems', '--out-dir', 'out/rejected-blockalign-wav'],
+      'Jianying reject corrupt blockAlign WAV stem',
+      { allowFailure: true }
+    );
+    assert.equal(badBaRes.status, 1, 'Expected jianying-pack edit to reject corrupt blockAlign WAV stem');
+
+    const multiTruncAv = path.join(src, 'v2s_a2s_a03s_trunc.mp4');
+    runMediaBin(
+      'ffmpeg',
+      [
+        '-v', 'error', '-nostdin',
+        '-f', 'lavfi', '-i', 'color=c=blue:s=160x90:r=30:d=2',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=2',
+        '-f', 'lavfi', '-i', 'sine=frequency=660:sample_rate=48000:duration=0.3',
+        '-map', '0:v:0', '-map', '1:a:0', '-map', '2:a:0',
+        '-c:v', 'libx264', '-threads', '1', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-ar', '48000', '-ac', '2',
+        multiTruncAv,
+      ],
+      'Generate 2sV+2sA+0.3sA2 multi-audio truncated MP4 fixture'
+    );
+    const badMultiAudioRes = runNode(
+      [path.join(SCRIPT_DIR, 'jianying-pack.mjs'), '--project', mediaProject, '--video', 'media/v2s_a2s_a03s_trunc.mp4', '--mode', 'publish', '--out-dir', 'out/rejected-multi-audio-trunc'],
+      'Jianying reject truncated secondary audio stream MP4',
+      { allowFailure: true }
+    );
+    assert.equal(badMultiAudioRes.status, 1, 'Expected jianying-pack publish to reject MP4 with truncated secondary audio stream');
+    assert.ok(!fs.existsSync(path.join(mediaProject, 'out', 'rejected-multi-audio-trunc')), 'Expected rejected multi-audio pack dir not created');
+
+    // Deep-audit regressions: bad WAVE_FORMAT_EXTENSIBLE (cbSize=40, validBits=33), 0.25s A/V start_time offset, and VFR (60/20fps) MP4
+    const badExtDir = path.join(mediaProject, 'bad_ext_stems');
+    fs.mkdirSync(badExtDir, { recursive: true });
+    const extDataLen = 48000 * 8; // 1s @ 48kHz 2ch 32-bit matching source.mp4
+    const badExtWav = Buffer.alloc(12 + 8 + 40 + 8 + extDataLen);
+    badExtWav.write('RIFF', 0, 'ascii');
+    badExtWav.writeUInt32LE(badExtWav.length - 8, 4);
+    badExtWav.write('WAVEfmt ', 8, 'ascii');
+    badExtWav.writeUInt32LE(40, 16);
+    badExtWav.writeUInt16LE(0xfffe, 20);
+    badExtWav.writeUInt16LE(2, 22);
+    badExtWav.writeUInt32LE(48000, 24);
+    badExtWav.writeUInt32LE(48000 * 8, 28);
+    badExtWav.writeUInt16LE(8, 32);
+    badExtWav.writeUInt16LE(32, 34);
+    badExtWav.writeUInt16LE(40, 36); // invalid cbSize=40 for 40-byte fmt
+    badExtWav.writeUInt16LE(33, 38); // invalid validBits=33 > 32
+    badExtWav.writeUInt32LE(3, 40);
+    badExtWav.writeUInt16LE(1, 44);
+    Buffer.from('000000001000800000aa00389b71', 'hex').copy(badExtWav, 46);
+    badExtWav.write('data', 60, 'ascii');
+    badExtWav.writeUInt32LE(extDataLen, 64);
+    fs.writeFileSync(path.join(badExtDir, 'narration.wav'), badExtWav);
+    const badExtRes = runNode(
+      [...pack, '--mode', 'edit', '--srt', 'media/captions.srt', '--stems-dir', 'bad_ext_stems', '--out-dir', 'out/rejected-bad-ext-wav'],
+      'Jianying reject invalid cbSize=40 / validBits=33 WAVE_FORMAT_EXTENSIBLE WAV stem',
+      { allowFailure: true }
+    );
+    assert.equal(badExtRes.status, 1, 'Expected jianying-pack edit to reject cbSize=40 / validBits=33 WAV stem');
+
+    const offsetAv = path.join(src, 'offset_av_025s.mp4');
+    runMediaBin(
+      'ffmpeg',
+      [
+        '-v', 'error', '-nostdin',
+        '-f', 'lavfi', '-i', 'color=c=green:s=160x90:r=30:d=2',
+        '-itsoffset', '0.25',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=1.92',
+        '-af', 'volume=-18dB',
+        '-c:v', 'libx264', '-threads', '1', '-pix_fmt', 'yuv420p', '-c:a', 'aac',
+        offsetAv,
+      ],
+      'Generate 0.25s audio start_time offset MP4 fixture'
+    );
+    const badOffsetRes = runNode(
+      [path.join(SCRIPT_DIR, 'jianying-pack.mjs'), '--project', mediaProject, '--video', 'media/offset_av_025s.mp4', '--mode', 'publish', '--out-dir', 'out/rejected-av-offset'],
+      'Jianying reject 0.25s A/V start_time offset MP4',
+      { allowFailure: true }
+    );
+    assert.equal(badOffsetRes.status, 1, 'Expected jianying-pack publish to reject 0.25s A/V start_time offset MP4');
+
+    const jyVfr1 = path.join(src, 'jy_vfr_p1.mp4');
+    const jyVfr2 = path.join(src, 'jy_vfr_p2.mp4');
+    const jyVfrList = path.join(src, 'jy_vfr_list.txt');
+    const jyVfr = path.join(src, 'jy_vfr.mp4');
+    runMediaBin(
+      'ffmpeg',
+      ['-v', 'error', '-nostdin', '-f', 'lavfi', '-i', 'color=c=red:s=160x90:r=60:d=0.5', '-frames:v', '30', '-video_track_timescale', '90000', '-c:v', 'libx264', '-threads', '1', '-pix_fmt', 'yuv420p', '-an', jyVfr1],
+      'Generate VFR part 1'
+    );
+    runMediaBin(
+      'ffmpeg',
+      ['-v', 'error', '-nostdin', '-f', 'lavfi', '-i', 'color=c=blue:s=160x90:r=20:d=1.5', '-frames:v', '30', '-video_track_timescale', '90000', '-c:v', 'libx264', '-threads', '1', '-pix_fmt', 'yuv420p', '-an', jyVfr2],
+      'Generate VFR part 2'
+    );
+    fs.writeFileSync(jyVfrList, `file '${jyVfr1.replace(/\\/g, '/')}'\nfile '${jyVfr2.replace(/\\/g, '/')}'\n`, 'utf8');
+    runMediaBin(
+      'ffmpeg',
+      ['-v', 'error', '-nostdin', '-f', 'concat', '-safe', '0', '-i', jyVfrList, '-c', 'copy', jyVfr],
+      'Concat VFR MP4 fixture for jianying-pack'
+    );
+    const badVfrRes = runNode(
+      [path.join(SCRIPT_DIR, 'jianying-pack.mjs'), '--project', mediaProject, '--video', 'media/jy_vfr.mp4', '--mode', 'publish', '--out-dir', 'out/rejected-vfr'],
+      'Jianying reject VFR 60/20fps MP4',
+      { allowFailure: true }
+    );
+    assert.equal(badVfrRes.status, 1, 'Expected jianying-pack publish to reject VFR MP4');
+
+    // P1-01 + P1-02: attached_pic cover at 0:v:0 + VFR main stream at 0:v:1 across jianying-pack, gate4, and export-nle
+    const coverPng = path.join(src, 'cover_thumb.png');
+    const vfrWithCover = path.join(src, 'jy_vfr_cover_v1.mp4');
+    runMediaBin(
+      'ffmpeg',
+      ['-v', 'error', '-nostdin', '-f', 'lavfi', '-i', 'color=c=red:s=64x64', '-frames:v', '1', coverPng],
+      'Generate PNG cover for attached_pic regression'
+    );
+    runMediaBin(
+      'ffmpeg',
+      [
+        '-v', 'error', '-nostdin',
+        '-i', coverPng,
+        '-i', jyVfr,
+        '-map', '0:v:0', '-map', '1:v:0',
+        '-c:v:0', 'png', '-disposition:v:0', 'attached_pic',
+        '-c:v:1', 'copy', '-an',
+        vfrWithCover,
+      ],
+      'Mux attached_pic at 0:v:0 with VFR video at 0:v:1'
+    );
+    const badCoverVfrJy = runNode(
+      [path.join(SCRIPT_DIR, 'jianying-pack.mjs'), '--project', mediaProject, '--video', 'media/jy_vfr_cover_v1.mp4', '--mode', 'publish', '--out-dir', 'out/rejected-cover-vfr'],
+      'Jianying reject attached_pic + VFR 0:v:1 MP4',
+      { allowFailure: true }
+    );
+    assert.equal(badCoverVfrJy.status, 1, 'Expected jianying-pack publish to reject attached_pic + VFR 0:v:1');
+
+    const qaRunnerScript = path.join(SCRIPT_DIR, 'qa-gate-runner.mjs');
+    const regProj = path.join(wfTemp, 'reg16_proj');
+    fs.mkdirSync(path.join(regProj, 'src', 'data'), { recursive: true });
+    fs.writeFileSync(path.join(regProj, 'package.json'), JSON.stringify({ name: 'reg16', private: true }), 'utf8');
+    fs.writeFileSync(path.join(regProj, 'src', 'index.tsx'), 'export const RemotionRoot = () => null;\n', 'utf8');
+    fs.writeFileSync(
+      path.join(regProj, 'src', 'data', 'timeline.ts'),
+      "export const FPS = 30;\nexport const WIDTH = 160;\nexport const HEIGHT = 90;\nexport const CONTENT_DURATION_SEC = 2;\nexport const CREDIT_DURATION_SEC = 0;\nexport const SCENES = [{ id: 'act-1', startSec: 0, endSec: 2 }];\n",
+      'utf8'
+    );
+
+    const g4CoverVfrFail = runNode(
+      [qaRunnerScript, 'gate4', vfrWithCover, '--project', regProj, '--allow-silent'],
+      'Gate 4 reject attached_pic + VFR 0:v:1',
+      { allowFailure: true }
+    );
+    assert.equal(g4CoverVfrFail.status, 1, 'Expected Gate 4 to reject attached_pic + VFR 0:v:1');
+    assert.ok((g4CoverVfrFail.stderr ?? '').includes('Variable frame rate (VFR)'), 'Expected Gate 4 VFR diagnostic');
+
+    const g4CoverVfrAllow = runNode(
+      [qaRunnerScript, 'gate4', vfrWithCover, '--project', regProj, '--allow-silent', '--allow-vfr'],
+      'Gate 4 --allow-vfr skips VFR rejection on attached_pic + VFR',
+      { allowFailure: true }
+    );
+    assert.ok(!(g4CoverVfrAllow.stderr ?? '').includes('Variable frame rate (VFR)'), 'Expected --allow-vfr to suppress Gate 4 VFR rejection');
+
+    const nleCoverVfrFail = runNode(
+      [qaRunnerScript, 'export-nle', 'MainComposition', '--project', regProj, '--master', vfrWithCover, '--require-media', '--out-dir', path.join(regProj, 'out', 'nle_cover_vfr')],
+      'export-nle reject attached_pic + VFR 0:v:1',
+      { allowFailure: true }
+    );
+    assert.equal(nleCoverVfrFail.status, 1, 'Expected export-nle --require-media to reject attached_pic + VFR 0:v:1');
+    assert.ok((nleCoverVfrFail.stderr ?? '').includes('variable frame rate (VFR)'), 'Expected export-nle VFR diagnostic');
+
+    // P2-02: <0.5s loud clip must pass Gate 4 without loudnorm -inf false silence rejection
+    const shortLoudMp4 = path.join(src, 'short_loud_030s.mp4');
+    runMediaBin(
+      'ffmpeg',
+      [
+        '-v', 'error', '-nostdin',
+        '-f', 'lavfi', '-i', 'color=c=blue:s=160x90:r=30:d=0.3',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=0.3',
+        '-af', 'volume=-10dB',
+        '-frames:v', '9',
+        '-c:v', 'libx264', '-threads', '1', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-ar', '48000', '-ac', '2',
+        shortLoudMp4,
+      ],
+      'Generate 0.3s loud clip fixture'
+    );
+    const g4ShortPass = runNode(
+      [qaRunnerScript, 'gate4', shortLoudMp4, '--project', regProj],
+      'Gate 4 pass <0.5s loud audio clip without --allow-silent'
+    );
+    assert.equal(g4ShortPass.status, 0);
+
+    // P1-05: stems_manifest.json out/ subdir, missing stem vs invalidMedia, bad gainDb type, non-file directory entry
+    const sync2sMp4 = path.join(src, 'sync_2s_160x90.mp4');
+    runMediaBin(
+      'ffmpeg',
+      [
+        '-v', 'error', '-nostdin',
+        '-f', 'lavfi', '-i', 'color=c=green:s=160x90:r=30:d=2',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=2',
+        '-af', 'volume=-18dB',
+        '-frames:v', '60',
+        '-c:v', 'libx264', '-threads', '1', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-ar', '48000', '-ac', '2',
+        sync2sMp4,
+      ],
+      'Generate 2s 160x90 sync MP4 fixture'
+    );
+    const stemSubOutDir = path.join(regProj, 'out', 'stems_sub', 'out');
+    fs.mkdirSync(stemSubOutDir, { recursive: true });
+    runMediaBin(
+      'ffmpeg',
+      ['-v', 'error', '-nostdin', '-f', 'lavfi', '-i', 'sine=frequency=330:sample_rate=48000:duration=2', '-af', 'volume=-18dB', '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s16le', path.join(stemSubOutDir, 'music.wav')],
+      'Generate 2s 48kHz stereo WAV stem inside stems/out/'
+    );
+    const stemsSubRoot = path.join(regProj, 'out', 'stems_sub');
+    fs.writeFileSync(
+      path.join(stemsSubRoot, 'stems_manifest.json'),
+      JSON.stringify({ remixGainDb: 0, stems: { music: { file: 'out/music.wav', gainDb: -2.0 } } }),
+      'utf8'
+    );
+    runNode(
+      [qaRunnerScript, 'export-nle', 'MainComposition', '--project', regProj, '--master', sync2sMp4, '--stems-dir', stemsSubRoot, '--require-media', '--out-dir', path.join(regProj, 'out', 'nle_stem_sub_ok')],
+      'export-nle allows stems_manifest stem inside stems/out/'
+    );
+    fs.writeFileSync(
+      path.join(stemsSubRoot, 'stems_manifest.json'),
+      JSON.stringify({ remixGainDb: 0, stems: { music: { file: 'missing_stem.wav', gainDb: 0 } } }),
+      'utf8'
+    );
+    const missStemRes = runNode(
+      [qaRunnerScript, 'export-nle', 'MainComposition', '--project', regProj, '--master', sync2sMp4, '--stems-dir', stemsSubRoot, '--require-media', '--out-dir', path.join(regProj, 'out', 'nle_miss_stem')],
+      'export-nle classifies missing manifest stem cleanly',
+      { allowFailure: true }
+    );
+    assert.equal(missStemRes.status, 1, 'Expected export-nle --require-media to fail on missing stem');
+    assert.ok((missStemRes.stderr ?? '').includes('(1 missing, 0 invalid)'), `Expected missing stem classified as 1 missing, 0 invalid; got: ${missStemRes.stderr}`);
+    runNode(
+      [qaRunnerScript, 'export-nle', 'MainComposition', '--project', regProj, '--master', sync2sMp4, '--stems-dir', stemsSubRoot, '--out-dir', path.join(regProj, 'out', 'nle_miss_stem_draft')],
+      'export-nle without --require-media writes manifest recording missingMedia'
+    );
+    const missStemManifest = JSON.parse(fs.readFileSync(path.join(regProj, 'out', 'nle_miss_stem_draft', 'nle_relay_manifest.json'), 'utf8'));
+    assert.ok(Array.isArray(missStemManifest.missingMedia) && missStemManifest.missingMedia.length === 1, 'Expected missing stem in missingMedia');
+    assert.ok(Array.isArray(missStemManifest.invalidMedia) && missStemManifest.invalidMedia.length === 0, 'Expected missing stem NOT misclassified into invalidMedia');
+    fs.writeFileSync(
+      path.join(stemsSubRoot, 'stems_manifest.json'),
+      JSON.stringify({ remixGainDb: 0, stems: { music: { file: 'out/music.wav', gainDb: 'loud' } } }),
+      'utf8'
+    );
+    const badGainRes = runNode(
+      [qaRunnerScript, 'export-nle', 'MainComposition', '--project', regProj, '--master', sync2sMp4, '--stems-dir', stemsSubRoot, '--require-media', '--out-dir', path.join(regProj, 'out', 'nle_bad_gain')],
+      'export-nle rejects non-numeric gainDb in stems_manifest',
+      { allowFailure: true }
+    );
+    assert.equal(badGainRes.status, 1, 'Expected export-nle --require-media to reject non-numeric gainDb');
+
+    // P1-04: project-pack rejects file:// home and WSL /mnt/<drive>/Users/<user> local path leaks
+    const packLeakProj = path.join(wfTemp, 'pack_leak_proj');
+    fs.mkdirSync(path.join(packLeakProj, 'src', 'data'), { recursive: true });
+    fs.writeFileSync(path.join(packLeakProj, 'package.json'), JSON.stringify({ name: 'pack-leak', private: true }), 'utf8');
+    fs.writeFileSync(path.join(packLeakProj, 'src', 'data', 'timeline.ts'), 'export const FPS = 30;\n', 'utf8');
+    for (const [tag, body] of [
+      ['home', 'export const l = "file://' + '/home/' + 'bob/proj";\n'],
+      ['mnt', 'export const l = "file://' + '/mnt/c/' + 'Users' + '/bob/proj";\n'],
+    ]) {
+      fs.writeFileSync(path.join(packLeakProj, 'src', 'index.tsx'), body, 'utf8');
+      const pkRes = runNode(
+        [packScript, '--project', packLeakProj, '--out', path.join(wfTemp, `leak_${tag}.zip`)],
+        `project-pack reject ${tag} file:// leak`,
+        { allowFailure: true }
+      );
+      assert.notEqual(pkRes.status, 0, `Expected project-pack to reject ${tag} file:// leak`);
+    }
+
+    // P2-08: render-variants resolves relative --out-dir against --project (not CWD)
+    const relVarPlan = path.join(wfTemp, 'rel-var-plan.json');
+    fs.writeFileSync(relVarPlan, JSON.stringify({ version: 1, variants: [{ id: 'v1', props: {} }] }), 'utf8');
+    const relSrcRes = runNode(
+      [path.join(SCRIPT_DIR, 'render-variants.mjs'), '--project', regProj, '--plan', relVarPlan, '--out-dir', 'src/rel_bad', '--dry-run'],
+      'render-variants relative --out-dir src/rel_bad resolves under --project and rejects protected dir',
+      { cwd: wfTemp, allowFailure: true }
+    );
+    assert.notEqual(relSrcRes.status, 0, 'Expected relative --out-dir src/rel_bad to resolve against --project src and fail');
+    fs.mkdirSync(path.join(regProj, 'existing_rel_out'), { recursive: true });
+    const relExistRes = runNode(
+      [path.join(SCRIPT_DIR, 'render-variants.mjs'), '--project', regProj, '--plan', relVarPlan, '--out-dir', 'existing_rel_out', '--dry-run'],
+      'render-variants relative --out-dir existing_rel_out resolves under --project and detects existing dir',
+      { cwd: wfTemp, allowFailure: true }
+    );
+    assert.notEqual(relExistRes.status, 0, 'Expected relative --out-dir existing_rel_out to resolve against --project');
+
+    // v3.28.1 merged audit regressions: #06 local bare dep, #08 OBJ privacy leak, #17 jianying 29f shortage,
+    // #18/#19 jianying stem gainDb & corrupt stems_manifest, #20 SRT missing blank line, #25/#26/#27 project-pack, #28 .git/src protected dirs
+    const relGitRes = runNode(
+      [path.join(SCRIPT_DIR, 'render-variants.mjs'), '--project', regProj, '--plan', relVarPlan, '--out-dir', '.git/var_bad', '--dry-run'],
+      'render-variants rejects .git protected dir',
+      { cwd: wfTemp, allowFailure: true }
+    );
+    assert.notEqual(relGitRes.status, 0, 'Expected render-variants to reject --out-dir inside .git');
+
+    const jySrcRes = runNode(
+      [path.join(SCRIPT_DIR, 'jianying-pack.mjs'), '--project', mediaProject, '--video', 'media/source.mp4', '--mode', 'publish', '--out-dir', 'src/jy_bad'],
+      'jianying-pack rejects protected src dir',
+      { allowFailure: true }
+    );
+    assert.notEqual(jySrcRes.status, 0, 'Expected jianying-pack to reject --out-dir inside src');
+
+    const jyGainStemsDir = path.join(mediaProject, 'gain_stems_v3281');
+    fs.mkdirSync(jyGainStemsDir, { recursive: true });
+    fs.copyFileSync(path.join(mediaProject, 'stems', 'narration.wav'), path.join(jyGainStemsDir, 'music.wav'));
+    fs.writeFileSync(path.join(jyGainStemsDir, 'stems_manifest.json'), 'null', 'utf8');
+    const jyNullStemsRes = runNode(
+      [...pack, '--mode', 'edit', '--srt', 'media/captions.srt', '--stems-dir', 'gain_stems_v3281', '--out-dir', 'out/jy_null_stems'],
+      'jianying-pack rejects null stems_manifest.json',
+      { allowFailure: true }
+    );
+    assert.notEqual(jyNullStemsRes.status, 0, 'Expected jianying-pack --stems-dir to reject null stems_manifest.json');
+    fs.writeFileSync(
+      path.join(jyGainStemsDir, 'stems_manifest.json'),
+      JSON.stringify({ remixGainDb: -12, stems: { music: { file: 'music.wav', gainDb: 0 } } }),
+      'utf8'
+    );
+    runNode(
+      [...pack, '--mode', 'edit', '--srt', 'media/captions.srt', '--stems-dir', 'gain_stems_v3281', '--out-dir', 'out/jy_gain_ok'],
+      'jianying-pack preserves stems_manifest gainDb'
+    );
+    const jyGainMf = JSON.parse(fs.readFileSync(path.join(mediaProject, 'out', 'jy_gain_ok', 'manifest.json'), 'utf8'));
+    const jyGainGuide = fs.readFileSync(path.join(mediaProject, 'out', 'jy_gain_ok', '剪映导入说明.txt'), 'utf8');
+    assert.equal(jyGainMf.stems[0]?.file, 'stems/001-music.wav', 'Expected jianying-pack manifest stem filename');
+    assert.equal(jyGainMf.stems[0]?.role, 'music', 'Expected jianying-pack manifest stem role');
+    assert.equal(jyGainMf.stems[0]?.gainDb, -12, 'Expected jianying-pack manifest to preserve -12 dB stem gain');
+    assert.ok(jyGainGuide.includes('- stems/001-music.wav（music）：-12 dB'), 'Expected jianying-pack guide to list exact -12 dB stem line');
+    fs.writeFileSync(
+      path.join(jyGainStemsDir, 'stems_manifest.json'),
+      JSON.stringify({ remixGainDb: 0, stems: { music: { file: 'music.wav', gainDb: 0 } } }),
+      'utf8'
+    );
+    runNode(
+      [...pack, '--mode', 'edit', '--srt', 'media/captions.srt', '--stems-dir', 'gain_stems_v3281', '--out-dir', 'out/jy_gain_zero_ok'],
+      'jianying-pack lists 0 dB stem gain explicitly in manifest and guide'
+    );
+    const jyZeroMf = JSON.parse(fs.readFileSync(path.join(mediaProject, 'out', 'jy_gain_zero_ok', 'manifest.json'), 'utf8'));
+    const jyZeroGuide = fs.readFileSync(path.join(mediaProject, 'out', 'jy_gain_zero_ok', '剪映导入说明.txt'), 'utf8');
+    assert.equal(jyZeroMf.stems[0]?.file, 'stems/001-music.wav', 'Expected jianying-pack manifest zero-gain stem filename');
+    assert.equal(jyZeroMf.stems[0]?.role, 'music', 'Expected jianying-pack manifest zero-gain stem role');
+    assert.equal(jyZeroMf.stems[0]?.gainDb, 0, 'Expected jianying-pack manifest to preserve 0 dB stem gain');
+    assert.ok(jyZeroGuide.includes('- stems/001-music.wav（music）：0 dB（原音量）'), 'Expected jianying-pack guide to list exact 0 dB stem line');
+
+    // #16 P1 real CLI export-nle double-space filename regression (with & without single-space decoy)
+    const dblNleDir = path.join(regProj, 'out', 'dbl_space_media');
+    const dblStemsDir = path.join(regProj, 'out', 'dbl_space_stems');
+    fs.mkdirSync(dblNleDir, { recursive: true });
+    fs.mkdirSync(dblStemsDir, { recursive: true });
+    const dblVideo = path.join(dblNleDir, 'cut  a.mp4');
+    const singleDecoyVideo = path.join(dblNleDir, 'cut a.mp4');
+    const dblStandaloneVideo = path.join(dblNleDir, 'cut  v2.mp4');
+    const dblStemWav = path.join(dblStemsDir, 'sfx  2.wav');
+    fs.copyFileSync(sync2sMp4, dblVideo);
+    fs.copyFileSync(sync2sMp4, singleDecoyVideo);
+    fs.copyFileSync(sync2sMp4, dblStandaloneVideo);
+    fs.copyFileSync(path.join(stemSubOutDir, 'music.wav'), dblStemWav);
+    const dblOut1 = path.join(regProj, 'out', 'nle_dbl_with_decoy');
+    runNode(
+      [qaRunnerScript, 'export-nle', 'MainComposition', '--project', regProj, '--master', dblVideo, '--stems-dir', dblStemsDir, '--require-media', '--out-dir', dblOut1],
+      'export-nle preserves double-space video & stem paths with single-space decoy present'
+    );
+    const dblEdl1 = fs.readFileSync(path.join(dblOut1, 'timeline.edl'), 'utf8');
+    const dblXml1 = fs.readFileSync(path.join(dblOut1, 'timeline.fcpxml'), 'utf8');
+    assert.ok(dblEdl1.includes('* FROM CLIP NAME: ../dbl_space_media/cut  a.mp4'), 'Expected EDL to preserve exact double-space video path');
+    assert.ok(!dblEdl1.includes('cut a.mp4'), 'Expected EDL NOT to collapse double space into decoy single-space video');
+    assert.ok(dblEdl1.includes('FILE: ../dbl_space_stems/sfx  2.wav'), 'Expected EDL to preserve exact double-space WAV path');
+    assert.ok(dblXml1.includes('cut%20%20a.mp4') && dblXml1.includes('sfx%20%202.wav'), 'Expected FCPXML to URI-encode double spaces');
+    const dblOut2 = path.join(regProj, 'out', 'nle_dbl_no_decoy');
+    runNode(
+      [qaRunnerScript, 'export-nle', 'MainComposition', '--project', regProj, '--master', dblStandaloneVideo, '--stems-dir', dblStemsDir, '--require-media', '--out-dir', dblOut2],
+      'export-nle preserves standalone double-space video & stem paths without decoy'
+    );
+    const dblEdl2 = fs.readFileSync(path.join(dblOut2, 'timeline.edl'), 'utf8');
+    assert.ok(dblEdl2.includes('* FROM CLIP NAME: ../dbl_space_media/cut  v2.mp4'), 'Expected EDL to preserve standalone double-space video path');
+
+    const badJoinedSrt = path.join(src, 'joined_oob.srt');
+    fs.writeFileSync(badJoinedSrt, '1\n00:00:00,000 --> 00:00:00,500\nok\n2\n00:00:00,600 --> 00:00:20,000\noob\n', 'utf8');
+    const jyJoinedSrtRes = runNode(
+      [...pack, '--mode', 'edit', '--srt', 'media/joined_oob.srt', '--out-dir', 'out/jy_bad_srt'],
+      'jianying-pack rejects SRT block with multiple timing lines without blank separator',
+      { allowFailure: true }
+    );
+    assert.notEqual(jyJoinedSrtRes.status, 0, 'Expected jianying-pack to reject joined multi-cue SRT block');
+
+    const seg29a = path.join(src, 'seg29a.mp4');
+    const seg29b = path.join(src, 'seg29b.mp4');
+    runMediaBin('ffmpeg', ['-v', 'error', '-nostdin', '-f', 'lavfi', '-i', 'color=c=red:s=160x90:r=30:d=1', '-frames:v', '29', '-c:v', 'libx264', '-threads', '1', '-pix_fmt', 'yuv420p', '-an', seg29a], 'Generate 29-frame shot A');
+    runMediaBin('ffmpeg', ['-v', 'error', '-nostdin', '-f', 'lavfi', '-i', 'color=c=blue:s=160x90:r=30:d=1', '-frames:v', '29', '-c:v', 'libx264', '-threads', '1', '-pix_fmt', 'yuv420p', '-an', seg29b], 'Generate 29-frame shot B');
+    const nleShortShotsPath = path.join(mediaProject, 'out', 'nle_short_shots.json');
+    fs.writeFileSync(
+      nleShortShotsPath,
+      JSON.stringify({
+        mediaMode: 'segments',
+        width: 160,
+        height: 90,
+        fps: 30,
+        totalFrames: 60,
+        missingMedia: [],
+        invalidMedia: [],
+        segments: [
+          { id: 's1', filePath: '../media/seg29a.mp4', startFrame: 0, endFrame: 29, sourceStartFrame: 0, assetDurationFrames: 30 },
+          { id: 's2', filePath: '../media/seg29b.mp4', startFrame: 30, endFrame: 59, sourceStartFrame: 0, assetDurationFrames: 30 },
+        ],
+      }),
+      'utf8'
+    );
+    const jyShortShotsRes = runNode(
+      [path.join(SCRIPT_DIR, 'jianying-pack.mjs'), '--project', mediaProject, '--video', 'media/sync_2s_160x90.mp4', '--mode', 'edit', '--nle-manifest', 'out/nle_short_shots.json', '--out-dir', 'out/jy_short_shots'],
+      'jianying-pack rejects cumulative 2x29=58f shortage vs 60f master',
+      { allowFailure: true }
+    );
+    assert.notEqual(jyShortShotsRes.status, 0, 'Expected jianying-pack to reject 29f shot shortage');
+
+    const packAuditProj = path.join(wfTemp, 'pack_audit_v3281');
+    fs.mkdirSync(path.join(packAuditProj, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(packAuditProj, 'public', 'models'), { recursive: true });
+    fs.mkdirSync(path.join(packAuditProj, 'vendor', 'local-effects'), { recursive: true });
+    fs.writeFileSync(
+      path.join(packAuditProj, 'package.json'),
+      JSON.stringify({ name: 'pack-audit', private: true, dependencies: { 'local-effects': './vendor/local-effects' } }),
+      'utf8'
+    );
+    fs.writeFileSync(path.join(packAuditProj, 'vendor', 'local-effects', 'package.json'), JSON.stringify({ name: 'local-effects', version: '1.0.0', main: 'index.js' }), 'utf8');
+    fs.writeFileSync(path.join(packAuditProj, 'vendor', 'local-effects', 'index.js'), 'module.exports = { ok: 1 };\n', 'utf8');
+    fs.writeFileSync(path.join(packAuditProj, 'src', 'tools.core.ts'), 'export const VAL = 1;\n', 'utf8');
+    fs.writeFileSync(
+      path.join(packAuditProj, 'src', 'index.tsx'),
+      'import { VAL } from "./tools.core";\nexport const doc = "import \'./fake-missing\'";\nexport const v = VAL;\n',
+      'utf8'
+    );
+    fs.writeFileSync(path.join(packAuditProj, 'public', 'models', 'clean.obj'), 'v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n', 'utf8');
+    const packAuditOut = path.join(wfTemp, 'pack_audit_out');
+    runNode([packScript, '--project', packAuditProj, '--out', packAuditOut], 'project-pack includes bare ./vendor local dep and dotted TS import');
+    assert.ok(fs.existsSync(path.join(packAuditOut, 'vendor', 'local-effects', 'index.js')), 'Expected ./vendor/local-effects bundled into project pack');
+    runNode([packScript, '--verify', packAuditOut], 'project-pack --verify passes clean pack');
+    fs.writeFileSync(path.join(packAuditOut, '.env'), 'DEMO_SECRET=12345678901234567890\n', 'utf8');
+    assert.notEqual(
+      runNode([packScript, '--verify', packAuditOut], 'project-pack --verify rejects extra injected .env', { allowFailure: true }).status,
+      0,
+      'Expected project-pack --verify to reject unlisted extra .env'
+    );
+    fs.unlinkSync(path.join(packAuditOut, '.env'));
+    const emptyVerifyDir = path.join(wfTemp, 'pack_empty_verify');
+    fs.mkdirSync(emptyVerifyDir, { recursive: true });
+    fs.writeFileSync(path.join(emptyVerifyDir, 'project-pack-manifest.json'), JSON.stringify({ schemaVersion: 1, files: [], unresolved: [] }), 'utf8');
+    assert.notEqual(
+      runNode([packScript, '--verify', emptyVerifyDir], 'project-pack --verify rejects empty manifest files[]', { allowFailure: true }).status,
+      0,
+      'Expected project-pack --verify to reject empty files manifest'
+    );
+    fs.writeFileSync(path.join(packAuditProj, 'public', 'models', 'clean.obj'), '# Exported from C:\\' + 'Users\\alice\\secret.blend\nv 0 0 0\n', 'utf8');
+    assert.notEqual(
+      runNode([packScript, '--project', packAuditProj, '--out', path.join(wfTemp, 'pack_obj_leak')], 'project-pack rejects private path in .obj', { allowFailure: true }).status,
+      0,
+      'Expected project-pack to block private path inside .obj'
+    );
+    fs.writeFileSync(path.join(packAuditProj, 'public', 'models', 'clean.obj'), 'v 0 0 0\n', 'utf8');
+    fs.writeFileSync(path.join(packAuditProj, 'src', 'index.tsx'), 'export const bad = staticFile("missing.png",);\n', 'utf8');
+    assert.notEqual(
+      runNode([packScript, '--project', packAuditProj, '--out', path.join(wfTemp, 'pack_trailing_comma')], 'project-pack catches trailing-comma missing staticFile', { allowFailure: true }).status,
+      0,
+      'Expected project-pack to catch missing staticFile with trailing comma'
+    );
+    fs.writeFileSync(path.join(packAuditProj, 'src', 'index.tsx'), 'export const Img = () => <img src="/../src/index.tsx" />;\n', 'utf8');
+    assert.notEqual(
+      runNode([packScript, '--project', packAuditProj, '--out', path.join(wfTemp, 'pack_pub_escape')], 'project-pack blocks /../src escape from public/', { allowFailure: true }).status,
+      0,
+      'Expected project-pack to block /../src/index.tsx public media escape'
+    );
+
+    // P3-01: init-project rejects invalid --engines even for red-microcourse
+    const badRedDir = path.join(wfTemp, 'bad_red_engines_proj');
+    const badRedRes = runNode(
+      [path.join(SCRIPT_DIR, 'init-project.mjs'), badRedDir, '--template', 'red-microcourse', '--engines', 'bogus'],
+      'init-project red-microcourse rejects --engines bogus',
+      { allowFailure: true }
+    );
+    assert.notEqual(badRedRes.status, 0, 'Expected init-project --template red-microcourse --engines bogus to fail');
+    assert.equal(fs.existsSync(badRedDir), false, 'Expected failed init-project not to create target directory');
+
+    // P2-01, P2-07, P2-09, P2-03 via qa-gate-runner CLI
+    const prevBoolRes = runNode(
+      [qaRunnerScript, 'preview', 'MainComposition', '--scene', 'act-1', '--show-credit', 'flase', '--dry-run', '--project', regProj],
+      'qa-gate-runner preview rejects --show-credit flase',
+      { allowFailure: true }
+    );
+    assert.notEqual(prevBoolRes.status, 0);
+    assert.ok((prevBoolRes.stderr ?? '').includes('--show-credit'));
+
+    const rendPatchRes = runNode(
+      [qaRunnerScript, 'render', 'MainComposition', '--patch-from', 'x.mp4', '--dry-run', '--project', regProj],
+      'qa-gate-runner render rejects --patch-from',
+      { allowFailure: true }
+    );
+    assert.notEqual(rendPatchRes.status, 0);
+
+    const existingG4Dir = path.join(regProj, 'out', 'g4_existing_rep_dir');
+    fs.mkdirSync(existingG4Dir, { recursive: true });
+    const g4DirRepRes = runNode(
+      [qaRunnerScript, 'gate4', shortLoudMp4, '--project', regProj, '--report', existingG4Dir],
+      'qa-gate-runner gate4 rejects existing directory --report',
+      { allowFailure: true }
+    );
+    assert.equal(g4DirRepRes.status, 1);
+
+    fs.writeFileSync(path.join(regProj, 'src', 'data', 'broken.srt'), '1\n00:00:00,000 -> 00:00:01,000\nBad cue\n', 'utf8');
+    const g1BadSrtRes = runNode(
+      [qaRunnerScript, 'gate1', '--no-tsc', '--project', regProj],
+      'qa-gate-runner gate1 rejects corrupted SRT',
+      { allowFailure: true }
+    );
+    assert.equal(g1BadSrtRes.status, 1);
+
+    // #1: project-pack scans GLB JSON chunks for private paths, secrets, and missing external URIs
+    const makeSimpleGlb = (gltfObj) => {
+      const jRaw = Buffer.from(JSON.stringify(gltfObj), 'utf8');
+      const pad = (4 - (jRaw.length % 4)) % 4;
+      const jBuf = Buffer.concat([jRaw, Buffer.alloc(pad, 0x20)]);
+      const hdr = Buffer.alloc(20);
+      hdr.write('glTF', 0, 'ascii');
+      hdr.writeUInt32LE(2, 4);
+      hdr.writeUInt32LE(20 + jBuf.length, 8);
+      hdr.writeUInt32LE(jBuf.length, 12);
+      hdr.writeUInt32LE(0x4e4f534a, 16);
+      return Buffer.concat([hdr, jBuf]);
+    };
+    const glbPackProj = path.join(wfTemp, 'pack_glb_audit');
+    fs.mkdirSync(path.join(glbPackProj, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(glbPackProj, 'public', 'models'), { recursive: true });
+    fs.writeFileSync(path.join(glbPackProj, 'package.json'), JSON.stringify({ name: 'glb-audit', private: true }), 'utf8');
+    fs.writeFileSync(path.join(glbPackProj, 'src', 'index.tsx'), 'export const m = staticFile("models/hero.glb");\n', 'utf8');
+    const glbHeroPath = path.join(glbPackProj, 'public', 'models', 'hero.glb');
+    fs.writeFileSync(glbHeroPath, makeSimpleGlb({ asset: { version: '2.0', extras: { src: 'C:\\' + 'Users\\alice\\hero.blend' } } }));
+    assert.notEqual(
+      runNode([packScript, '--project', glbPackProj, '--out', path.join(wfTemp, 'pack_glb_priv')], 'project-pack blocks private path inside GLB', { allowFailure: true }).status,
+      0,
+      'Expected project-pack to block private path inside .glb JSON chunk'
+    );
+    fs.writeFileSync(glbHeroPath, makeSimpleGlb({ asset: { version: '2.0', extras: { token: 'sk' + '-1234567890abcdef1234567890' } } }));
+    assert.notEqual(
+      runNode([packScript, '--project', glbPackProj, '--out', path.join(wfTemp, 'pack_glb_sec')], 'project-pack blocks secret inside GLB', { allowFailure: true }).status,
+      0,
+      'Expected project-pack to block secret inside .glb JSON chunk'
+    );
+    fs.writeFileSync(glbHeroPath, makeSimpleGlb({ asset: { version: '2.0' }, images: [{ uri: 'missing_tex.png' }] }));
+    assert.notEqual(
+      runNode([packScript, '--project', glbPackProj, '--out', path.join(wfTemp, 'pack_glb_uri')], 'project-pack blocks missing external GLB image URI', { allowFailure: true }).status,
+      0,
+      'Expected project-pack to block missing external image URI inside .glb'
+    );
+    fs.writeFileSync(glbHeroPath, makeSimpleGlb({ asset: { version: '2.0' } }));
+    runNode([packScript, '--project', glbPackProj, '--out', path.join(wfTemp, 'pack_glb_clean')], 'project-pack passes clean GLB');
+
+    // #2, #3, #10, #15, #4, #14, N1, N2, N3, N7: media gap / frame shortage / WAV integrity / empty stems / mock render & segment guards
+    const gapAudioA = path.join(wfTemp, 'gap_a.mp4');
+    const gapAudioB = path.join(wfTemp, 'gap_b.mp4');
+    const gapConcatList = path.join(wfTemp, 'gap_concat.txt');
+    const gapMidMp4 = path.join(src, 'mid_audio_gap_2s.mp4');
+    runMediaBin('ffmpeg', ['-v', 'error', '-nostdin', '-f', 'lavfi', '-i', 'color=c=red:s=160x90:r=30:d=1', '-f', 'lavfi', '-i', 'sine=f=440:r=48000:d=1', '-c:v', 'libx264', '-threads', '1', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '128k', '-shortest', gapAudioA], 'Generate 1s AV part A');
+    runMediaBin('ffmpeg', ['-v', 'error', '-nostdin', '-f', 'lavfi', '-i', 'color=c=blue:s=160x90:r=30:d=1', '-c:v', 'libx264', '-threads', '1', '-pix_fmt', 'yuv420p', '-an', gapAudioB], 'Generate 1s video-only part B');
+    fs.writeFileSync(gapConcatList, `file '${gapAudioA.replace(/\\/g, '/').replace(/'/g, "'\\''")}'\nfile '${gapAudioB.replace(/\\/g, '/').replace(/'/g, "'\\''")}'\n`, 'utf8');
+    runMediaBin('ffmpeg', ['-v', 'error', '-nostdin', '-f', 'concat', '-safe', '0', '-i', gapConcatList, '-c', 'copy', gapMidMp4], 'Concat 2s MP4 with 1s missing audio tail/gap');
+
+    // #2: jianying-pack rejects MP4 with 1s missing audio gap
+    const jyGapRes = runNode(
+      [path.join(SCRIPT_DIR, 'jianying-pack.mjs'), '--project', mediaProject, '--video', 'media/mid_audio_gap_2s.mp4', '--mode', 'publish', '--out-dir', 'out/jy_audio_gap'],
+      'jianying-pack rejects MP4 with 1s missing audio gap',
+      { allowFailure: true }
+    );
+    assert.notEqual(jyGapRes.status, 0, 'Expected jianying-pack to reject MP4 with 1s missing audio gap');
+
+    // #10: jianying-pack rejects 59-frame master against 60-frame NLE manifest
+    const master59 = path.join(src, 'master_59f.mp4');
+    runMediaBin('ffmpeg', ['-v', 'error', '-nostdin', '-f', 'lavfi', '-i', 'color=c=green:s=160x90:r=30:d=2', '-frames:v', '59', '-c:v', 'libx264', '-threads', '1', '-pix_fmt', 'yuv420p', '-an', master59], 'Generate 59-frame master');
+    const nle60Path = path.join(mediaProject, 'out', 'nle_expect_60.json');
+    fs.writeFileSync(
+      nle60Path,
+      JSON.stringify({
+        mediaMode: 'master-explicit',
+        width: 160,
+        height: 90,
+        fps: 30,
+        totalFrames: 60,
+        missingMedia: [],
+        invalidMedia: [],
+        segments: [{ id: 's1', filePath: '../media/master_59f.mp4', startFrame: 0, endFrame: 59, sourceStartFrame: 0, assetDurationFrames: 60 }],
+      }),
+      'utf8'
+    );
+    const jy59Res = runNode(
+      [path.join(SCRIPT_DIR, 'jianying-pack.mjs'), '--project', mediaProject, '--video', 'media/master_59f.mp4', '--mode', 'edit', '--nle-manifest', 'out/nle_expect_60.json', '--out-dir', 'out/jy_59f'],
+      'jianying-pack rejects 59-frame master vs 60-frame NLE manifest',
+      { allowFailure: true }
+    );
+    assert.notEqual(jy59Res.status, 0, 'Expected jianying-pack to reject 59-frame master against 60-frame NLE manifest');
+
+    // #15: jianying-pack rejects WAV with bad byteRate
+    const badBrWavPath = path.join(src, 'bad_br_jy.wav');
+    const pcm2s = Buffer.alloc(48000 * 2 * 4);
+    const fmtBadBr = Buffer.alloc(16);
+    fmtBadBr.writeUInt16LE(1, 0);
+    fmtBadBr.writeUInt16LE(2, 2);
+    fmtBadBr.writeUInt32LE(48000, 4);
+    fmtBadBr.writeUInt32LE(1, 8);
+    fmtBadBr.writeUInt16LE(4, 12);
+    fmtBadBr.writeUInt16LE(16, 14);
+    const jyWavBody = Buffer.concat([
+      Buffer.from('WAVEfmt ', 'ascii'),
+      Buffer.from([16, 0, 0, 0]),
+      fmtBadBr,
+      Buffer.from('data', 'ascii'),
+      (() => { const b = Buffer.alloc(4); b.writeUInt32LE(pcm2s.length, 0); return b; })(),
+      pcm2s,
+    ]);
+    const jyWavRiff = Buffer.alloc(8);
+    jyWavRiff.write('RIFF', 0, 'ascii');
+    jyWavRiff.writeUInt32LE(jyWavBody.length, 4);
+    fs.writeFileSync(badBrWavPath, Buffer.concat([jyWavRiff, jyWavBody]));
+    const jyBadBrRes = runNode(
+      [...pack, '--mode', 'edit', '--audio', 'media/bad_br_jy.wav', '--out-dir', 'out/jy_bad_br'],
+      'jianying-pack rejects WAV with mismatched byteRate',
+      { allowFailure: true }
+    );
+    assert.notEqual(jyBadBrRes.status, 0, 'Expected jianying-pack to reject WAV with mismatched byteRate');
+
+    // #4 & #14: export-nle --require-media rejects empty {"stems":{}} manifest and conflicting remixLinearGain
+    const emptyStemsDir = path.join(regProj, 'out', 'empty_stems_obj');
+    fs.mkdirSync(emptyStemsDir, { recursive: true });
+    fs.writeFileSync(path.join(emptyStemsDir, 'stems_manifest.json'), JSON.stringify({ sampleRate: 48000, stems: {} }), 'utf8');
+    const nleEmptyStemsRes = runNode(
+      [qaRunnerScript, 'export-nle', 'MainComposition', '--project', regProj, '--master', dblStandaloneVideo, '--stems-dir', emptyStemsDir, '--require-media', '--out-dir', path.join(regProj, 'out', 'nle_empty_stems')],
+      'export-nle --require-media rejects empty stems object manifest',
+      { allowFailure: true }
+    );
+    assert.notEqual(nleEmptyStemsRes.status, 0, 'Expected export-nle --require-media to reject {"stems":{}}');
+
+    const conflictStemsDir = path.join(regProj, 'out', 'conflict_stems_gain');
+    fs.mkdirSync(conflictStemsDir, { recursive: true });
+    fs.copyFileSync(dblStemWav, path.join(conflictStemsDir, 'music.wav'));
+    fs.writeFileSync(
+      path.join(conflictStemsDir, 'stems_manifest.json'),
+      JSON.stringify({ sampleRate: 48000, remixGainDb: 0, remixLinearGain: 0.25, stems: { music: { file: 'music.wav', gainDb: 0 } } }),
+      'utf8'
+    );
+    const nleConflictGainRes = runNode(
+      [qaRunnerScript, 'export-nle', 'MainComposition', '--project', regProj, '--master', dblStandaloneVideo, '--stems-dir', conflictStemsDir, '--require-media', '--out-dir', path.join(regProj, 'out', 'nle_conflict_gain')],
+      'export-nle --require-media rejects conflicting remixGainDb and remixLinearGain',
+      { allowFailure: true }
+    );
+    assert.notEqual(nleConflictGainRes.status, 0, 'Expected export-nle --require-media to reject conflicting remixGainDb/remixLinearGain');
+
+    // #3, N1, N2, N3, N7: mock Remotion CLI workflow checks for render/render-segments/preview
+    const mockWfProj = path.join(wfTemp, 'mock_wf_v3281');
+    fs.mkdirSync(path.join(mockWfProj, 'src', 'data'), { recursive: true });
+    fs.mkdirSync(path.join(mockWfProj, 'node_modules', '@remotion', 'cli'), { recursive: true });
+    fs.writeFileSync(path.join(mockWfProj, 'package.json'), JSON.stringify({ name: 'mock-wf', private: true }), 'utf8');
+    fs.writeFileSync(path.join(mockWfProj, 'node_modules', '@remotion', 'cli', 'package.json'), JSON.stringify({ name: '@remotion/cli', version: '4.0.500' }), 'utf8');
+    fs.writeFileSync(
+      path.join(mockWfProj, 'src', 'data', 'timeline.ts'),
+      "export const FPS = 30;\nexport const WIDTH = 160;\nexport const HEIGHT = 90;\nexport const CONTENT_DURATION_SEC = 2;\nexport const SCENES = [{id:'act-1',startSec:0,endSec:1},{id:'act-2',startSec:1,endSec:2}];\n",
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(mockWfProj, 'src', 'index.tsx'),
+      'import { FPS, WIDTH, HEIGHT } from "./data/timeline";\nexport const Root = () => <Composition id="MainComposition" fps={FPS} width={WIDTH} height={HEIGHT} durationInFrames={60} />;\n',
+      'utf8'
+    );
+    const mockSeg30 = path.join(wfTemp, 'mock_seg_30fps.mp4');
+    const mockSeg60 = path.join(wfTemp, 'mock_seg_60fps.mp4');
+    const mockShortWav = path.join(wfTemp, 'mock_short_03s.wav');
+    runMediaBin('ffmpeg', ['-v', 'error', '-nostdin', '-f', 'lavfi', '-i', 'color=c=red:s=160x90:r=30:d=1', '-frames:v', '30', '-c:v', 'libx264', '-threads', '1', '-pix_fmt', 'yuv420p', '-an', mockSeg30], 'Generate 30fps 1s segment');
+    runMediaBin('ffmpeg', ['-v', 'error', '-nostdin', '-f', 'lavfi', '-i', 'color=c=blue:s=160x90:r=60:d=0.5', '-frames:v', '30', '-c:v', 'libx264', '-threads', '1', '-pix_fmt', 'yuv420p', '-an', mockSeg60], 'Generate 60fps 30f wrong-fps segment');
+    runMediaBin('ffmpeg', ['-v', 'error', '-nostdin', '-f', 'lavfi', '-i', 'sine=f=440:r=48000:d=0.3', '-ac', '2', '-c:a', 'pcm_s16le', mockShortWav], 'Generate 0.3s short WAV');
+    fs.writeFileSync(
+      path.join(mockWfProj, 'node_modules', '@remotion', 'cli', 'remotion-cli.js'),
+      [
+        "const fs = require('fs');",
+        "const path = require('path');",
+        "const args = process.argv.slice(2);",
+        "if (args[0] === 'bundle') {",
+        "  let outDir = '';",
+        "  for (let i = 1; i < args.length; i++) {",
+        "    if (args[i].startsWith('--out-dir=')) outDir = args[i].slice('--out-dir='.length);",
+        "    else if (args[i] === '--out-dir' && args[i + 1]) outDir = args[++i];",
+        "  }",
+        "  if (!outDir) outDir = args[2] || 'build';",
+        "  fs.mkdirSync(outDir, { recursive: true });",
+        "  fs.writeFileSync(path.join(outDir, 'index.html'), '<html></html>', 'utf8');",
+        "  process.exit(0);",
+        "}",
+        "const outIdx = args.findIndex((a) => a.endsWith('.mp4'));",
+        "const outFile = outIdx >= 0 ? args[outIdx] : '';",
+        "if (!outFile) process.exit(1);",
+        "fs.mkdirSync(path.dirname(outFile), { recursive: true });",
+        "const mode = process.env.MOCK_REMOTION_MODE || 'seg30';",
+        "if (mode === 'gap') fs.copyFileSync(process.env.MOCK_GAP_MP4, outFile);",
+        "else if (mode === 'seg60') fs.copyFileSync(process.env.MOCK_SEG60_MP4, outFile);",
+        "else if (mode === 'garbage') fs.writeFileSync(outFile, 'not a mp4!!!\\n', 'utf8');",
+        "else fs.copyFileSync(process.env.MOCK_SEG30_MP4, outFile);",
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    const mockEnv = { ...process.env, MOCK_GAP_MP4: gapMidMp4, MOCK_SEG30_MP4: mockSeg30, MOCK_SEG60_MP4: mockSeg60 };
+    // #3: render rejects 1s middle-audio-gap MP4
+    const renderGapRes = spawnSync(
+      process.execPath,
+      [qaRunnerScript, 'render', 'MainComposition', '--project', mockWfProj, '--out', path.join(mockWfProj, 'out', 'gap_out.mp4')],
+      { encoding: 'utf8', env: { ...mockEnv, MOCK_REMOTION_MODE: 'gap' } }
+    );
+    assert.notEqual(renderGapRes.status, 0, 'Expected render to reject MP4 with 1s missing audio gap');
+
+    // N1: render-segments --patch-from rejects 1s middle-audio-gap MP4
+    const patchGapRes = spawnSync(
+      process.execPath,
+      [qaRunnerScript, 'render-segments', 'MainComposition', '--project', mockWfProj, '--patch-from', gapMidMp4, '--only-scenes', 'act-2', '--out', path.join(mockWfProj, 'out', 'patch_gap.mp4')],
+      { encoding: 'utf8', env: { ...mockEnv, MOCK_REMOTION_MODE: 'seg30' } }
+    );
+    assert.notEqual(patchGapRes.status, 0, 'Expected render-segments --patch-from to reject MP4 with 1s missing audio gap');
+
+    // N2: render-segments --audio rejects 0.3s short WAV by default, accepts with --allow-short-audio
+    const segShortAudRej = spawnSync(
+      process.execPath,
+      [qaRunnerScript, 'render-segments', 'MainComposition', '--project', mockWfProj, '--audio', mockShortWav, '--out', path.join(mockWfProj, 'out', 'seg_short_rej.mp4')],
+      { encoding: 'utf8', env: { ...mockEnv, MOCK_REMOTION_MODE: 'seg30' } }
+    );
+    assert.notEqual(segShortAudRej.status, 0, 'Expected render-segments --audio to reject 0.3s WAV on 2s timeline without --allow-short-audio');
+    const segShortAudAllow = spawnSync(
+      process.execPath,
+      [qaRunnerScript, 'render-segments', 'MainComposition', '--project', mockWfProj, '--audio', mockShortWav, '--allow-short-audio', '--out', path.join(mockWfProj, 'out', 'seg_short_ok.mp4')],
+      { encoding: 'utf8', env: { ...mockEnv, MOCK_REMOTION_MODE: 'seg30' } }
+    );
+    assert.equal(segShortAudAllow.status, 0, `Expected render-segments --audio --allow-short-audio to pass, got: ${segShortAudAllow.stderr || segShortAudAllow.stdout}`);
+
+    // N7: render-segments rejects wrong-fps 60fps segment on 30fps project
+    const segBadFpsRes = spawnSync(
+      process.execPath,
+      [qaRunnerScript, 'render-segments', 'MainComposition', '--project', mockWfProj, '--clean-cache', '--out', path.join(mockWfProj, 'out', 'seg_bad_fps.mp4')],
+      { encoding: 'utf8', env: { ...mockEnv, MOCK_REMOTION_MODE: 'seg60' } }
+    );
+    assert.notEqual(segBadFpsRes.status, 0, 'Expected render-segments to reject 60fps segment on 30fps project');
+
+    // N3: preview rejects 13-byte plain-text garbage output
+    const prevGarbageRes = spawnSync(
+      process.execPath,
+      [qaRunnerScript, 'preview', 'MainComposition', '--scene', 'act-1', '--project', mockWfProj, '--out', path.join(mockWfProj, 'out', 'prev_bad.mp4')],
+      { encoding: 'utf8', env: { ...mockEnv, MOCK_REMOTION_MODE: 'garbage' } }
+    );
+    assert.notEqual(prevGarbageRes.status, 0, 'Expected preview to reject 13-byte garbage output instead of reporting PREVIEW_RENDER_OK=1');
+
+    runTimelineSyncNleContractRegression();
+  } finally {
+    if (path.dirname(wfTemp) === tempBase && path.basename(wfTemp).startsWith('cinema-workflow-tools-')) {
+      fs.rmSync(wfTemp, { recursive: true, force: true });
+    }
+  }
+  console.log('JIANYING_PACK_OFFLINE_OK=1');
+  console.log('WORKFLOW_TOOLS_REGRESSION_OK=1');
+  console.log('WORKFLOW_TOOLS_REGRESSION_STATUS=passed');
+}
+
+if (verificationMode === 'workflow') {
+  runWorkflowToolsRegression();
+  console.log('PLUGIN_RELEASE_VERIFICATION_STATUS=unverified');
+  await Promise.all([process.stdout, process.stderr].map((stream) =>
+    new Promise((resolve) => stream.write('', resolve))));
+  process.exit(0);
 }
 
 function decodePngRgba(pngPath) {
@@ -200,7 +2342,7 @@ function resolveSystemBrowser() {
   return { executable, chromeMode: isHeadlessShell ? 'headless-shell' : 'chrome-for-testing' };
 }
 
-const SKIP_DIRS = new Set(['.git', 'node_modules', 'scratch', 'dist', 'out']);
+const SKIP_DIRS = new Set(['.git', 'node_modules', 'scratch', 'dist', 'out', '__pycache__', '.mimosa']);
 const TEXT_EXTS = new Set(['.ts', '.tsx', '.mjs', '.js', '.py', '.md', '.json', '.svg', '.gitattributes', '.txt']);
 
 const allFiles = [];
@@ -283,8 +2425,10 @@ if (fs.existsSync(localPrivacyWordsPath)) {
 
 const customPrivacyRedactions = extraForbiddenWords.map((word) => new RegExp(escapeRegexLiteral(word), 'gi'));
 const PRIVACY_RULES = [
-  { kind: 'local filesystem path', pattern: /[A-Za-z]:\\Users\\(?!<)/i },
+  { kind: 'local filesystem path', pattern: /[A-Za-z]:[\\/]+Users[\\/]+(?!<)/i },
   { kind: 'local filesystem path', pattern: /\/Users\/(?!<)[A-Za-z0-9._-]+/ },
+  { kind: 'local filesystem path', pattern: /(?:^|[\s"'`(=,:]|file:\/\/)\/home\/(?!<)[A-Za-z0-9._-]+/ },
+  { kind: 'local filesystem path', pattern: /(?:^|[\s"'`(=,:]|file:\/\/)\/mnt\/[a-z]\/Users\/(?!<)[A-Za-z0-9._-]+/i },
   { kind: 'GitHub token', pattern: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/ },
   { kind: 'AWS access key ID', pattern: /\bAKIA[0-9A-Z]{16}\b/ },
   { kind: 'API key', pattern: /\bsk-[A-Za-z0-9_-]{24,}\b/ },
@@ -343,9 +2487,27 @@ for (const fontFile of EXPECTED_FONTS) {
 console.log(`BUNDLED_FONTS_OK=${EXPECTED_FONTS.length}/${EXPECTED_FONTS.length} (${(bundledFontBytes / 1024 / 1024).toFixed(2)} MB)`);
 
 // 3c. Doc-Code parity, version SSOT, YAML frontmatter & skill asset coverage
-const pluginManifestRaw = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'plugin.json'), 'utf8'));
+function readPluginManifests(rootDir) {
+  const rootManifestPath = path.join(rootDir, 'plugin.json');
+  const zcodeManifestPath = path.join(rootDir, '.zcode-plugin', 'plugin.json');
+  const hasRoot = fs.existsSync(rootManifestPath);
+  const hasZcode = fs.existsSync(zcodeManifestPath);
+  assert.ok(hasRoot || hasZcode, 'Missing plugin manifest (expected plugin.json or .zcode-plugin/plugin.json)');
+  const rootManifest = hasRoot ? JSON.parse(fs.readFileSync(rootManifestPath, 'utf8')) : null;
+  const zcodeManifest = hasZcode ? JSON.parse(fs.readFileSync(zcodeManifestPath, 'utf8')) : null;
+  if (rootManifest && zcodeManifest) {
+    assert.equal(zcodeManifest.name, rootManifest.name, '.zcode-plugin/plugin.json name must match root plugin.json');
+    assert.equal(zcodeManifest.version, rootManifest.version, '.zcode-plugin/plugin.json version must match root plugin.json');
+    if (zcodeManifest.license !== undefined) {
+      assert.equal(zcodeManifest.license, rootManifest.license, '.zcode-plugin/plugin.json license must match root plugin.json');
+    }
+  }
+  return { primary: rootManifest || zcodeManifest, rootManifest, zcodeManifest };
+}
+
+const { primary: pluginManifestRaw, rootManifest: rootPluginManifest } = readPluginManifests(PLUGIN_ROOT);
 const pluginVersion = String(pluginManifestRaw.version || '').trim();
-assert.ok(/^\d+\.\d+\.\d+$/.test(pluginVersion), `Invalid plugin.json version: ${pluginVersion}`);
+assert.ok(/^\d+\.\d+\.\d+$/.test(pluginVersion), `Invalid plugin manifest version: ${pluginVersion}`);
 
 const VERSIONED_CORE_DOCS = [
   'README.md',
@@ -371,6 +2533,17 @@ for (const mdPath of mdFiles) {
       assert.equal(verMatch[1], pluginVersion, `Stale H1 version v${verMatch[1]} in ${relDoc} (expected v${pluginVersion})`);
     }
   }
+}
+
+const SCRIPT_FALLBACK_VERSIONS = [
+  ['skills/remotion-cinema-pipeline/scripts/qa-gate-runner.mjs', 'RUNNER_PLUGIN_FALLBACK_VERSION'],
+  ['skills/remotion-cinema-pipeline/scripts/qa-stills-template.mjs', 'STILLS_PLUGIN_FALLBACK_VERSION'],
+];
+for (const [relScript, constName] of SCRIPT_FALLBACK_VERSIONS) {
+  const scriptSrc = fs.readFileSync(path.join(PLUGIN_ROOT, relScript), 'utf8');
+  const m = scriptSrc.match(new RegExp(`const\\s+${constName}\\s*=\\s*['"]([^'"]+)['"]`));
+  assert.ok(m, `Missing ${constName} in ${relScript}`);
+  assert.equal(m[1], pluginVersion, `Stale fallback version ${m[1]} in ${relScript} (expected ${pluginVersion})`);
 }
 
 const agentsText = fs.readFileSync(path.join(PLUGIN_ROOT, 'rules/AGENTS.md'), 'utf8');
@@ -595,6 +2768,11 @@ console.log(
 );
 
 // 4. Built-in script self-tests & Gate 1 audit
+if (releaseMode) {
+  runWorkflowToolsRegression();
+} else {
+  runTimelineSyncNleContractRegression();
+}
 const checkEnvArgs = [path.join(SCRIPT_DIR, 'init-project.mjs'), '--check-env'];
 if (typeRoot) checkEnvArgs.push('--type-root', typeRoot);
 const checkEnvRes = spawnSync(process.execPath, checkEnvArgs, { encoding: 'utf8' });
@@ -610,9 +2788,33 @@ if (requireFull) {
 
 const initArgs = [path.join(SCRIPT_DIR, 'init-project.mjs'), '--self-test'];
 if (typeRoot) initArgs.push('--type-root', typeRoot);
-execFileSync(process.execPath, initArgs, { stdio: 'inherit' });
+execFileSync(process.execPath, initArgs, { stdio: 'inherit', timeout: 360_000 });
 
-execFileSync(process.execPath, [path.join(SCRIPT_DIR, 'qa-gate-runner.mjs'), '--self-test'], { stdio: 'inherit' });
+const gateSelfTestArgs = [path.join(SCRIPT_DIR, 'qa-gate-runner.mjs'), '--self-test'];
+if (releaseMode) {
+  // Optional ffmpeg-gated cases must explicitly run and pass before release can pass.
+  const result = spawnSync(process.execPath, gateSelfTestArgs, {
+    encoding: 'utf8',
+    stdio: ['inherit', 'pipe', 'inherit'],
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  const gateOutput = result.stdout ?? '';
+  process.stdout.write(gateOutput);
+  if (result.error) throw result.error;
+  if (result.status !== 0) throw new Error(`Gate runner self-test failed (${result.status ?? result.signal ?? 'no status'}).`);
+  const passedMarkers = new Set(gateOutput.split(/\r?\n/).map((line) => line.trim()));
+  const requiredMarkers = [
+    'RELEASE_MEDIA_STALE_MASTER_OK=1',
+    'RELEASE_MEDIA_MULTI_COMP_OK=1',
+    'RELEASE_MEDIA_LEGACY_MIX_OK=1',
+  ];
+  for (const marker of requiredMarkers) {
+    assert.ok(passedMarkers.has(marker), `Release media regression did not pass or was skipped: ${marker}`);
+  }
+  console.log('RELEASE_MEDIA_REGRESSION_OK=1');
+} else {
+  execFileSync(process.execPath, gateSelfTestArgs, { stdio: 'inherit' });
+}
 execFileSync(
   process.execPath,
   [path.join(SCRIPT_DIR, 'qa-gate-runner.mjs'), 'gate1', '--project', PLUGIN_ROOT, '--src', 'skills', '--no-tsc', '--strict-angle'],
@@ -635,17 +2837,30 @@ if (pyBin) {
   assert.ok(pyOut.includes('IMPACT_DUCK_PASS=1'), 'audio-mastering-template.py must print IMPACT_DUCK_PASS=1');
   assert.ok(pyOut.includes('GATE3_SPLIT_BRAIN_BLOCKED=1'), 'audio-mastering-template.py must print GATE3_SPLIT_BRAIN_BLOCKED=1');
   assert.ok(pyOut.includes('STEMS_REMIX_PARITY_OK=1'), 'audio-mastering-template.py must print STEMS_REMIX_PARITY_OK=1');
+  assert.ok(pyOut.includes('CINEMA_ENHANCE_DSP_PASS=1'), 'audio-mastering-template.py must print CINEMA_ENHANCE_DSP_PASS=1');
+  assert.ok(pyOut.includes('AUDIO_DEPUMP_AND_AMBIENT_PASS=1'), 'audio-mastering-template.py must print AUDIO_DEPUMP_AND_AMBIENT_PASS=1');
+  assert.ok(pyOut.includes('AUDIO_HISS_AND_SOLO_CLEAN_PASS=1'), 'audio-mastering-template.py must print AUDIO_HISS_AND_SOLO_CLEAN_PASS=1');
+  assert.ok(pyOut.includes('AUDIO_V3281_EDGE_GUARDS_PASS=1'), 'audio-mastering-template.py must print AUDIO_V3281_EDGE_GUARDS_PASS=1');
 
+  const hasPil = spawnSync(pyBin, ['-c', 'import PIL'], { stdio: 'ignore' }).status === 0;
+  const hasScipy = spawnSync(pyBin, ['-c', 'import scipy'], { stdio: 'ignore' }).status === 0;
   const meshOut = execFileSync(
     pyBin,
-    [path.join(PLUGIN_ROOT, 'skills/webgl2-sdf-particle-sculpture/scripts/bake-mesh-to-stardust.py'), '--self-test'],
+    [
+      path.join(PLUGIN_ROOT, 'skills/webgl2-sdf-particle-sculpture/scripts/bake-mesh-to-stardust.py'),
+      '--self-test',
+      ...(requireFull ? ['--require-full'] : []),
+    ],
     { encoding: 'utf8' }
   );
   process.stdout.write(meshOut);
   assert.ok(meshOut.includes('BAKE_MESH_SELF_TEST_OK=1'), 'bake-mesh-to-stardust.py must print BAKE_MESH_SELF_TEST_OK=1');
-
-  const hasPil = spawnSync(pyBin, ['-c', 'import PIL'], { stdio: 'ignore' }).status === 0;
-  const hasScipy = spawnSync(pyBin, ['-c', 'import scipy'], { stdio: 'ignore' }).status === 0;
+  if (hasPil || requireFull) {
+    assert.ok(meshOut.includes('multiview=pass'), `bake-mesh-to-stardust.py must execute multiview self-test when Pillow is present: ${meshOut}`);
+  }
+  if ((hasPil && hasScipy) || requireFull) {
+    assert.ok(meshOut.includes('ccFilter=pass'), `bake-mesh-to-stardust.py must execute ccFilter self-test when Pillow+SciPy are present: ${meshOut}`);
+  }
   if (hasPil && hasScipy) {
     const bakeOut = execFileSync(
       pyBin,
@@ -670,6 +2885,7 @@ if (pyBin) {
 }
 
 // 5. Strict TS compile, v3.15 invariants, Chromium WebGL2 compilation & order idempotency, real silent MP4 Gate 4
+let isolatedTscStatus = 'unverified';
 if (typeRoot) {
   const reqRef = Module.createRequire(path.join(typeRoot, 'package.json'));
   const resolvePkgEntry = (pkgName) => {
@@ -752,6 +2968,7 @@ if (typeRoot) {
   const tscFiles = typesThreeDir
     ? tsFiles
     : tsFiles.filter((f) => path.basename(f) !== 'ThreeCinemaStage.tsx');
+  isolatedTscStatus = typesThreeDir ? 'passed' : 'passed_with_optional_skips';
   if (!typesThreeDir) {
     console.log('[SKIP] @types/three absent in --type-root; skipped ThreeCinemaStage.tsx TSC check (pass --require-full with three sandbox)');
   }
@@ -876,7 +3093,33 @@ if (typeRoot) {
     assert.ok(Math.hypot(projSideA.sx - projSideT.sx, projSideA.sy - projSideT.sy) < 1e-3, 'ThreeCinemaStage sideways roll PI/4 projection parity mismatch');
   }
 
-  // Near-pole continuity across z=0 overhead arc
+  // #22: JSON round-trip of { pos, target, up: computeCameraBasis(...).up, roll } must not double-apply roll,
+  // while ordinary unrolled up=[0,1,0] and explicit upPreRolled:false must still apply roll cleanly.
+  const rollRefBasis = ccr.computeCameraBasis([0, 0, 3], [0, 0, 0], Math.PI / 6);
+  assert.equal(rollRefBasis.upPreRolled, true, 'computeCameraBasis with non-zero roll must mark upPreRolled=true');
+  assert.equal(ccr.computeCameraBasis([0, 0, 3], [0, 0, 0], 0).upPreRolled, false, 'computeCameraBasis with zero roll must mark upPreRolled=false');
+  const rollAssembledRaw = { pos: [0, 0, 3], target: [0, 0, 0], up: rollRefBasis.up, fov: 1.55, roll: Math.PI / 6 };
+  const rollAssembledJson = JSON.parse(JSON.stringify(rollAssembledRaw));
+  const rollUnrolledPlain = { pos: [0, 0, 3], target: [0, 0, 0], up: [0, 1, 0], fov: 1.55, roll: Math.PI / 6 };
+  const rollExplicitFalse = { ...rollAssembledJson, upPreRolled: false };
+  const rollTestPt = [0.45, 0.25, 0];
+  const projRollRef = projectCamManual(rollTestPt, { ...rollAssembledRaw, ...rollRefBasis }, 1920, 1080);
+  const projRollTsJson = tsMod.projectWorldToScreen(rollTestPt, rollAssembledJson, 1920, 1080);
+  const projRollTsPlain = tsMod.projectWorldToScreen(rollTestPt, rollUnrolledPlain, 1920, 1080);
+  const projRollTsFalse = tsMod.projectWorldToScreen(rollTestPt, rollExplicitFalse, 1920, 1080);
+  assert.ok(Math.hypot(projRollRef.sx - projRollTsJson.sx, projRollRef.sy - projRollTsJson.sy) < 1e-4, 'TerrainSandboxCanvas must not double-roll JSON-serialized computeCameraBasis.up');
+  assert.ok(Math.hypot(projRollRef.sx - projRollTsPlain.sx, projRollRef.sy - projRollTsPlain.sy) < 1e-4, 'TerrainSandboxCanvas must still apply roll to plain unrolled up=[0,1,0]');
+  assert.ok(Math.hypot(projRollRef.sx - projRollTsFalse.sx, projRollRef.sy - projRollTsFalse.sy) > 20, 'TerrainSandboxCanvas must honor explicit upPreRolled:false');
+  if (tcs) {
+    const projRollThreeJson = tcs.projectThreeWorldToScreen(rollTestPt, rollAssembledJson, 1920, 1080);
+    const projRollThreePlain = tcs.projectThreeWorldToScreen(rollTestPt, rollUnrolledPlain, 1920, 1080);
+    const projRollThreeFalse = tcs.projectThreeWorldToScreen(rollTestPt, rollExplicitFalse, 1920, 1080);
+    assert.ok(Math.hypot(projRollRef.sx - projRollThreeJson.sx, projRollRef.sy - projRollThreeJson.sy) < 1e-3, 'ThreeCinemaStage must not double-roll JSON-serialized computeCameraBasis.up');
+    assert.ok(Math.hypot(projRollRef.sx - projRollThreePlain.sx, projRollRef.sy - projRollThreePlain.sy) < 1e-3, 'ThreeCinemaStage must still apply roll to plain unrolled up=[0,1,0]');
+    assert.ok(Math.hypot(projRollRef.sx - projRollThreeFalse.sx, projRollRef.sy - projRollThreeFalse.sy) > 20, 'ThreeCinemaStage must honor explicit upPreRolled:false');
+  }
+
+  // Near-pole & straight-over-zenith continuity (#21): evaluateCameraRig & parallelTransportUp must stay +X continuous
   const poleKfs = [
     { sec: 0, pos: [0, 2.2, 1.8], target: [0, 0, 0] },
     { sec: 1, pos: [0, 3.0, 0.0003], target: [0, 0, 0] },
@@ -887,6 +3130,37 @@ if (typeRoot) {
   const camAfterPole = ccr.evaluateCameraRig(1.0001, poleKfs);
   const upDotPole = camBeforePole.up[0] * camAfterPole.up[0] + camBeforePole.up[1] * camAfterPole.up[1] + camBeforePole.up[2] * camAfterPole.up[2];
   assert.ok(upDotPole > 0.99, `Overhead pole transition must stay continuous (dot=${upDotPole})`);
+  const zenithWideKfs = [
+    { sec: 0, pos: [0, 0, 2.0], target: [0, 0, 0] },
+    { sec: 1, pos: [0, -2.0, -1.0], target: [0, 0, 0] },
+  ];
+  for (const tCheck of [0, 0.25, 0.5, 0.75, 1.0]) {
+    const zCam = ccr.evaluateCameraRig(tCheck, zenithWideKfs);
+    assert.ok(zCam.right[0] > 0.999, `Wide zenith-crossing arc flipped right axis at t=${tCheck}: right=${JSON.stringify(zCam.right)}`);
+  }
+  const epsZ = 0.001;
+  const fwdPreZ = [0, Math.cos(epsZ), -Math.sin(epsZ)];
+  const fwdPostZ = [0, Math.cos(epsZ), Math.sin(epsZ)];
+  const preZBasis = ccr.computeCameraBasis([0, -Math.cos(epsZ), Math.sin(epsZ)], [0, 0, 0], 0);
+  const ptUp = ccr.parallelTransportUp(fwdPreZ, fwdPostZ, preZBasis.up);
+  const postZBasis = ccr.computeCameraBasis([0, -Math.cos(epsZ), -Math.sin(epsZ)], [0, 0, 0], 0, ptUp);
+  assert.ok(postZBasis.right[0] > 0.9999, `parallelTransportUp must preserve +X right across zenith, got ${JSON.stringify(postZBasis.right)}`);
+  // #21 micro-angle same-side near-zenith continuity (5e-7 vs 1.5e-6 rad without upHint must not flip at old 1e-6 cutoff)
+  const microA = 5e-7;
+  const microB = 1.5e-6;
+  const microCamA = { pos: [0, -3 * Math.cos(microA), -3 * Math.sin(microA)], target: [0, 0, 0], fov: 1.5, roll: 0 };
+  const microCamB = { pos: [0, -3 * Math.cos(microB), -3 * Math.sin(microB)], target: [0, 0, 0], fov: 1.5, roll: 0 };
+  const microBasisA = ccr.computeCameraBasis(microCamA.pos, microCamA.target, 0);
+  const microBasisB = ccr.computeCameraBasis(microCamB.pos, microCamB.target, 0);
+  assert.ok(microBasisA.right[0] < -0.9999 && microBasisB.right[0] < -0.9999, `Same-side micro-angle near zenith must not flip sign: A=${microBasisA.right[0]}, B=${microBasisB.right[0]}`);
+  const microTsA = tsMod.projectWorldToScreen([0.3, 0, 0], microCamA, 1920, 1080);
+  const microTsB = tsMod.projectWorldToScreen([0.3, 0, 0], microCamB, 1920, 1080);
+  assert.ok(Math.hypot(microTsA.sx - microTsB.sx, microTsA.sy - microTsB.sy) < 1e-2, `Terrain micro-angle near zenith jumped: (${microTsA.sx},${microTsA.sy}) vs (${microTsB.sx},${microTsB.sy})`);
+  if (tcs) {
+    const microThreeA = tcs.projectThreeWorldToScreen([0.3, 0, 0], microCamA, 1920, 1080);
+    const microThreeB = tcs.projectThreeWorldToScreen([0.3, 0, 0], microCamB, 1920, 1080);
+    assert.ok(Math.hypot(microThreeA.sx - microThreeB.sx, microThreeA.sy - microThreeB.sy) < 1e-2, `Three micro-angle near zenith jumped: (${microThreeA.sx},${microThreeA.sy}) vs (${microThreeB.sx},${microThreeB.sy})`);
+  }
 
   // Monotone non-overshoot, stop-at-keyframes, constant-speed, minTargetDistance, debug & cut-continuity
   const monoKfs = [
@@ -1081,6 +3355,30 @@ if (typeRoot) {
   const edlSample = tsync.exportCmx3600Edl(nleInput);
   const nleRound = tsync.validateNleTimelineRoundTrip(fcpxmlSample, edlSample, { fps: 60, totalFrames: 480, segmentCount: 2, stemCount: 2 });
   assert.ok(nleRound.ok, `NLE roundtrip failed: ${nleRound.errors.join('; ')}`);
+
+  // P2/P3 regression: NLE sourceStartFrame offset + deduplicated <asset> + non-ASCII reel fallback + ShaderCanvas toneMap='none' bypass
+  const nleSrcInput = {
+    projectName: 'VerifySrcProj',
+    fps: 24,
+    width: 1920,
+    height: 1080,
+    totalFrames: 96,
+    segments: [
+      { id: '第一幕', filePath: 'renders/shared_master.mp4', startFrame: 0, endFrame: 47, sourceStartFrame: 48 },
+      { id: '第二幕', filePath: 'renders/shared_master.mp4', startFrame: 48, endFrame: 95, sourceStartFrame: 96 },
+    ],
+    audioStems: [{ role: '旁白', filePath: 'audio/vo.wav', durationFrames: 96 }],
+  };
+  const fcpxmlSrc = tsync.exportFcpxml19(nleSrcInput);
+  const edlSrc = tsync.exportCmx3600Edl(nleSrcInput);
+  assert.equal((fcpxmlSrc.match(/<asset\b(?!-)/g) || []).length, 2, 'FCPXML must deduplicate <asset> by shared filePath (1 video + 1 audio stem)');
+  assert.equal((fcpxmlSrc.match(/\bref="r_v1"/g) || []).length, 2, 'Both video <asset-clip> entries must share ref="r_v1"');
+  assert.ok(fcpxmlSrc.includes('<asset id="r_v1"'), 'FCPXML deduplicated asset must use id="r_v1"');
+  assert.ok(fcpxmlSrc.includes('start="48/24s"'), 'FCPXML clip start= must reflect sourceStartFrame');
+  assert.ok(edlSrc.includes('REEL0001') && edlSrc.includes('00:00:02:00 00:00:04:00 00:00:00:00 00:00:02:00'), 'CMX3600 EDL must emit REEL0001 and sourceStartFrame srcIn');
+  assert.ok(edlSrc.includes('AUD00003'), 'CMX3600 EDL must fall back to AUD##### for non-ASCII audio role');
+  const nleSrcRound = tsync.validateNleTimelineRoundTrip(fcpxmlSrc, edlSrc, { fps: 24, totalFrames: 96, segmentCount: 2, stemCount: 1 });
+  assert.ok(nleSrcRound.ok, `NLE sourceStartFrame roundtrip failed: ${nleSrcRound.errors.join('; ')}`);
   console.log('NLE_RELAY_ROUNDTRIP_OK=1');
 
   // (i) ShutterMotionBlur React structure verification & v3.17 engine invariants
@@ -1102,8 +3400,12 @@ if (typeRoot) {
   assert.equal(defaultStarBuf.length, sdOnlyBuf.length, 'Default buildStarfieldBokehBuffer() must use stardust-only');
   const defaultFigPts = pcf.buildPointCloudFigurePoints({ count: 600 });
   assert.equal(defaultFigPts.filter((pt) => pt.soft > 0.88).length, 0, 'Default buildPointCloudFigurePoints() must emit zero big bokeh orbs');
-  const pluginManifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'plugin.json'), 'utf8'));
-  assert.ok(Array.isArray(pluginManifest.suggestedPrompts) && pluginManifest.suggestedPrompts.length <= 3, 'plugin.json suggestedPrompts must not exceed 3 items');
+  if (rootPluginManifest) {
+    assert.ok(
+      Array.isArray(rootPluginManifest.suggestedPrompts) && rootPluginManifest.suggestedPrompts.length <= 3,
+      'plugin.json suggestedPrompts must not exceed 3 items'
+    );
+  }
 
   const smallBufA = pcf.buildPointCloudFigureBuffer({ pose: 'standing-gaze', count: 320, starfield: 'clean' });
   const largerBufB = pcf.buildPointCloudFigureBuffer({ pose: 'striding-forward', count: 520, starfield: 'clean' });
@@ -1118,6 +3420,21 @@ if (typeRoot) {
   const jibKfs = ccr.createBasReliefJibRig({ startSec: 0, endSec: 4, fromY: -0.35, toY: 0.2, fromZ: 2.4, toZ: 3.6 });
   const jibPreflight = ccr.preflightCameraConstraints(jibKfs, { intent: 'stop-at-keyframes' }, { basReliefMaxAngleDeg: 5, fps: 30 });
   assert.equal(jibPreflight.ok, true, `createBasReliefJibRig must pass basReliefMaxAngleDeg=5: ${JSON.stringify(jibPreflight.issues)}`);
+  const jibDefaultAt1 = ccr.evaluateCameraRig(1.0, jibKfs);
+  const expCubicAtQuarter = 4 * 0.25 * 0.25 * 0.25;
+  assert.ok(
+    Math.abs(jibDefaultAt1.pos[1] - (-0.35 + (0.2 - -0.35) * expCubicAtQuarter)) < 1e-4,
+    `createBasReliefJibRig must apply cubic-in-out easing by default: got y=${jibDefaultAt1.pos[1]}`
+  );
+  const unsortedKfs = [
+    { sec: 2, pos: [1, 0, 3], target: [0, 0, 0] },
+    { sec: 0, pos: [0, 0, 3], target: [0, 0, 0] },
+    { sec: 0, pos: [0.2, 0, 3], target: [0, 0, 0] },
+  ];
+  const unsortedCam = ccr.evaluateCameraRig(1.0, unsortedKfs);
+  assert.ok(unsortedCam.pos.every((v) => Number.isFinite(v)) && unsortedCam.fwd.every((v) => Number.isFinite(v)));
+  const unsortedPre = ccr.preflightCameraConstraints(unsortedKfs, {}, { fps: 30 });
+  assert.ok(unsortedPre.issues.some((it) => it.kind === 'speed-spike' && it.detail.includes('sec')));
   const skewKfs = [
     { sec: 0, pos: [1.5, 0.2, 2.5], target: [0, 0, 0] },
     { sec: 2, pos: [-1.5, 0.2, 2.5], target: [0, 0, 0] },
@@ -1154,6 +3471,50 @@ if (typeRoot) {
   for (let i = 0; i < sdPaired.primary.length; i++) {
     assert.ok(Number.isFinite(sdPaired.primary[i]) && Number.isFinite(sdPaired.target[i]));
   }
+  const sdZeroStrand = ssc.buildStardustRibbonBuffer(() => [0, 0, 0], { count: 16, strands: 0 });
+  assert.equal(sdZeroStrand.length, 16 * 8);
+  for (let i = 0; i < sdZeroStrand.length; i++) assert.ok(Number.isFinite(sdZeroStrand[i]));
+  const sdEmptyPair = ssc.buildStardustMorphPair(new Float32Array(0), sdDataA, 1, [0, 0, 0], 1, [0, 0, 0]);
+  assert.equal(sdEmptyPair.primary.length, 0);
+  assert.equal(sdEmptyPair.target.length, 0);
+
+  // v3.26.0 invariants: buildDualGalaxyRibbonBuffer + WARM_MOLTEN_GOLD_RIBBON_PALETTE + NightRelight + SculptedProjectileCloud
+  assert.ok(Array.isArray(ssc.WARM_MOLTEN_GOLD_RIBBON_PALETTE?.highlight) && ssc.WARM_MOLTEN_GOLD_RIBBON_PALETTE.highlight[2] <= 0.45, 'WARM_MOLTEN_GOLD_RIBBON_PALETTE must suppress blue channel against ACES whiteout');
+  assert.ok(ssc.NIGHT_CHARACTER_PALETTES && typeof ssc.useNightLookMode === 'function' && typeof ssc.useNightCharacterPalette === 'function', 'StardustSculptureCanvas must export night-relight contexts and hooks');
+  const dualRibA = ssc.buildDualGalaxyRibbonBuffer((u) => [-5.4 + u * 10.2, -0.8 + u * u * 2.0, 0], {
+    coreCount: 120,
+    bodyCount: 160,
+    harmonicCount: 80,
+    sprayCount: 40,
+    seed: 20260309,
+  });
+  const dualRibB = ssc.buildDualGalaxyRibbonBuffer((u) => [-5.4 + u * 10.2, -0.8 + u * u * 2.0, 0], {
+    coreCount: 120,
+    bodyCount: 160,
+    harmonicCount: 80,
+    sprayCount: 40,
+    seed: 20260309,
+  });
+  assert.equal(dualRibA.length, 400 * 8);
+  for (let i = 0; i < dualRibA.length; i++) {
+    assert.ok(Number.isFinite(dualRibA[i]) && dualRibA[i] === dualRibB[i], 'buildDualGalaxyRibbonBuffer must be deterministic and finite');
+  }
+  const spc = loadTsModule(path.join(PLUGIN_ROOT, 'skills/webgl2-sdf-particle-sculpture/resources/SculptedProjectileCloud.ts'));
+  const projA = spc.buildSculptedProjectileCloud({ count: 256, baseRadius: 0.22, seed: 20260301 });
+  const projB = spc.buildSculptedProjectileCloud({ count: 256, baseRadius: 0.22, seed: 20260301 });
+  assert.equal(projA.length, 256 * 8);
+  for (let i = 0; i < projA.length; i++) {
+    assert.ok(Number.isFinite(projA[i]) && projA[i] === projB[i], 'buildSculptedProjectileCloud must be deterministic and finite');
+  }
+  const bSpec = { launchSec: 1.0, maxFlightDur: 1.2, origin: [0, 1.0, 0], velocity: [0.8, 0.5, 0], gravity: 4.0, scale: 1.0, spinSign: 1 };
+  const bPre = spc.evaluateBallisticProjectile(0.5, bSpec);
+  const bMid = spc.evaluateBallisticProjectile(1.4, bSpec);
+  const bLate = spc.evaluateBallisticProjectile(2.0, bSpec);
+  assert.equal(bPre.visible, false);
+  assert.equal(bMid.visible, true);
+  assert.ok(bLate.pos[1] < bMid.pos[1], 'Gravity must curve projectile downward');
+  assert.ok(bLate.dissolve > bMid.dissolve, 'Projectile should dissolve near end of flight');
+  console.log('V326_DISTILLATION_INVARIANTS_OK=1');
 
   const throwCfg = psk.createThrowActionPreset({
     startSec: 0,
@@ -1196,6 +3557,37 @@ if (typeRoot) {
 
   const ribSweepEl = ct.CinemaShot({ sec: 5.3, startSec: 5.0, endSec: 10.0, inType: 'ribbon-sweep', outType: 'ribbon-sweep', inDur: 1.0, outDur: 1.0, children: 'ok' });
   assert.ok(ribSweepEl !== null && String(ribSweepEl.props.style.WebkitMaskImage || '').includes('radial-gradient(ellipse 145% 110%'), 'ribbon-sweep must emit wide feathered elliptical radial mask');
+  for (const preCutKind of ['iris-warm', 'ribbon-sweep', 'horizon-split']) {
+    const preWarm = ct.CinemaShot({ sec: 4.97, startSec: 5.0, endSec: 9.0, inType: preCutKind, outType: 'none', inDur: 0.85, children: 'ok' });
+    assert.ok(preWarm !== null && preWarm.props.style.opacity === 0, `Pre-warm window must keep opacity=0 for ${preCutKind}`);
+  }
+  const lingeredOut = ct.CinemaShot({ sec: 6.2, startSec: 0, endSec: 5.0, inType: 'none', outType: 'wipe-right', outDur: 0.5, outLingerDur: 1.5, children: 'ok' });
+  assert.ok(lingeredOut !== null && lingeredOut.props.style.opacity > 0, 'outLingerDur must extend outgoing shot lifetime');
+  const findReactNodesByType = (node, tag) => {
+    const found = [];
+    const visit = (cur) => {
+      if (!cur || typeof cur !== 'object') return;
+      if (Array.isArray(cur)) {
+        cur.forEach(visit);
+        return;
+      }
+      if (cur.type === tag) found.push(cur);
+      if (cur.props && cur.props.children !== undefined) visit(cur.props.children);
+    };
+    visit(node);
+    return found;
+  };
+  const portraitStreamEl = ct.CinemaTransitionDirector({ sec: 5.0, width: 1080, height: 1920, events: [{ t: 5.0, halfDur: 0.7, kind: 'ribbon-stream' }] });
+  const portraitSvgs = findReactNodesByType(portraitStreamEl, 'svg');
+  assert.equal(portraitSvgs.length, 1);
+  assert.equal(portraitSvgs[0].props.viewBox, '0 0 1080 1920');
+  const defaultSvgs = findReactNodesByType(veilEl, 'svg');
+  assert.equal(defaultSvgs[0].props.preserveAspectRatio, 'xMidYMid slice');
+  const sl1 = ct.CinemaTransitionDirector({ sec: 2.0, events: [{ t: 2.0, halfDur: 0.6, kind: 'searchlight-slash' }] });
+  const sl2 = ct.CinemaTransitionDirector({ sec: 6.0, events: [{ t: 6.0, halfDur: 0.6, kind: 'searchlight-slash' }] });
+  const lg1 = findReactNodesByType(sl1, 'linearGradient')[0];
+  const lg2 = findReactNodesByType(sl2, 'linearGradient')[0];
+  assert.ok(lg1 && lg2 && lg1.props.id !== lg2.props.id, 'searchlight-slash gradient IDs must differ across events');
   const ribStreamEl = ct.CinemaTransitionDirector({ sec: 5.0, events: [{ t: 5.0, halfDur: 0.7, kind: 'ribbon-stream' }] });
   assert.ok(ribStreamEl !== null, 'CinemaTransitionDirector must render ribbon-stream');
   console.log('V318_ENGINE_INVARIANTS_OK=1');
@@ -1295,6 +3687,37 @@ if (typeRoot) {
   });
   assert.equal(multiGeo.peaks.length, 2);
   assert.equal(multiGeo.routes.length, 1);
+
+  const antimeridianPolyGeo = tsync.parseGeoJsonToSandbox({
+    type: 'FeatureCollection',
+    features: [
+      {
+        type: 'Feature',
+        properties: { name: 'FijiZone', value: 2400 },
+        geometry: {
+          type: 'Polygon',
+          coordinates: [[[178.0, -18.0], [-179.0, -18.0], [-179.0, -16.0], [178.0, -16.0], [178.0, -18.0]]],
+        },
+      },
+      {
+        type: 'Feature',
+        properties: { name: 'SamoaPeak', value: 4800 },
+        geometry: { type: 'Point', coordinates: [-172.0, -14.0] },
+      },
+    ],
+  });
+  assert.equal(antimeridianPolyGeo.peaks.length, 2, 'Polygon with label/value must yield centroid peak');
+  assert.ok(antimeridianPolyGeo.routes.length >= 4, `Polygon ring must emit closed border routes, got ${antimeridianPolyGeo.routes.length}`);
+  assert.ok(
+    antimeridianPolyGeo.peaks[1].height > antimeridianPolyGeo.peaks[0].height &&
+      antimeridianPolyGeo.peaks[1].height <= 1.2 &&
+      antimeridianPolyGeo.peaks[0].height >= 0.2,
+    `Large values (2400 vs 4800) must normalize linearly into [0.25, 1.15], got ${JSON.stringify(antimeridianPolyGeo.peaks)}`
+  );
+  assert.ok(
+    antimeridianPolyGeo.peaks[0].x < antimeridianPolyGeo.peaks[1].x,
+    `Antimeridian unwrap failed: Fiji (178..-179) should map west of Samoa (-172), got x0=${antimeridianPolyGeo.peaks[0].x}, x1=${antimeridianPolyGeo.peaks[1].x}`
+  );
   const ntscNleIn = {
     projectName: 'NtscProj',
     fps: 23.976,
@@ -1488,7 +3911,14 @@ if (typeRoot) {
         `const ORDER_FRAG = ${JSON.stringify(GLSL_HDR_TOKEN)} + \`\nprecision highp float;\nin vec2 v_uv;\nuniform float u_flash;\nout vec4 fragColor;\nvoid main() { fragColor = vec4(clamp(u_flash, 0.0, 1.0), 0.0, 0.0, 1.0); }\`;`,
         'const OrderShader: React.FC = () => {',
         '  const frame = useCurrentFrame();',
-        '  return <ShaderCanvas fragmentShader={ORDER_FRAG} uniforms={frame === 0 ? { u_flash: 1.0 } : {}} usePost={false} useBloom={false} toneMap="none" />;',
+        '  return <ShaderCanvas fragmentShader={ORDER_FRAG} uniforms={frame === 0 ? { u_flash: 1.0 } : {}} bloom={0} chromaticAberration={0} toneMap="none" />;',
+        '};',
+        `const TONEMAP_BEHAVIOR_FRAG = ${JSON.stringify(GLSL_HDR_TOKEN + '\nprecision highp float;\nin vec2 v_uv;\nuniform int u_skipFilmGrade;\nout vec4 fragColor;\nvec3 acesTest(vec3 x) { return (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14); }\nvoid main() {\n  vec3 col = vec3(0.80, 0.20, 0.0);\n  if (u_skipFilmGrade == 0) { col = acesTest(col); }\n  fragColor = vec4(col, 1.0);\n}')};`,
+        'const ShaderToneMapComp: React.FC = () => {',
+        '  const frame = useCurrentFrame();',
+        '  const mode: "none" | "aces" | "soft-rolloff" = frame === 0 ? "none" : frame === 1 ? "aces" : "soft-rolloff";',
+        '  const ca = frame === 3 ? 0 : 0.002;',
+        '  return <ShaderCanvas fragmentShader={TONEMAP_BEHAVIOR_FRAG} bloom={0} chromaticAberration={ca} toneMap={mode} />;',
         '};',
         'const OrderParticle: React.FC = () => {',
         '  const frame = useCurrentFrame();',
@@ -1576,7 +4006,7 @@ if (typeRoot) {
         `const CLEAN_ORDER_FRAG = ${JSON.stringify(GLSL_HDR_TOKEN)} + \`\nprecision highp float;\nin vec2 v_uv;\nuniform float u_flash;\nout vec4 fragColor;\nfloat h2(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}\nvoid main(){float n=h2(floor(v_uv*160.0));fragColor=vec4(0.15+0.35*v_uv.x+0.3*clamp(u_flash,0.0,1.0),0.12+0.4*v_uv.y,0.2+0.4*n,1.0);}\`;`,
         'const CleanShaderOrderComp: React.FC = () => {',
         '  const frame = useCurrentFrame();',
-        '  return <ShaderCanvas fragmentShader={CLEAN_ORDER_FRAG} uniforms={frame === 0 ? { u_flash: 1.0 } : {}} usePost={false} useBloom={false} toneMap="none" />;',
+        '  return <ShaderCanvas fragmentShader={CLEAN_ORDER_FRAG} uniforms={frame === 0 ? { u_flash: 1.0 } : {}} bloom={0} chromaticAberration={0} toneMap="none" />;',
         '};',
         'const StardustRollTest: React.FC<{ rollDeg?: number }> = ({ rollDeg = 0 }) => {',
         '  const pts = useMemo(() => {',
@@ -1662,6 +4092,7 @@ if (typeRoot) {
         '    <Composition id="CrossLayerDepthComp" component={CrossLayerDepthComp} durationInFrames={2} fps={30} width={200} height={140} />',
         '    <Composition id="MorphComp" component={MorphComp} durationInFrames={2} fps={30} width={160} height={120} />',
         '    <Composition id="TerrainLightComp" component={TerrainLightComp} durationInFrames={2} fps={30} width={160} height={120} />',
+        '    <Composition id="ShaderToneMapComp" component={ShaderToneMapComp} durationInFrames={4} fps={30} width={64} height={64} />',
         '    <Composition id="Stage25DComp" component={Stage25DComp} durationInFrames={2} fps={30} width={160} height={120} />',
         '    <Composition id="AspectSwitchComp" component={AspectSwitchComp} durationInFrames={12} fps={30} width={256} height={144} defaultProps={{ portrait: false }} calculateMetadata={({ props }: { props: { portrait?: boolean } }) => ({ width: props?.portrait ? 144 : 256, height: props?.portrait ? 256 : 144, fps: 30, durationInFrames: 12 })} />',
         '    <Composition id="StardustRollTest" component={StardustRollTest} durationInFrames={2} fps={30} width={160} height={120} defaultProps={{ rollDeg: 0 }} />',
@@ -1768,6 +4199,28 @@ if (typeRoot) {
     assert.equal(bk1Max, 0, `OrderBokeh frame 1 intensity=0 must clear cleanly to black, got max=${bk1Max}`);
     assert.ok(imgBk1Seq.rgb.equals(imgBk1Iso.rgb), 'OrderBokeh sequential vs isolated frame 1 pixel mismatch');
     console.log('WEBGL2_ORDER_IDEMPOTENCY_OK=1');
+
+    const tmComp = await selectComposition({ serveUrl: orderBundleUrl, id: 'ShaderToneMapComp', puppeteerInstance: browser });
+    const tmPngPaths = [0, 1, 2, 3].map((f) => path.join(orderDir, `shader_tm_${f}.png`));
+    for (let f = 0; f < 4; f++) {
+      await renderStill({
+        composition: tmComp,
+        serveUrl: orderBundleUrl,
+        frame: f,
+        output: tmPngPaths[f],
+        chromiumOptions: chromeOpts,
+        puppeteerInstance: browser,
+      });
+    }
+    const [r0, g0] = centerPx(decodePngRgba(tmPngPaths[0]));
+    const [r1, g1] = centerPx(decodePngRgba(tmPngPaths[1]));
+    const [r2, g2] = centerPx(decodePngRgba(tmPngPaths[2]));
+    const [r3, g3] = centerPx(decodePngRgba(tmPngPaths[3]));
+    assert.ok(g0 >= 70 && g0 <= 82 && r0 >= 186 && r0 <= 198, `toneMap='none' expected ~[192,76], got [${r0},${g0}]`);
+    assert.ok(Math.abs(g1 - g0) <= 2 && Math.abs(r1 - r0) <= 2, `toneMap='aces' must ACES-grade once matching 'none': [${r1},${g1}] vs [${r0},${g0}]`);
+    assert.ok(g2 >= 45 && g2 <= 57 && g2 <= g0 - 15, `toneMap='soft-rolloff' (usePost=true) must skip internal ACES (~51): [${r2},${g2}] vs [${r0},${g0}]`);
+    assert.ok(Math.abs(g3 - g0) <= 2 && Math.abs(r3 - r0) <= 2, `toneMap='soft-rolloff' single-pass fallback (usePost=false) must keep internal ACES: [${r3},${g3}] vs [${r0},${g0}]`);
+    console.log(`SHADER_TONEMAP_BEHAVIOR_OK=1 (none=[${r0},${g0}], aces=[${r1},${g1}], soft=[${r2},${g2}], singlePass=[${r3},${g3}])`);
 
     // (e2) Cross-layer terrainDepth occlusion, GPU morph, Terrain pointLight & ParallaxStage25D in real Chromium
     const patchMaxRgb = (img, sx, sy, rad = 10) => {
@@ -2072,6 +4525,14 @@ if (typeRoot) {
       { stdio: 'pipe' }
     );
     const runner = path.join(cliProj, 'scripts', 'qa-gate-runner.mjs');
+    const unknownSubRes = spawnSync(process.execPath, [runner, 'gate-4', '--project', cliProj], { encoding: 'utf8' });
+    assert.equal(unknownSubRes.status, 1, `qa-gate-runner unknown subcommand must exit 1 (got ${unknownSubRes.status})`);
+    const badAspectRes = spawnSync(
+      process.execPath,
+      [path.join(SCRIPT_DIR, 'init-project.mjs'), path.join(orderDir, 'bad_aspect'), '--aspect', 'constructor'],
+      { encoding: 'utf8' }
+    );
+    assert.notEqual(badAspectRes.status, 0, 'init-project must reject inherited Object.prototype key as --aspect');
     execFileSync(process.execPath, [runner, 'choice', 'apply', 'B+C', '--note', 'pick BC', '--project', cliProj], { stdio: 'pipe' });
     execFileSync(process.execPath, [runner, 'choice', 'apply', 'act-2=D,credit=off,sub=132', '--note', 'tune act2', '--project', cliProj], { stdio: 'pipe' });
     execFileSync(process.execPath, [runner, 'choice', 'rollback', '--scene', 'act-2', '--project', cliProj], { stdio: 'pipe' });
@@ -2432,7 +4893,13 @@ if (typeRoot) {
         assert.ok(peakAt(patchMp4Out, 0.25) < -80 && peakAt(patchMp4Out, 1.25) > -30);
         console.log('SURGICAL_PARTIAL_RERENDER_OK=1');
 
-        const shortMaster = exportSegments('external-short-master.mp4', '--audio', path.join(segmentProject, 'public', 'tone.wav'));
+        const shortMasterRej = spawnSync(
+          process.execPath,
+          [...segmentArgs, '--audio', path.join(segmentProject, 'public', 'tone.wav'), '--out', path.join(segmentProject, 'external-short-rejected.mp4')],
+          { encoding: 'utf8', timeout: 180_000 }
+        );
+        assert.notEqual(shortMasterRej.status, 0, 'render-segments --audio must reject 1s external WAV on 2s timeline unless --allow-short-audio is passed');
+        const shortMaster = exportSegments('external-short-master.mp4', '--audio', path.join(segmentProject, 'public', 'tone.wav'), '--allow-short-audio');
         assert.ok(peakAt(shortMaster, 0.25) > -30 && peakAt(shortMaster, 1.25) < -80);
         console.log('SEGMENTS_AUDIO_AND_FRAME_COUNT_OK=1');
 
@@ -2528,7 +4995,16 @@ if (typeRoot) {
     fs.rmSync(orderDir, { recursive: true, force: true });
   }
 } else {
-  console.log('[INFO] --type-root not supplied: skipped isolated TS compilation & Chromium WebGL2 verification (static & script self-tests passed).');
+  console.log('[UNVERIFIED] Isolated TypeScript compilation and Chromium/WebGL2 were not run (static and script self-tests passed).');
 }
-
+console.log(`ISOLATED_TSC_STATUS=${isolatedTscStatus}`);
+console.log(`CHROMIUM_WEBGL2_STATUS=${typeRoot ? 'passed' : 'unverified'}`);
+if (releaseMode) {
+  console.log('PLUGIN_RELEASE_VERIFICATION_STATUS=passed');
+} else {
+  console.log('[UNVERIFIED] Release verification was not run; use --mode release --type-root <remotion-project-dir>.');
+  console.log('PLUGIN_RELEASE_VERIFICATION_STATUS=unverified');
+  console.log('WORKFLOW_TOOLS_REGRESSION_STATUS=unverified');
+}
+// Historical success sentinel means the chosen mode succeeded, not that release checks ran.
 console.log('PLUGIN_VERIFICATION_OK=1');

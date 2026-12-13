@@ -1,5 +1,5 @@
 /**
- * 纯码影业 · 多节点关键帧 + Gate 0 多套(4-6+)流派样片多行宫格比选 + 运动轨迹拼图 + 局部 2× 放大 + 镜头交接审片 + 可追溯增量缓存与同页帧序质检脚本（v3.17.0）
+ * 纯码影业 · 多节点关键帧 + Gate 0 多套(4-6+)流派样片多行宫格比选 + 运动轨迹拼图 + 局部 2× 放大 + 镜头交接审片 + 可追溯增量缓存与同页帧序质检脚本（v3.29.0）
  * 零外部 npm 依赖，跨 Windows / macOS / Linux 通用：
  * - A/B/C 并排对比图、运动序列拼图、镜头交接叠加对照图、安全区参考线、死帧与暗底局部死白筛查均由 Node.js 原生 node:zlib 纯内存完成；
  * - 支持 `--frames <12.5,01:20,f360>` 免改代码快捷抓帧与 `--grid-out <sheet.png>` 一键拼宫格，支持 `--transition-mids` 抽检转场中点防意外死黑/过曝；
@@ -7,10 +7,10 @@
  * - `--check-order` 使用单页持久 Chromium DOM/WebGL 上下文顺序跳转渲染，精确暴露并阻断跨帧同页 `useRef`/全局变量/Shader 污染。
  *
  * 用法：
- *   node qa-stills-template.mjs [--project <dir>] [--out-dir <dir>] [--comp MainComposition] [--props <jsonOrFile>]
+ *   node qa-stills-template.mjs [--project <dir>] [--entry <relPath>] [--out-dir <dir>] [--comp MainComposition] [--props <jsonOrFile>]
  *                               [--frames <sec|MM:SS|fFrame,...>] [--grid-out <sheet.png>]
  *                               [--only-range <startSec-endSec>] [--cut-pairs [sec1,sec2,...]] [--transition-mids]
- *                               [--check-order <warm,target>] [--stamp-hud]
+ *                               [--check-order <warm,target>] [--gl <angle|egl|swiftshader|swangle|vulkan|auto>] [--stamp-hud]
  *   node qa-stills-template.mjs --self-test [可选真实PNG路径]
  */
 import crypto from 'node:crypto';
@@ -19,10 +19,35 @@ import fs from 'node:fs';
 import os from 'node:os';
 import vm from 'node:vm';
 import zlib from 'node:zlib';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+
+const STILLS_PLUGIN_FALLBACK_VERSION = '3.29.0';
+function resolveRuntimePluginVersion() {
+  try {
+    const dir = path.dirname(fileURLToPath(import.meta.url));
+    const root = path.resolve(dir, '..', '..', '..');
+    for (const rel of ['plugin.json', path.join('.zcode-plugin', 'plugin.json')]) {
+      const cand = path.join(root, rel);
+      if (!fs.existsSync(cand)) continue;
+      const raw = JSON.parse(fs.readFileSync(cand, 'utf8').replace(/^\uFEFF/, ''));
+      if (typeof raw?.version === 'string' && raw.version.trim()) {
+        return raw.version.trim();
+      }
+    }
+  } catch {
+    // standalone project scripts/ copy falls back to bundled release version
+  }
+  return STILLS_PLUGIN_FALLBACK_VERSION;
+}
 
 const QA_BOOLEAN_FLAGS = new Set(['self-test', 'check-env', 'help', 'stamp-hud', 'safe-zone', 'transition-mids', 'show-credit']);
+const QA_KNOWN_FLAGS = new Set([
+  ...QA_BOOLEAN_FLAGS,
+  'project', 'entry', 'out-dir', 'comp', 'props', 'frames', 'grid-out',
+  'only-range', 'cut-pairs', 'check-order', 'gl', 'browser-executable', 'chrome-mode',
+]);
 const QA_BOOL_LITERAL_RE = /^(true|false|1|0|yes|no|on|off)$/i;
 
 function parseQaBoolLiteral(val) {
@@ -32,6 +57,9 @@ function parseQaBoolLiteral(val) {
 function parseCliArgs(argv) {
   const pos = [];
   const flags = {};
+  const invalidBoolFlags = [];
+  const unknownFlags = [];
+  const bareBoolNextTokens = [];
   for (let i = 0; i < argv.length; i++) {
     const tok = argv[i];
     if (tok.startsWith('--')) {
@@ -39,19 +67,36 @@ function parseCliArgs(argv) {
       if (eq > 2) {
         const key = tok.slice(2, eq);
         const rawVal = tok.slice(eq + 1);
-        flags[key] = QA_BOOLEAN_FLAGS.has(key) && QA_BOOL_LITERAL_RE.test(rawVal) ? parseQaBoolLiteral(rawVal) : rawVal;
+        if (!QA_KNOWN_FLAGS.has(key)) {
+          unknownFlags.push(`--${key}`);
+        } else if (QA_BOOLEAN_FLAGS.has(key)) {
+          if (QA_BOOL_LITERAL_RE.test(rawVal)) {
+            flags[key] = parseQaBoolLiteral(rawVal);
+          } else {
+            invalidBoolFlags.push({ flag: `--${key}`, rawValue: rawVal });
+            flags[key] = false;
+          }
+        } else {
+          flags[key] = rawVal;
+        }
       } else {
         const key = tok.slice(2);
         const next = argv[i + 1];
-        if (QA_BOOLEAN_FLAGS.has(key)) {
+        if (!QA_KNOWN_FLAGS.has(key)) {
+          unknownFlags.push(`--${key}`);
+          if (next !== undefined && !next.startsWith('--')) i++;
+        } else if (QA_BOOLEAN_FLAGS.has(key)) {
           if (next !== undefined && QA_BOOL_LITERAL_RE.test(next)) {
             flags[key] = parseQaBoolLiteral(next);
             i++;
           } else {
             flags[key] = true;
+            if (next !== undefined && !next.startsWith('--')) {
+              bareBoolNextTokens.push({ flag: `--${key}`, rawValue: next });
+            }
           }
         } else if (key === 'cut-pairs') {
-          if (next !== undefined && (next === 'auto' || /^\d/.test(next))) {
+          if (next !== undefined && !next.startsWith('--')) {
             flags[key] = next;
             i++;
           } else {
@@ -68,10 +113,60 @@ function parseCliArgs(argv) {
       pos.push(tok);
     }
   }
-  return { pos, flags };
+  if (bareBoolNextTokens.length > 0 && pos.length > (flags['self-test'] || flags['check-env'] ? 1 : 0)) {
+    invalidBoolFlags.push({ flag: bareBoolNextTokens[0].flag, rawValue: bareBoolNextTokens[0].rawValue });
+  }
+  return { pos, flags, invalidBoolFlags, unknownFlags };
 }
 
-const { pos: CLI_POS, flags: CLI_FLAGS } = parseCliArgs(process.argv.slice(2));
+const { pos: CLI_POS, flags: CLI_FLAGS, invalidBoolFlags: CLI_INVALID_BOOL_FLAGS, unknownFlags: CLI_UNKNOWN_FLAGS } = parseCliArgs(process.argv.slice(2));
+
+const STILLS_PROTECTED_ROOT_DIRS = new Set(['src', '.git', 'public', 'scripts', 'node_modules']);
+const STILLS_PROTECTED_ROOT_FILES = new Set([
+  'package.json', 'package-lock.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'yarn.lock',
+  'tsconfig.json', 'remotion.config.ts', 'remotion.config.mjs', 'remotion.config.js', 'project_choices.json',
+]);
+
+function assertSafeStillsOutputPath(projectDir, targetPath, label) {
+  const projAbs = path.resolve(projectDir);
+  const tgtAbs = path.resolve(targetPath);
+  const rel = path.relative(projAbs, tgtAbs);
+  if (rel === '') {
+    throw new Error(`Refusing to use project root as ${label}: ${targetPath}`);
+  }
+  if (!rel.startsWith('..') && !path.isAbsolute(rel)) {
+    const segs = rel.split(/[\\/]/).filter(Boolean);
+    const top = (segs[0] || '').toLowerCase();
+    if (STILLS_PROTECTED_ROOT_DIRS.has(top)) {
+      throw new Error(`Refusing to write ${label} into protected project directory '${segs[0]}/': ${targetPath}`);
+    }
+    if (segs.length === 1 && STILLS_PROTECTED_ROOT_FILES.has(top)) {
+      throw new Error(`Refusing to overwrite protected project file '${segs[0]}' via ${label}: ${targetPath}`);
+    }
+  }
+  if (fs.existsSync(projAbs) && fs.existsSync(tgtAbs)) {
+    try {
+      const realProj = fs.realpathSync(projAbs);
+      const realTgt = fs.realpathSync(tgtAbs);
+      const realRel = path.relative(realProj, realTgt);
+      if (realRel === '') {
+        throw new Error(`Refusing to use project root as ${label}: ${targetPath}`);
+      }
+      if (!realRel.startsWith('..') && !path.isAbsolute(realRel)) {
+        const segs = realRel.split(/[\\/]/).filter(Boolean);
+        const top = (segs[0] || '').toLowerCase();
+        if (STILLS_PROTECTED_ROOT_DIRS.has(top)) {
+          throw new Error(`Refusing to write ${label} into protected project directory '${segs[0]}/': ${targetPath}`);
+        }
+        if (segs.length === 1 && STILLS_PROTECTED_ROOT_FILES.has(top)) {
+          throw new Error(`Refusing to overwrite protected project file '${segs[0]}' via ${label}: ${targetPath}`);
+        }
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith('Refusing to ')) throw err;
+    }
+  }
+}
 
 const PROJECT_DIR = path.resolve(
   typeof CLI_FLAGS.project === 'string' ? CLI_FLAGS.project : (process.env.REMOTION_PROJECT_DIR || process.cwd())
@@ -84,7 +179,22 @@ const OUT_DIR = path.resolve(
 const COMP_ID = String(
   typeof CLI_FLAGS.comp === 'string' ? CLI_FLAGS.comp : (process.env.REMOTION_COMP_ID || 'MainComposition')
 );
-const ENTRY_REL = process.env.REMOTION_ENTRY || path.join('src', 'index.ts');
+function resolveEntryRelForStills(projectDir, flags = {}, envEntry = process.env.REMOTION_ENTRY) {
+  const raw = (typeof flags?.entry === 'string' && flags.entry.trim())
+    ? flags.entry.trim()
+    : (typeof envEntry === 'string' && envEntry.trim() ? envEntry.trim() : '');
+  if (raw) {
+    const asAbs = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(projectDir, raw);
+    const rel = path.relative(projectDir, asAbs).replace(/\\/g, '/');
+    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) return rel;
+    return raw.replace(/\\/g, '/').replace(/^\.\//, '');
+  }
+  const detected = ['src/index.ts', 'src/index.tsx', 'src/index.js', 'src/index.jsx']
+    .find((cand) => fs.statSync(path.join(projectDir, cand), { throwIfNoEntry: false })?.isFile());
+  return detected || 'src/index.ts';
+}
+
+const ENTRY_REL = resolveEntryRelForStills(PROJECT_DIR, CLI_FLAGS, process.env.REMOTION_ENTRY);
 const GLOBAL_SAFE_ZONE = process.env.QA_SAFE_ZONE === '1' || CLI_FLAGS['safe-zone'] === true;
 
 function findBundledFfmpeg() {
@@ -211,6 +321,15 @@ function paeth(a, b, c) {
   return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
 }
 
+function checkPngDiskFileAndDims(pngPath) {
+  if (!fs.existsSync(pngPath)) return null;
+  const st = fs.statSync(pngPath);
+  if (!st.isFile() || st.size < 67) return null;
+  const dims = peekPngDimensions(pngPath);
+  if (!dims || !(dims.w > 0) || !(dims.h > 0)) return null;
+  return { size: st.size, dims };
+}
+
 function peekPngDimensions(pngPath) {
   const fd = fs.openSync(pngPath, 'r');
   try {
@@ -235,34 +354,70 @@ function decodePngRgb(pngPath) {
   let h = 0;
   let bitDepth = 0;
   let colorType = 0;
+  let interlaceMethod = 0;
+  let seenIhdr = false;
+  let seenIend = false;
   const idatChunks = [];
   while (pos + 8 <= file.length) {
     const len = file.readUInt32BE(pos);
     const type = file.toString('ascii', pos + 4, pos + 8);
+    if (pos + 12 + len > file.length) {
+      throw new Error(`Truncated PNG '${type}' chunk in ${pngPath}`);
+    }
+    const typeAndData = file.subarray(pos + 4, pos + 8 + len);
     const data = file.subarray(pos + 8, pos + 8 + len);
+    const storedCrc = file.readUInt32BE(pos + 8 + len);
+    const calcCrc = crc32(typeAndData);
+    if (storedCrc !== calcCrc) {
+      throw new Error(`Corrupt PNG '${type}' chunk CRC (expected 0x${calcCrc.toString(16)}, got 0x${storedCrc.toString(16)}) in ${pngPath}`);
+    }
     pos += 12 + len;
+    if (!seenIhdr && type !== 'IHDR') {
+      throw new Error(`PNG missing leading IHDR chunk (got '${type}') in ${pngPath}`);
+    }
     if (type === 'IHDR') {
+      if (seenIhdr || data.length !== 13) {
+        throw new Error(`Invalid IHDR chunk length (${data.length}) in ${pngPath}`);
+      }
+      seenIhdr = true;
       w = data.readUInt32BE(0);
       h = data.readUInt32BE(4);
       bitDepth = data[8];
       colorType = data[9];
+      interlaceMethod = data[12];
     } else if (type === 'IDAT') {
       idatChunks.push(data);
     } else if (type === 'IEND') {
+      if (data.length !== 0) {
+        throw new Error(`Invalid non-empty IEND chunk (${data.length} bytes) in ${pngPath}`);
+      }
+      seenIend = true;
       break;
     }
   }
+  if (!seenIhdr || !seenIend || idatChunks.length === 0) {
+    throw new Error(`Incomplete PNG stream (ihdr=${seenIhdr}, iend=${seenIend}, idat=${idatChunks.length}) in ${pngPath}`);
+  }
   const bppMap = { 0: 1, 2: 3, 4: 2, 6: 4 };
-  if (bitDepth !== 8 || !(colorType in bppMap)) {
-    throw new Error(`Unsupported PNG format (bitDepth=${bitDepth}, colorType=${colorType}) in ${pngPath}`);
+  if (w <= 0 || h <= 0 || bitDepth !== 8 || !(colorType in bppMap)) {
+    throw new Error(`Unsupported PNG format (dims=${w}x${h}, bitDepth=${bitDepth}, colorType=${colorType}) in ${pngPath}`);
+  }
+  if (interlaceMethod !== 0) {
+    throw new Error(`Unsupported interlaced PNG (interlaceMethod=${interlaceMethod}, expected 0 non-interlaced) in ${pngPath}`);
   }
   const bpp = bppMap[colorType];
   const stride = w * bpp;
   const raw = zlib.inflateSync(Buffer.concat(idatChunks));
+  if (raw.length < h * (stride + 1)) {
+    throw new Error(`Truncated PNG image data (${raw.length} < ${h * (stride + 1)}) in ${pngPath}`);
+  }
   const recon = Buffer.alloc(h * stride);
 
   for (let y = 0; y < h; y++) {
     const ftype = raw[y * (stride + 1)];
+    if (ftype > 4) {
+      throw new Error(`Invalid PNG scanline filter type ${ftype} at row ${y} in ${pngPath}`);
+    }
     const srcOff = y * (stride + 1) + 1;
     const dstOff = y * stride;
     for (let x = 0; x < stride; x++) {
@@ -536,13 +691,22 @@ function evaluateLumaExposureRisk(lumaFull, lumaThumb, item = {}) {
 }
 
 function parseQuickFramesFlag(spec, fps, durationInFrames) {
-  if (!spec || typeof spec !== 'string') return [];
+  if (typeof spec !== 'string') {
+    throw new Error(`Invalid --frames '${String(spec)}' (expected comma-separated seconds, MM:SS, or f<frame>)`);
+  }
+  const trimmedSpec = spec.trim();
+  if (!trimmedSpec) {
+    throw new Error(`Invalid --frames '${spec}' (empty value; expected seconds, MM:SS, or f<frame>)`);
+  }
   const safeFps = fps > 0 ? fps : 30;
   const maxIdx = Math.max(0, durationInFrames - 1);
   const items = [];
-  const tokens = spec.split(',').map((s) => s.trim()).filter(Boolean);
-  for (let i = 0; i < tokens.length; i++) {
-    const tok = tokens[i];
+  const rawParts = trimmedSpec.split(',').map((s) => s.trim());
+  if (rawParts.length === 0 || rawParts.some((s) => s.length === 0)) {
+    throw new Error(`Invalid --frames '${spec}' (contains empty frame token; expected comma-separated seconds, MM:SS, or f<frame>)`);
+  }
+  for (let i = 0; i < rawParts.length; i++) {
+    const tok = rawParts[i];
     let rawFrame = NaN;
     let labelTag = tok;
     if (/^[fF]\d+$/.test(tok)) {
@@ -550,10 +714,14 @@ function parseQuickFramesFlag(spec, fps, durationInFrames) {
       labelTag = `f${rawFrame}`;
     } else if (/^\d{1,2}:\d{2}(?:\.\d+)?$/.test(tok)) {
       const [mm, ss] = tok.split(':');
-      const sec = Number(mm) * 60 + Number(ss);
-      rawFrame = Math.round(sec * safeFps);
-      labelTag = `${sec.toFixed(1)}s`;
-    } else {
+      const minPart = Number(mm);
+      const secPart = Number(ss);
+      if (Number.isFinite(minPart) && Number.isFinite(secPart) && minPart >= 0 && secPart >= 0 && secPart < 60) {
+        const sec = minPart * 60 + secPart;
+        rawFrame = Math.round(sec * safeFps);
+        labelTag = `${sec.toFixed(1)}s`;
+      }
+    } else if (/^(?:\d+(?:\.\d+)?|\.\d+)s?$/i.test(tok)) {
       const cleaned = tok.replace(/s$/i, '');
       const sec = Number(cleaned);
       if (Number.isFinite(sec) && sec >= 0) {
@@ -564,10 +732,14 @@ function parseQuickFramesFlag(spec, fps, durationInFrames) {
     if (!Number.isFinite(rawFrame) || rawFrame < 0) {
       throw new Error(`Invalid --frames token '${tok}' (expected seconds, MM:SS, or f<frame>)`);
     }
-    const frame = Math.max(0, Math.min(maxIdx, Math.round(rawFrame)));
+    const requestedFrame = Math.round(rawFrame);
+    const frame = Math.max(0, Math.min(maxIdx, requestedFrame));
+    const clamped = frame !== requestedFrame;
     const safeTag = labelTag.replace(/[^A-Za-z0-9._-]+/g, '_');
     items.push({
       frame,
+      requestedFrame,
+      clamped,
       name: `quick_${String(i + 1).padStart(2, '0')}_f${frame}_${safeTag}.png`,
       label: labelTag,
       inputProps: undefined,
@@ -816,9 +988,18 @@ function framesAroundCut(cutSec, fps, lastFrame) {
 }
 
 function parseOnlyRangeFrames(rangeStr, fps) {
-  if (!rangeStr || typeof rangeStr !== 'string' || !rangeStr.includes('-')) return null;
-  const parts = rangeStr.split('-');
-  if (parts.length !== 2) return null;
+  if (rangeStr === undefined || rangeStr === null) return null;
+  if (typeof rangeStr !== 'string') {
+    throw new Error(`Invalid --only-range '${String(rangeStr)}' (expected <startSec-endSec>)`);
+  }
+  const trimmed = rangeStr.trim();
+  if (!trimmed) {
+    throw new Error(`Invalid --only-range '${rangeStr}' (empty value; expected <startSec-endSec>)`);
+  }
+  const parts = trimmed.split('-');
+  if (parts.length !== 2 || parts[0].trim() === '' || parts[1].trim() === '') {
+    throw new Error(`Invalid --only-range '${rangeStr}' (expected <startSec-endSec>)`);
+  }
   const s = Number(parts[0]);
   const e = Number(parts[1]);
   if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s || s < 0) {
@@ -830,6 +1011,69 @@ function parseOnlyRangeFrames(rangeStr, fps) {
     startSec: s,
     endSec: e,
   };
+}
+
+function parseCutPairsFlag(rawVal) {
+  if (rawVal === undefined || rawVal === null || rawVal === true || rawVal === false) return null;
+  if (typeof rawVal !== 'string') {
+    throw new Error(`Invalid --cut-pairs '${String(rawVal)}' (expected auto or comma-separated positive seconds)`);
+  }
+  const trimmed = rawVal.trim();
+  if (!trimmed) {
+    throw new Error(`Invalid --cut-pairs '${rawVal}' (empty value; expected auto or comma-separated positive seconds)`);
+  }
+  if (trimmed === 'auto') return 'auto';
+  const parsed = [];
+  for (const tok of trimmed.split(',')) {
+    const part = tok.trim();
+    const n = /^(?:\d+(?:\.\d*)?|\.\d+)$/.test(part) ? Number(part) : NaN;
+    if (!Number.isFinite(n) || n <= 0) {
+      throw new Error(`Invalid --cut-pairs token '${part || rawVal}' (expected finite positive seconds)`);
+    }
+    parsed.push(n);
+  }
+  return parsed;
+}
+
+function parseCheckOrderFlag(rawVal) {
+  if (rawVal === undefined || rawVal === null) return null;
+  if (typeof rawVal !== 'string' || !rawVal.includes(',')) {
+    throw new Error(`Invalid --check-order '${String(rawVal)}' (expected <warmFrame,targetFrame>)`);
+  }
+  const parts = rawVal.split(',').map((x) => x.trim());
+  if (parts.length !== 2 || parts[0] === '' || parts[1] === '') {
+    throw new Error(`Invalid --check-order '${rawVal}' (expected <warmFrame,targetFrame>)`);
+  }
+  const wf = Number(parts[0]);
+  const tf = Number(parts[1]);
+  if (!Number.isInteger(wf) || !Number.isInteger(tf) || wf < 0 || tf < 0) {
+    throw new Error(`Invalid --check-order '${rawVal}' (frames must be finite integers >= 0)`);
+  }
+  if (wf === tf) {
+    throw new Error(`Invalid --check-order '${rawVal}' (warmFrame and targetFrame must differ)`);
+  }
+  return { warmFrame: wf, targetFrame: tf, label: `CLI(${wf}->${tf})`, maxChannelDiff: 2 };
+}
+
+const VALID_REMOTION_GL_BACKENDS = new Set(['angle', 'egl', 'swiftshader', 'swangle', 'vulkan', 'angle-egl', 'auto']);
+
+function resolveGlBackendForStills(cliFlags, envObj = process.env, platform = process.platform) {
+  let raw = cliFlags?.gl;
+  if (raw === true || (typeof raw === 'string' && raw.trim() === '')) {
+    throw new Error(`Invalid --gl '${String(raw)}' (expected angle|egl|swiftshader|swangle|vulkan|angle-egl|auto)`);
+  }
+  if (typeof raw !== 'string') {
+    const envGl = envObj?.REMOTION_GL;
+    if (typeof envGl === 'string' && envGl.trim()) raw = envGl;
+  }
+  if (typeof raw === 'string') {
+    const gl = raw.trim().toLowerCase();
+    if (!VALID_REMOTION_GL_BACKENDS.has(gl)) {
+      throw new Error(`Unsupported --gl '${raw}' (expected angle|egl|swiftshader|swangle|vulkan|angle-egl|auto)`);
+    }
+    return gl === 'auto' ? null : gl;
+  }
+  return platform === 'win32' ? 'angle' : null;
 }
 
 function computeFileSha256(filePath) {
@@ -847,15 +1091,636 @@ function computeFileSha256(filePath) {
   return h.digest('hex');
 }
 
+const STILLS_INTERNAL_SKIP_DIRS = new Set(['node_modules', '.git', '.remotion', '__pycache__', '.cache']);
+const STILLS_ROOT_SKIP_DIRS = new Set(['out', 'dist', 'build', 'scratch', 'qa_stills', 'coverage', '.next']);
+const STILLS_DEP_CODE_EXTS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.mts', '.cts', '.css', '.scss', '.sass', '.less']);
+const STILLS_DEP_TRY_EXTS = ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.mts', '.cts', '.json', '.css', '.scss', '.sass', '.less'];
+
+function normFsKeyStills(p) {
+  const abs = path.resolve(p);
+  return process.platform === 'win32' ? abs.toLowerCase() : abs;
+}
+
+function isWithinProjStills(projDir, candAbs) {
+  const resProj = path.resolve(projDir);
+  const resCand = path.resolve(candAbs);
+  const rel = path.relative(resProj, resCand);
+  if (rel === '' || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return false;
+  const parts = rel.split(/[\\/]/).filter(Boolean);
+  if (parts.some((seg) => STILLS_INTERNAL_SKIP_DIRS.has(seg.toLowerCase()))) return false;
+  if (parts.length > 0 && STILLS_ROOT_SKIP_DIRS.has(parts[0].toLowerCase())) return false;
+  try {
+    const realProj = fs.realpathSync(resProj);
+    const realCand = fs.realpathSync(resCand);
+    const r = path.relative(realProj, realCand);
+    return r !== '' && r !== '..' && !r.startsWith(`..${path.sep}`) && !path.isAbsolute(r);
+  } catch {
+    return false;
+  }
+}
+
+function collectLocalImportedFilesForStills(projectDir, seedFiles = [], maxFiles = 2000) {
+  const resProj = path.resolve(projectDir);
+  const allowedRoots = [resProj];
+  for (const s of seedFiles) {
+    if (!s) continue;
+    const resAbs = path.resolve(s);
+    if (!isWithinProjStills(resProj, resAbs) && fs.statSync(resAbs, { throwIfNoEntry: false })?.isFile()) {
+      const extRoot = path.dirname(resAbs);
+      if (path.dirname(extRoot) !== extRoot && !allowedRoots.includes(extRoot)) {
+        allowedRoots.push(extRoot);
+      }
+    }
+  }
+  const isWithinAnyRoot = (candAbs) => allowedRoots.some((rootDir) => isWithinProjStills(rootDir, candAbs));
+  const visited = new Map();
+  const queue = [];
+  const enqueue = (absFile) => {
+    if (!absFile || visited.size >= maxFiles) return;
+    const resAbs = path.resolve(absFile);
+    if (!isWithinAnyRoot(resAbs) || !fs.statSync(resAbs, { throwIfNoEntry: false })?.isFile()) return;
+    const key = normFsKeyStills(resAbs);
+    if (visited.has(key)) return;
+    visited.set(key, resAbs);
+    queue.push(resAbs);
+  };
+  const walkSeeds = (d) => {
+    if (!fs.existsSync(d)) return;
+    for (const ent of fs.readdirSync(d, { withFileTypes: true })) {
+      if (ent.isDirectory()) {
+        if (!STILLS_INTERNAL_SKIP_DIRS.has(ent.name.toLowerCase())) walkSeeds(path.join(d, ent.name));
+      } else if (ent.isFile()) {
+        enqueue(path.join(d, ent.name));
+      }
+    }
+  };
+  walkSeeds(path.join(resProj, 'src'));
+  for (const s of seedFiles) enqueue(s);
+
+  const cssExts = new Set(['.css', '.scss', '.sass', '.less']);
+  const jsExts = new Set(['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.mts', '.cts']);
+  const isCssRelSpec = (s) => {
+    if (!s || s.startsWith('#') || s.startsWith('/') || s.startsWith('\\')) return false;
+    return !/^(?:[a-z][a-z0-9+.-]*:|\/\/|var\(|env\()/i.test(s);
+  };
+  const resolveRel = (fromFileAbs, rawSpec, allowBare = false) => {
+    const clean = String(rawSpec || '').split(/[?#]/)[0].trim();
+    if (!clean) return null;
+    const isExplicitRel = clean.startsWith('./') || clean.startsWith('../') || clean === '.' || clean === '..';
+    if (!isExplicitRel && !(allowBare && isCssRelSpec(clean))) return null;
+    const base = path.resolve(path.dirname(fromFileAbs), clean);
+    const cands = [base];
+    const baseExt = path.extname(base).toLowerCase();
+    if (/\.(?:mjs|cjs|js|jsx)$/i.test(base)) {
+      const stem = base.slice(0, -baseExt.length);
+      const alts = baseExt === '.js' ? ['.ts', '.tsx'] : baseExt === '.jsx' ? ['.tsx'] : baseExt === '.mjs' ? ['.mts'] : ['.cts'];
+      for (const alt of alts) cands.push(`${stem}${alt}`);
+    }
+    if (!baseExt || !STILLS_DEP_TRY_EXTS.includes(baseExt)) {
+      for (const e of STILLS_DEP_TRY_EXTS) cands.push(`${base}${e}`);
+      for (const e of STILLS_DEP_TRY_EXTS) cands.push(path.join(base, `index${e}`));
+    }
+    return cands.find((c) => fs.statSync(c, { throwIfNoEntry: false })?.isFile() && isWithinAnyRoot(c)) || null;
+  };
+  const stripCssComments = (src, allowLineComments) => {
+    let out = '';
+    let i = 0;
+    let quote = '';
+    while (i < src.length) {
+      const ch = src[i];
+      const next = src[i + 1];
+      if (quote) {
+        out += ch;
+        if (ch === '\\' && i + 1 < src.length) {
+          out += src[i + 1];
+          i += 2;
+          continue;
+        }
+        if (ch === quote) quote = '';
+        i += 1;
+        continue;
+      }
+      if (ch === '\'' || ch === '"') {
+        quote = ch;
+        out += ch;
+        i += 1;
+        continue;
+      }
+      if (ch === '/' && next === '*') {
+        out += '  ';
+        i += 2;
+        while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) {
+          out += src[i] === '\n' ? '\n' : src[i] === '\r' ? '\r' : ' ';
+          i += 1;
+        }
+        if (i < src.length) {
+          out += '  ';
+          i += 2;
+        }
+        continue;
+      }
+      if (allowLineComments && ch === '/' && next === '/') {
+        const prev = i > 0 ? src[i - 1] : '';
+        if (prev !== ':' && prev !== '(') {
+          out += '  ';
+          i += 2;
+          while (i < src.length && src[i] !== '\n' && src[i] !== '\r') {
+            out += ' ';
+            i += 1;
+          }
+          continue;
+        }
+      }
+      out += ch;
+      i += 1;
+    }
+    return out;
+  };
+  const extractCssRelativeSpecs = (rawCss, allowLineComments) => {
+    const clean = stripCssComments(rawCss, allowLineComments);
+    const specs = new Set();
+    const addCssSpec = (val) => {
+      const trimmed = String(val || '').trim();
+      if (isCssRelSpec(trimmed)) specs.add(trimmed.startsWith('.') ? trimmed : `./${trimmed}`);
+    };
+    let idx = 0;
+    while (idx < clean.length) {
+      const ch = clean[idx];
+      if (ch === '\'' || ch === '"') {
+        idx += 1;
+        while (idx < clean.length) {
+          if (clean[idx] === '\\') { idx += 2; continue; }
+          if (clean[idx] === ch) { idx += 1; break; }
+          idx += 1;
+        }
+        continue;
+      }
+      if (ch === '@' && clean.slice(idx, idx + 7).toLowerCase() === '@import' && !/[A-Za-z0-9_-]/.test(clean[idx + 7] || '')) {
+        let j = idx + 7;
+        while (j < clean.length && /\s/.test(clean[j])) j += 1;
+        if (clean.slice(j, j + 3).toLowerCase() === 'url' && /^\s*\(/.test(clean.slice(j + 3))) {
+          const parenOpen = clean.indexOf('(', j + 3);
+          const closeM = clean.slice(parenOpen + 1).match(/^\s*(?:(['"])([^'"\r\n]+)\1|([^'")\s\r\n]+))\s*\)/);
+          if (closeM) {
+            addCssSpec(closeM[2] ?? closeM[3] ?? '');
+            idx = parenOpen + 1 + closeM[0].length;
+            continue;
+          }
+        } else if (clean[j] === '\'' || clean[j] === '"') {
+          const q = clean[j];
+          let k = j + 1;
+          let val = '';
+          while (k < clean.length && clean[k] !== q && clean[k] !== '\r' && clean[k] !== '\n') {
+            if (clean[k] === '\\' && k + 1 < clean.length) { val += clean[k + 1]; k += 2; continue; }
+            val += clean[k];
+            k += 1;
+          }
+          if (clean[k] === q) {
+            addCssSpec(val);
+            idx = k + 1;
+            continue;
+          }
+        }
+      }
+      if ((ch === 'u' || ch === 'U') && clean.slice(idx, idx + 3).toLowerCase() === 'url') {
+        const prev = idx > 0 ? clean[idx - 1] : '';
+        if (!/[A-Za-z0-9_-]/.test(prev)) {
+          const rest = clean.slice(idx + 3);
+          const um = rest.match(/^\s*\(\s*(?:(['"])([^'"\r\n]+)\1|([^'")\s\r\n]+))\s*\)/);
+          if (um) {
+            addCssSpec(um[2] ?? um[3] ?? '');
+            idx += 3 + um[0].length;
+            continue;
+          }
+        }
+      }
+      idx += 1;
+    }
+    return [...specs];
+  };
+  const canPrecedeRegex = (lastSig, prevSig, word, wordAfterDot) => {
+    if (!lastSig) return true;
+    if ('([{:;,?=!&|^~+-*%'.includes(lastSig)) {
+      if ((lastSig === '+' && prevSig === '+') || (lastSig === '-' && prevSig === '-')) return false;
+      return true;
+    }
+    if (lastSig === '>' && prevSig === '=') return true;
+    if (lastSig === '/') return prevSig !== '/';
+    if (
+      !wordAfterDot &&
+      /^(?:return|throw|case|default|in|instanceof|typeof|void|delete|new|else|do|await|yield)$/.test(word)
+    ) {
+      return true;
+    }
+    return false;
+  };
+  const tryScanRegex = (text, start) => {
+    let k = start + 1;
+    let inClass = false;
+    while (k < text.length) {
+      const c = text[k];
+      if (c === '\r' || c === '\n') return -1;
+      if (c === '\\') {
+        if (k + 1 >= text.length || text[k + 1] === '\r' || text[k + 1] === '\n') return -1;
+        k += 2;
+        continue;
+      }
+      if (c === '[') inClass = true;
+      else if (c === ']' && inClass) inClass = false;
+      else if (c === '/' && !inClass) {
+        if (k === start + 1) return -1;
+        let end = k + 1;
+        while (end < text.length && /[A-Za-z]/.test(text[end])) end += 1;
+        return end;
+      }
+      k += 1;
+    }
+    return -1;
+  };
+  const tokenizeJs = (rawSrc) => {
+    const tokens = [];
+    let i = 0;
+    const tplStack = [];
+    let lastSig = '';
+    let prevSig = '';
+    let lastWord = '';
+    let wordAfterDot = false;
+    const pushSig = (ch) => {
+      prevSig = lastSig;
+      lastSig = ch;
+    };
+    const scanQuoted = (q, startIdx) => {
+      let k = startIdx + 1;
+      let val = '';
+      while (k < rawSrc.length) {
+        const c = rawSrc[k];
+        if (c === '\\' && k + 1 < rawSrc.length) {
+          const nxt = rawSrc[k + 1];
+          if (nxt === 'n') val += '\n';
+          else if (nxt === 'r') val += '\r';
+          else if (nxt === 't') val += '\t';
+          else val += nxt;
+          k += 2;
+          continue;
+        }
+        if (c === q) return { val, nextIdx: k + 1 };
+        if (c === '\n' || c === '\r') return { val, nextIdx: k };
+        val += c;
+        k += 1;
+      }
+      return { val, nextIdx: k };
+    };
+    while (i < rawSrc.length) {
+      const ch = rawSrc[i];
+      const next = rawSrc[i + 1];
+      if (tplStack.length > 0 && tplStack[tplStack.length - 1].braceDepth === 0) {
+        const topTpl = tplStack[tplStack.length - 1];
+        if (ch === '\\' && i + 1 < rawSrc.length) {
+          const nxt = rawSrc[i + 1];
+          if (!topTpl.hasExpr) {
+            if (nxt === 'n') topTpl.rawText += '\n';
+            else if (nxt === 'r') topTpl.rawText += '\r';
+            else if (nxt === 't') topTpl.rawText += '\t';
+            else topTpl.rawText += nxt;
+          }
+          i += 2;
+          continue;
+        }
+        if (ch === '`') {
+          const finished = tplStack.pop();
+          tokens.push(finished.hasExpr ? { kind: 'tpl_end', value: '' } : { kind: 'tpl', value: finished.rawText });
+          pushSig('0');
+          lastWord = '';
+          wordAfterDot = false;
+          i += 1;
+          continue;
+        }
+        if (ch === '$' && next === '{') {
+          topTpl.hasExpr = true;
+          topTpl.braceDepth = 1;
+          tokens.push({ kind: 'punct', value: '${' });
+          pushSig('{');
+          lastWord = '';
+          wordAfterDot = false;
+          i += 2;
+          continue;
+        }
+        if (!topTpl.hasExpr) topTpl.rawText += ch;
+        i += 1;
+        continue;
+      }
+      if (/\s/.test(ch)) {
+        i += 1;
+        continue;
+      }
+      if (ch === '/' && next === '*') {
+        i += 2;
+        while (i < rawSrc.length && !(rawSrc[i] === '*' && rawSrc[i + 1] === '/')) i += 1;
+        i = Math.min(rawSrc.length, i + 2);
+        continue;
+      }
+      if (ch === '/' && next === '/') {
+        i += 2;
+        while (i < rawSrc.length && rawSrc[i] !== '\n' && rawSrc[i] !== '\r') i += 1;
+        continue;
+      }
+      if (ch === '/' && canPrecedeRegex(lastSig, prevSig, lastWord, wordAfterDot)) {
+        const endRe = tryScanRegex(rawSrc, i);
+        if (endRe > i) {
+          tokens.push({ kind: 'regex', value: rawSrc.slice(i, endRe) });
+          prevSig = '';
+          lastSig = '0';
+          lastWord = '';
+          wordAfterDot = false;
+          i = endRe;
+          continue;
+        }
+      }
+      if (ch === '\'' || ch === '"') {
+        const res = scanQuoted(ch, i);
+        tokens.push({ kind: 'str', value: res.val });
+        pushSig('0');
+        lastWord = '';
+        wordAfterDot = false;
+        i = res.nextIdx;
+        continue;
+      }
+      if (ch === '`') {
+        tplStack.push({ braceDepth: 0, hasExpr: false, rawText: '' });
+        i += 1;
+        continue;
+      }
+      if (tplStack.length > 0) {
+        if (ch === '{') tplStack[tplStack.length - 1].braceDepth += 1;
+        else if (ch === '}') {
+          tplStack[tplStack.length - 1].braceDepth -= 1;
+          if (tplStack[tplStack.length - 1].braceDepth === 0) {
+            tokens.push({ kind: 'punct', value: '}' });
+            pushSig('}');
+            lastWord = '';
+            wordAfterDot = false;
+            i += 1;
+            continue;
+          }
+        }
+      }
+      if (/[A-Za-z_$]/.test(ch)) {
+        let end = i + 1;
+        while (end < rawSrc.length && /[A-Za-z0-9_$]/.test(rawSrc[end])) end += 1;
+        const word = rawSrc.slice(i, end);
+        tokens.push({ kind: 'id', value: word });
+        wordAfterDot = lastSig === '.';
+        lastWord = word;
+        pushSig(word[word.length - 1]);
+        i = end;
+        continue;
+      }
+      if (/[0-9]/.test(ch)) {
+        let end = i + 1;
+        while (end < rawSrc.length && /[A-Za-z0-9_.]/.test(rawSrc[end])) end += 1;
+        tokens.push({ kind: 'num', value: rawSrc.slice(i, end) });
+        pushSig('0');
+        lastWord = '';
+        wordAfterDot = false;
+        i = end;
+        continue;
+      }
+      tokens.push({ kind: 'punct', value: ch });
+      if (ch !== '.') lastWord = '';
+      wordAfterDot = false;
+      pushSig(ch);
+      i += 1;
+    }
+    return tokens;
+  };
+  const extractJsRelativeSpecs = (rawSource) => {
+    const specs = new Set();
+    const addRelSpec = (val) => {
+      const trimmed = String(val || '').trim();
+      if (trimmed.startsWith('./') || trimmed.startsWith('../') || trimmed === '.' || trimmed === '..') {
+        specs.add(trimmed);
+      }
+    };
+    const tokens = tokenizeJs(rawSource);
+    const skipBraced = (idx) => {
+      let depth = 0;
+      let j = idx;
+      while (j < tokens.length) {
+        if (tokens[j].kind === 'punct' && (tokens[j].value === '{' || tokens[j].value === '${')) depth += 1;
+        else if (tokens[j].kind === 'punct' && tokens[j].value === '}') {
+          depth -= 1;
+          if (depth <= 0) return j + 1;
+        }
+        j += 1;
+      }
+      return j;
+    };
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (tok.kind !== 'id') continue;
+      const prev = tokens[i - 1];
+      const isPropAfterDot = prev?.kind === 'punct' && prev.value === '.';
+      const nextIsColon = tokens[i + 1]?.kind === 'punct' && tokens[i + 1].value === ':';
+      if (isPropAfterDot || nextIsColon) continue;
+
+      if (tok.value === 'import') {
+        let j = i + 1;
+        if (tokens[j]?.kind === 'punct' && tokens[j].value === '.') continue;
+        if (tokens[j]?.kind === 'punct' && tokens[j].value === '(') {
+          const arg = tokens[j + 1];
+          const after = tokens[j + 2];
+          if ((arg?.kind === 'str' || arg?.kind === 'tpl') &&
+              after?.kind === 'punct' && (after.value === ')' || after.value === ',')) {
+            addRelSpec(arg.value);
+          }
+          continue;
+        }
+        if (
+          tokens[j]?.kind === 'id' &&
+          tokens[j].value === 'type' &&
+          tokens[j + 1] &&
+          !(tokens[j + 1].kind === 'id' && tokens[j + 1].value === 'from') &&
+          !(tokens[j + 1].kind === 'punct' && tokens[j + 1].value === ',')
+        ) {
+          j += 1;
+        }
+        if (tokens[j]?.kind === 'str') {
+          addRelSpec(tokens[j].value);
+          continue;
+        }
+        if (tokens[j]?.kind === 'id' && tokens[j].value !== 'from') {
+          j += 1;
+          if (tokens[j]?.kind === 'punct' && tokens[j].value === ',') j += 1;
+        }
+        if (tokens[j]?.kind === 'punct' && tokens[j].value === '*') {
+          j += 1;
+          if (tokens[j]?.kind === 'id' && tokens[j].value === 'as' && tokens[j + 1]?.kind === 'id') j += 2;
+        } else if (tokens[j]?.kind === 'punct' && tokens[j].value === '{') {
+          j = skipBraced(j);
+        }
+        if (tokens[j]?.kind === 'id' && tokens[j].value === 'from' && tokens[j + 1]?.kind === 'str') {
+          addRelSpec(tokens[j + 1].value);
+        }
+        continue;
+      }
+
+      if (tok.value === 'export') {
+        let j = i + 1;
+        if (tokens[j]?.kind === 'id' && tokens[j].value === 'type') j += 1;
+        if (tokens[j]?.kind === 'punct' && tokens[j].value === '*') {
+          j += 1;
+          if (tokens[j]?.kind === 'id' && tokens[j].value === 'as' && tokens[j + 1]?.kind === 'id') j += 2;
+        } else if (tokens[j]?.kind === 'punct' && tokens[j].value === '{') {
+          j = skipBraced(j);
+        } else {
+          continue;
+        }
+        if (tokens[j]?.kind === 'id' && tokens[j].value === 'from' && tokens[j + 1]?.kind === 'str') {
+          addRelSpec(tokens[j + 1].value);
+        }
+        continue;
+      }
+
+      if (tok.value === 'require') {
+        if (prev?.kind === 'id' && prev.value === 'function') continue;
+        let argStart = i + 1;
+        if (
+          tokens[argStart]?.kind === 'punct' && tokens[argStart].value === '.' &&
+          tokens[argStart + 1]?.kind === 'id' && tokens[argStart + 1].value === 'resolve'
+        ) {
+          argStart += 2;
+        }
+        if (tokens[argStart]?.kind === 'punct' && tokens[argStart].value === '(') {
+          const arg = tokens[argStart + 1];
+          const close = tokens[argStart + 2];
+          if ((arg?.kind === 'str' || arg?.kind === 'tpl') && close?.kind === 'punct' && close.value === ')') {
+            addRelSpec(arg.value);
+          }
+        }
+        continue;
+      }
+
+      if (tok.value === 'new') {
+        if (
+          tokens[i + 1]?.kind === 'id' && tokens[i + 1].value === 'URL' &&
+          tokens[i + 2]?.kind === 'punct' && tokens[i + 2].value === '(' &&
+          (tokens[i + 3]?.kind === 'str' || tokens[i + 3]?.kind === 'tpl') &&
+          tokens[i + 4]?.kind === 'punct' && tokens[i + 4].value === ',' &&
+          tokens[i + 5]?.kind === 'id' && tokens[i + 5].value === 'import' &&
+          tokens[i + 6]?.kind === 'punct' && tokens[i + 6].value === '.' &&
+          tokens[i + 7]?.kind === 'id' && tokens[i + 7].value === 'meta' &&
+          tokens[i + 8]?.kind === 'punct' && tokens[i + 8].value === '.' &&
+          tokens[i + 9]?.kind === 'id' && tokens[i + 9].value === 'url' &&
+          tokens[i + 10]?.kind === 'punct' && tokens[i + 10].value === ')'
+        ) {
+          addRelSpec(tokens[i + 3].value);
+        }
+      }
+    }
+    return [...specs];
+  };
+  for (let i = 0; i < queue.length && visited.size < maxFiles; i++) {
+    const cur = queue[i];
+    const ext = path.extname(cur).toLowerCase();
+    const isCss = cssExts.has(ext);
+    const isJs = jsExts.has(ext);
+    if (!STILLS_DEP_CODE_EXTS.has(ext) && !isCss && !isJs) continue;
+    let src = '';
+    try {
+      src = fs.readFileSync(cur, 'utf8');
+    } catch {
+      continue;
+    }
+    const rawSpecs = isCss
+      ? extractCssRelativeSpecs(src, ext !== '.css')
+      : isJs
+      ? extractJsRelativeSpecs(src)
+      : [];
+    for (const val of rawSpecs) {
+      const resolved = resolveRel(cur, val, isCss);
+      if (resolved) enqueue(resolved);
+    }
+  }
+  return [...visited.values()];
+}
+
+function parsePropsInputForStills(rawProps) {
+  if (rawProps === true) throw new Error('--props 缺少文件路径或 JSON 内容');
+  if (typeof rawProps !== 'string') return {};
+  const raw = rawProps.replace(/^\uFEFF/, '').trim();
+  if (!raw) throw new Error('--props 参数不能为空');
+  let parsed;
+  if (raw.startsWith('{')) {
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      throw new Error(`--props 内联 JSON 解析失败: ${err?.message || String(err)}`);
+    }
+  } else {
+    const abs = path.resolve(raw);
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+      throw new Error(`--props 文件不存在: ${abs}`);
+    }
+    const text = fs.readFileSync(abs, 'utf8').replace(/^\uFEFF/, '').trim();
+    if (!text) throw new Error(`--props 文件为空: ${abs}`);
+    try {
+      parsed = JSON.parse(text);
+    } catch (err) {
+      throw new Error(`--props 文件 JSON 解析失败 (${abs}): ${err?.message || String(err)}`);
+    }
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('--props 必须解析为 JSON 对象');
+  }
+  return parsed;
+}
+
+function computeSourceCodeHashForStills(projectDir, entryRel, entryAbs) {
+  const resProj = path.resolve(projectDir);
+  const hashFiles = new Set(
+    collectLocalImportedFilesForStills(resProj, entryAbs ? [entryAbs] : []).map((fp) => path.resolve(fp))
+  );
+  for (const cfgRel of [
+    'remotion.config.ts',
+    'remotion.config.js',
+    'remotion.config.mjs',
+    'remotion.config.cjs',
+    'tsconfig.json',
+    'package.json',
+    'package-lock.json',
+    'pnpm-lock.yaml',
+    'yarn.lock',
+  ]) {
+    const cfgAbs = path.join(resProj, cfgRel);
+    try {
+      if (fs.existsSync(cfgAbs) && fs.statSync(cfgAbs).isFile()) {
+        hashFiles.add(path.resolve(cfgAbs));
+      }
+    } catch {
+      // skip unreadable config file
+    }
+  }
+  const allFiles = [...hashFiles];
+  allFiles.sort((a, b) =>
+    path.relative(resProj, a).replace(/\\/g, '/').localeCompare(path.relative(resProj, b).replace(/\\/g, '/'), 'en')
+  );
+  const h = crypto.createHash('sha256');
+  h.update(entryRel).update('\0');
+  for (const fp of allFiles) {
+    const rel = path.relative(resProj, fp).replace(/\\/g, '/');
+    h.update(`${rel}:${fs.statSync(fp).size}:${computeFileSha256(fp)}\n`);
+  }
+  return h.digest('hex').slice(0, 16);
+}
+
 function computeDirHash(dirPath, exts) {
   const h = crypto.createHash('sha256');
-  const skip = new Set(['node_modules', '.git', 'out', 'dist', 'build', '.remotion', 'scratch', 'qa_stills']);
   const collected = [];
   const walk = (d) => {
     if (!fs.existsSync(d)) return;
     for (const ent of fs.readdirSync(d, { withFileTypes: true })) {
       if (ent.isDirectory()) {
-        if (!skip.has(ent.name)) walk(path.join(d, ent.name));
+        if (!STILLS_INTERNAL_SKIP_DIRS.has(ent.name.toLowerCase())) walk(path.join(d, ent.name));
       } else if (ent.isFile() && (!exts || exts.has(path.extname(ent.name).toLowerCase()))) {
         collected.push(path.join(d, ent.name));
       }
@@ -872,6 +1737,27 @@ function computeDirHash(dirPath, exts) {
 
 function computeObjectHash(obj) {
   return crypto.createHash('sha256').update(JSON.stringify(obj ?? {})).digest('hex').slice(0, 16);
+}
+
+function stableSortForHash(val) {
+  if (Array.isArray(val)) return val.map(stableSortForHash);
+  if (val && typeof val === 'object') {
+    const out = {};
+    for (const k of Object.keys(val).sort()) {
+      if (val[k] !== undefined) out[k] = stableSortForHash(val[k]);
+    }
+    return out;
+  }
+  return val;
+}
+
+function computePropsPairHash(resolvedProps, rawInputProps) {
+  return computeObjectHash(
+    stableSortForHash({
+      resolvedProps: resolvedProps ?? {},
+      inputProps: rawInputProps ?? {},
+    })
+  );
 }
 
 function evaluateCommonCacheGuards({ existsOnDisk, diskDims, expected, cacheEntry, onlyRange, verifyDiskMatchesExpectedDims }) {
@@ -924,13 +1810,333 @@ function evaluateCommonCacheGuards({ existsOnDisk, diskDims, expected, cacheEntr
   if (prevAssetHash !== expAssetHash) {
     return { ok: false, reason: 'media-asset-changed' };
   }
+  if (expected.glBackend !== undefined && cacheEntry.glBackend !== expected.glBackend) {
+    return { ok: false, reason: 'gl-backend-changed' };
+  }
   if (cacheEntry.sourceCodeHash !== expected.sourceCodeHash) {
     return { ok: false, reason: 'source-code-changed' };
+  }
+  if (expected.allowBrowserErrors === false) {
+    if (
+      cacheEntry.allowBrowserErrors !== false ||
+      typeof cacheEntry.browserErrorCount !== 'number' ||
+      cacheEntry.browserErrorCount > 0
+    ) {
+      return { ok: false, reason: 'browser-error-policy-mismatch' };
+    }
   }
   return { ok: true, reason: null };
 }
 
-function evaluateStillCacheDecision({ existsOnDisk, diskDims, expected, cacheEntry, onlyRange }) {
+function collectReservedStillOutputPaths({
+  outDir,
+  activeTargets = [],
+  strips = [],
+  uniqueCuts = [],
+  compareGroups = [],
+  globalSafeZone = false,
+  qaReportPath = null,
+  cacheManifestPath = null,
+}) {
+  const reserved = [];
+  if (qaReportPath) {
+    reserved.push({ path: path.resolve(qaReportPath), kind: 'qa-report', label: path.basename(qaReportPath) });
+  }
+  if (cacheManifestPath) {
+    reserved.push({ path: path.resolve(cacheManifestPath), kind: 'qa-cache', label: path.basename(cacheManifestPath) });
+  }
+  for (const item of activeTargets) {
+    if (!item || !item.name) continue;
+    const outPath = path.join(outDir, item.name);
+    reserved.push({ path: path.resolve(outPath), kind: 'still-target', label: item.name });
+    const stem = item.name.replace(/\.png$/i, '');
+    if (item.safeZone || globalSafeZone) {
+      reserved.push({ path: path.resolve(outDir, `${stem}__safezone.png`), kind: 'safe-zone', label: `${stem}__safezone.png` });
+    }
+    if (Array.isArray(item.crops)) {
+      for (const c of item.crops) {
+        if (!c || !c.suffix) continue;
+        reserved.push({ path: path.resolve(outDir, `${stem}__${c.suffix}.png`), kind: 'crop', label: `${stem}__${c.suffix}.png` });
+      }
+    }
+  }
+  for (const strip of strips) {
+    if (!strip || !strip.name) continue;
+    reserved.push({ path: path.resolve(outDir, strip.name), kind: 'strip', label: strip.name });
+  }
+  for (let cIdx = 0; cIdx < uniqueCuts.length; cIdx++) {
+    const cutSec = uniqueCuts[cIdx];
+    const cardName = `cut_pair_${cIdx + 1}_${cutSec}s.png`;
+    reserved.push({ path: path.resolve(outDir, cardName), kind: 'cut-pair', label: cardName });
+  }
+  for (const grp of compareGroups) {
+    if (!grp || !grp.name) continue;
+    reserved.push({ path: path.resolve(outDir, grp.name), kind: 'compare-group', label: grp.name });
+  }
+  return reserved;
+}
+
+function detectGridOutputCollision({ gridOutputPath, qaReportPath = null, cacheManifestPath = null, reservedOutputs = [] }) {
+  if (!gridOutputPath) return { collided: false, conflictWith: null, kind: null, label: null };
+  const gridKey = normFsKeyStills(gridOutputPath);
+  const all = [...reservedOutputs];
+  if (qaReportPath) {
+    all.unshift({ path: path.resolve(qaReportPath), kind: 'qa-report', label: path.basename(qaReportPath) });
+  }
+  if (cacheManifestPath) {
+    all.unshift({ path: path.resolve(cacheManifestPath), kind: 'qa-cache', label: path.basename(cacheManifestPath) });
+  }
+  for (const entry of all) {
+    if (!entry || !entry.path) continue;
+    if (normFsKeyStills(entry.path) === gridKey) {
+      return { collided: true, conflictWith: entry.path, kind: entry.kind || 'reserved', label: entry.label || path.basename(entry.path) };
+    }
+  }
+  return { collided: false, conflictWith: null, kind: null, label: null };
+}
+
+function evaluateMotionCheckItem({ mc, outDir, verifiedOutputs, thumbCache }) {
+  const getVerifiedThumb = (name) => {
+    if (typeof name !== 'string' || !name.trim()) {
+      throw new Error(`Gate 2 阻断：MOTION_CHECKS '${mc.label}' 包含非法截图文件名 '${String(name)}'`);
+    }
+    const absPng = path.resolve(outDir, name);
+    const prov = verifiedOutputs instanceof Map ? verifiedOutputs.get(normFsKeyStills(absPng)) : null;
+    if (!prov) {
+      throw new Error(
+        `Gate 2 阻断：MOTION_CHECKS '${mc.label}' 引用的 '${name}' 未在本轮审片中渲染或通过缓存核验，拒绝使用陈旧磁盘残留文件`
+      );
+    }
+    if (!fs.existsSync(absPng) || computeFileSha256(absPng) !== prov.sha256) {
+      throw new Error(
+        `Gate 2 阻断：MOTION_CHECKS '${mc.label}' 引用的 '${name}' 在本轮核验后缺失或内容已变化`
+      );
+    }
+    if (thumbCache && thumbCache.has(name)) return thumbCache.get(name);
+    const img = decodePngRgb(absPng);
+    const th = resizeRgbBilinear(img.rgb, img.w, img.h, STILLS_THUMB_W, STILLS_THUMB_H);
+    if (thumbCache) thumbCache.set(name, th);
+    return th;
+  };
+  const diff = meanRgbDiff(getVerifiedThumb(mc.a), getVerifiedThumb(mc.b));
+  if (!Number.isFinite(diff) || diff < 0) {
+    throw new Error(
+      `Gate 2 阻断：MOTION_CHECKS '${mc.label}' (${mc.a} -> ${mc.b}) 像素差计算异常 (diff=${String(diff)}，可能存在尺寸或通道不匹配)`
+    );
+  }
+  const minDiff = mc.minDiff ?? 1.0;
+  return {
+    label: mc.label,
+    a: mc.a,
+    b: mc.b,
+    diff: Number(diff.toFixed(3)),
+    minDiff,
+    pass: diff >= minDiff,
+    rawDiff: diff,
+  };
+}
+
+function resolveCutPairFramesOrThrow({ cutSec, fps, durationInFrames, isExplicit }) {
+  const pairFrames = framesAroundCut(cutSec, fps, durationInFrames - 1);
+  if (!pairFrames && isExplicit) {
+    throw new Error(
+      `Gate 2 阻断：显式 --cut-pairs 切点 ${cutSec}s 超出合成有效帧区间 (durationInFrames=${durationInFrames}, fps=${fps})，无法采样成对前后帧`
+    );
+  }
+  return pairFrames;
+}
+
+function validateCompareGroupInputs({ grp, outDir, verifiedOutputs }) {
+  const imgPaths = (grp?.items || []).map((n) => path.join(outDir, n));
+  for (let idx = 0; idx < imgPaths.length; idx++) {
+    const itemName = grp.items[idx];
+    const p = imgPaths[idx];
+    const key = normFsKeyStills(p);
+    const rec = verifiedOutputs instanceof Map ? verifiedOutputs.get(key) : null;
+    if (!rec) {
+      throw new Error(
+        `Gate 2 阻断：COMPARE_GROUPS '${grp.name}' 输入 '${itemName}' (${p}) 未在本轮渲染或缓存校验中生成/确认（可能被 --frames 跳过或缺少对应产物），禁止复用磁盘残留过期文件`
+      );
+    }
+    if (!checkPngDiskFileAndDims(p)) {
+      throw new Error(`Gate 2 阻断：COMPARE_GROUPS '${grp.name}' 缺少或损坏输入文件 ${p}`);
+    }
+    const curSha = computeFileSha256(p);
+    if (rec.sha256 && curSha !== rec.sha256) {
+      throw new Error(
+        `Gate 2 阻断：COMPARE_GROUPS '${grp.name}' 输入 '${itemName}' SHA-256 与本轮记录不一致 (${curSha} !== ${rec.sha256})`
+      );
+    }
+  }
+  return imgPaths;
+}
+
+function verifyDeliveredPngOutputsIntact({ outDir, gridOutputMeta = null, reportCompareGroups = [], verifiedOutputs = null }) {
+  if (gridOutputMeta?.generated) {
+    if (!checkPngDiskFileAndDims(gridOutputMeta.outputPath)) {
+      throw new Error(`Gate 2 阻断：交付拼图 ${gridOutputMeta.outputPath} 在临时文件清理后缺失或损坏`);
+    }
+    const gridSha = computeFileSha256(gridOutputMeta.outputPath);
+    if (gridOutputMeta.sha256 && gridSha !== gridOutputMeta.sha256) {
+      throw new Error(`Gate 2 阻断：交付拼图 ${gridOutputMeta.outputPath} 校验和漂移 (${gridSha} !== ${gridOutputMeta.sha256})`);
+    }
+  }
+  for (const grp of reportCompareGroups || []) {
+    const grpPath = path.join(outDir, grp.name);
+    if (!checkPngDiskFileAndDims(grpPath)) {
+      throw new Error(`Gate 2 阻断：比选拼图 ${grpPath} 在临时文件清理后缺失或损坏`);
+    }
+    const grpSha = computeFileSha256(grpPath);
+    if (grp.sha256 && grpSha !== grp.sha256) {
+      throw new Error(`Gate 2 阻断：比选拼图 ${grpPath} 校验和漂移 (${grpSha} !== ${grp.sha256})`);
+    }
+  }
+  if (verifiedOutputs instanceof Map) {
+    for (const rec of verifiedOutputs.values()) {
+      if (!rec?.path || !rec?.sha256) continue;
+      if (!checkPngDiskFileAndDims(rec.path)) {
+        throw new Error(`Gate 2 阻断：交付静帧/派生图 ${rec.path} 在清理后缺失或损坏`);
+      }
+      const curSha = computeFileSha256(rec.path);
+      if (curSha !== rec.sha256) {
+        throw new Error(`Gate 2 阻断：交付静帧/派生图 ${rec.path} 校验和漂移 (${curSha} !== ${rec.sha256})`);
+      }
+    }
+  }
+}
+
+function computeCheckedItemsCount({
+  targets = [],
+  strips = [],
+  cutPairs = [],
+  orderChecks = [],
+  compareGroups = [],
+  motionChecks = [],
+}) {
+  return targets.length + strips.length + cutPairs.length + orderChecks.length + compareGroups.length + motionChecks.length;
+}
+
+function evaluateOrderCheckOutcome({ usedFallback, fallbackReason = null, maxChannelDiff, tol }) {
+  if (usedFallback) {
+    const detail = fallbackReason ? String(fallbackReason) : 'single-persistent-page-unavailable';
+    return {
+      pass: false,
+      verified: false,
+      status: 'unverified',
+      reason: `single-persistent-page-fallback-unverified (${detail})`,
+    };
+  }
+  if (!Number.isFinite(maxChannelDiff) || maxChannelDiff < 0 || maxChannelDiff > tol) {
+    return {
+      pass: false,
+      verified: true,
+      status: 'failed',
+      reason: `maxChannelDiff=${maxChannelDiff} > tol=${tol}`,
+    };
+  }
+  return {
+    pass: true,
+    verified: true,
+    status: 'pass',
+    reason: null,
+  };
+}
+
+function resolveOrderCheckFrames(oc, durationInFrames) {
+  const rawWarm = oc?.warmFrame;
+  const rawTarget = oc?.targetFrame;
+  const totalFrames = Number(durationInFrames);
+  if (!Number.isFinite(totalFrames) || totalFrames <= 0) {
+    return {
+      ok: false,
+      status: 'failed',
+      verified: false,
+      requestedWarmFrame: rawWarm ?? null,
+      requestedTargetFrame: rawTarget ?? null,
+      warmFrame: null,
+      targetFrame: null,
+      maxFrame: -1,
+      reason: `composition durationInFrames (${durationInFrames}) invalid for order check '${oc?.label || 'order'}'`,
+    };
+  }
+  const maxFrame = Math.max(0, Math.round(totalFrames) - 1);
+  const warmValid = Number.isInteger(rawWarm) && rawWarm >= 0 && rawWarm <= maxFrame;
+  const targetValid = Number.isInteger(rawTarget) && rawTarget >= 0 && rawTarget <= maxFrame;
+  if (!warmValid || !targetValid) {
+    return {
+      ok: false,
+      status: 'failed',
+      verified: false,
+      requestedWarmFrame: rawWarm ?? null,
+      requestedTargetFrame: rawTarget ?? null,
+      warmFrame: warmValid ? rawWarm : null,
+      targetFrame: targetValid ? rawTarget : null,
+      maxFrame,
+      reason: `requested order frames (${rawWarm}->${rawTarget}) exceed valid range [0, ${maxFrame}] (no silent clamping allowed)`,
+    };
+  }
+  if (rawWarm === rawTarget) {
+    return {
+      ok: false,
+      status: 'failed',
+      verified: false,
+      requestedWarmFrame: rawWarm,
+      requestedTargetFrame: rawTarget,
+      warmFrame: rawWarm,
+      targetFrame: rawTarget,
+      maxFrame,
+      reason: `requested order frames collapse to the same frame (${rawWarm}===${rawTarget})`,
+    };
+  }
+  return {
+    ok: true,
+    status: 'pass',
+    verified: true,
+    requestedWarmFrame: rawWarm,
+    requestedTargetFrame: rawTarget,
+    warmFrame: rawWarm,
+    targetFrame: rawTarget,
+    maxFrame,
+    reason: null,
+  };
+}
+
+function persistQaStillsReport(reportPath, payload) {
+  fs.mkdirSync(path.dirname(reportPath), { recursive: true });
+  fs.writeFileSync(reportPath, JSON.stringify(payload, null, 2) + '\n', 'utf8');
+  return reportPath;
+}
+
+const STILLS_THUMB_W = 64;
+const STILLS_THUMB_H = 36;
+const STILLS_THUMB_BYTES = STILLS_THUMB_W * STILLS_THUMB_H * 3;
+
+function encodeUnstampedThumbB64(thumbBuf) {
+  return zlib.deflateSync(thumbBuf).toString('base64');
+}
+
+function decodeUnstampedThumbB64(b64) {
+  if (typeof b64 !== 'string' || !b64) return null;
+  try {
+    const raw = zlib.inflateSync(Buffer.from(b64, 'base64'));
+    return raw.length === STILLS_THUMB_BYTES ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+function hasValidCachedLumaDiagnostics(cacheEntry) {
+  return (
+    Boolean(cacheEntry) &&
+    Number.isFinite(cacheEntry.meanLuma) &&
+    Number.isFinite(cacheEntry.clipWhitePct) &&
+    typeof cacheEntry.blankDeadFrame === 'boolean' &&
+    typeof cacheEntry.overexposed === 'boolean' &&
+    decodeUnstampedThumbB64(cacheEntry.unstampedThumbB64) !== null
+  );
+}
+
+function evaluateStillCacheDecision({ existsOnDisk, diskDims, expected, cacheEntry, onlyRange, requireUnstampedDiagnostics = false }) {
   const base = evaluateCommonCacheGuards({
     existsOnDisk,
     diskDims,
@@ -945,6 +2151,9 @@ function evaluateStillCacheDecision({ existsOnDisk, diskDims, expected, cacheEnt
   }
   if (cacheEntry.hudBadge !== expected.hudBadge) {
     return { hit: false, reason: 'hud-changed' };
+  }
+  if (requireUnstampedDiagnostics && !hasValidCachedLumaDiagnostics(cacheEntry)) {
+    return { hit: false, reason: 'missing-unstamped-cache-diagnostics' };
   }
   if (expected.frame >= onlyRange.startFrame && expected.frame <= onlyRange.endFrame) {
     return { hit: false, reason: `in-only-range(${onlyRange.startSec}-${onlyRange.endSec}s)` };
@@ -1011,6 +2220,102 @@ function inspectUnstampedLumaAndStampHud({ img, item = {}, hudBadge = null, stam
   return { thumb, lumaThumb, lumaFull, exposureRisk, stamped };
 }
 
+function ensureStillDerivedOutputs({
+  img,
+  item,
+  outPath,
+  outDir,
+  globalSafeZone = false,
+  ffmpegBin = null,
+  forceRebuild = false,
+  cacheEntry = null,
+  currentSha = null,
+}) {
+  const stem = item.name.replace(/\.png$/i, '');
+  let safeZoneSourceSha256 = cacheEntry?.safeZoneSourceSha256 ?? null;
+  let safeZoneSha256 = cacheEntry?.safeZoneSha256 ?? null;
+  let cropsSourceSha256 = cacheEntry?.cropsSourceSha256 ?? null;
+  let nextCropsMeta = null;
+
+  if (item.safeZone || globalSafeZone) {
+    const szOut = path.join(outDir, `${stem}__safezone.png`);
+    const szDiskOk = fs.existsSync(szOut) && fs.statSync(szOut).size > 64;
+    const szDims = szDiskOk ? peekPngDimensions(szOut) : null;
+    const szDimsMatch = Boolean(szDims && szDims.w === img.w && szDims.h === img.h);
+    const szHashMatch = Boolean(
+      typeof cacheEntry?.safeZoneSha256 === 'string' &&
+      cacheEntry.safeZoneSha256.length > 0 &&
+      szDiskOk &&
+      computeFileSha256(szOut) === cacheEntry.safeZoneSha256
+    );
+    if (forceRebuild || !szDimsMatch || !szHashMatch || !currentSha || cacheEntry?.safeZoneSourceSha256 !== currentSha) {
+      renderSafeZoneCopy(img, szOut);
+      console.log(`  -> Safe-zone guide ${path.basename(szOut)}`);
+    }
+    safeZoneSourceSha256 = currentSha;
+    safeZoneSha256 = fs.existsSync(szOut) ? computeFileSha256(szOut) : null;
+  }
+
+  if (Array.isArray(item.crops) && item.crops.length > 0) {
+    const sourceChanged = forceRebuild || !currentSha || cacheEntry?.cropsSourceSha256 !== currentSha;
+    const prevCropsMeta = cacheEntry?.cropsMeta && typeof cacheEntry.cropsMeta === 'object' ? cacheEntry.cropsMeta : null;
+    nextCropsMeta = {};
+    for (const c of item.crops) {
+      const cx = Math.max(0, Math.min(img.w - 2, Math.round(c.x)));
+      const cy = Math.max(0, Math.min(img.h - 2, Math.round(c.y)));
+      const cw = Math.max(2, Math.min(img.w - cx, Math.round(c.w)));
+      const ch = Math.max(2, Math.min(img.h - cy, Math.round(c.h)));
+      const cropOut = path.join(outDir, `${stem}__${c.suffix}.png`);
+      const cropDiskOk = fs.existsSync(cropOut) && fs.statSync(cropOut).size > 64;
+      const cropDims = cropDiskOk ? peekPngDimensions(cropOut) : null;
+      const cropDimsMatch = Boolean(cropDims && cropDims.w === cw * 2 && cropDims.h === ch * 2);
+      const prevMeta = prevCropsMeta?.[c.suffix];
+      const cropMetaMatch = Boolean(
+        prevMeta &&
+        prevMeta.sourceSha256 === currentSha &&
+        prevMeta.x === cx &&
+        prevMeta.y === cy &&
+        prevMeta.w === cw &&
+        prevMeta.h === ch &&
+        typeof prevMeta.sha256 === 'string' &&
+        prevMeta.sha256.length > 0 &&
+        cropDiskOk &&
+        computeFileSha256(cropOut) === prevMeta.sha256
+      );
+      if (sourceChanged || !cropDimsMatch || !cropMetaMatch) {
+        if (ffmpegBin) {
+          execFileSync(
+            ffmpegBin,
+            ['-y', '-v', 'error', '-i', outPath, '-vf', `crop=${cw}:${ch}:${cx}:${cy},scale=${cw * 2}:${ch * 2}:flags=lanczos`, cropOut],
+            { stdio: 'inherit' }
+          );
+        } else {
+          cropAndScale2xFallback(img, cx, cy, cw, ch, cropOut);
+        }
+        console.log(`  -> Cropped 2x close-up ${path.basename(cropOut)}`);
+      }
+      nextCropsMeta[c.suffix] = {
+        sourceSha256: currentSha,
+        x: cx,
+        y: cy,
+        w: cw,
+        h: ch,
+        outWidth: cw * 2,
+        outHeight: ch * 2,
+        sha256: fs.existsSync(cropOut) ? computeFileSha256(cropOut) : null,
+      };
+    }
+    cropsSourceSha256 = currentSha;
+  }
+
+  return {
+    ...(safeZoneSourceSha256 ? { safeZoneSourceSha256 } : {}),
+    ...(safeZoneSha256 ? { safeZoneSha256 } : {}),
+    ...(cropsSourceSha256 ? { cropsSourceSha256 } : {}),
+    ...(nextCropsMeta ? { cropsMeta: nextCropsMeta } : {}),
+  };
+}
+
 function mergeSceneOverridesForStills(...maps) {
   const merged = {};
   for (const m of maps) {
@@ -1064,11 +2369,16 @@ function resolveEffectiveScenesForStills(baseScenes, baseContentDur, sceneOverri
 function loadSavedChoicesForStills(projectDir) {
   const cp = path.join(projectDir, 'project_choices.json');
   if (!fs.existsSync(cp)) return null;
+  let parsed;
   try {
-    return JSON.parse(fs.readFileSync(cp, 'utf8'));
-  } catch {
-    return null;
+    parsed = JSON.parse(fs.readFileSync(cp, 'utf8').replace(/^\uFEFF/, ''));
+  } catch (err) {
+    throw new Error(`Invalid project_choices.json in ${projectDir}: ${err?.message || String(err)}`);
   }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`Invalid project_choices.json in ${projectDir}: expected JSON object`);
+  }
+  return parsed;
 }
 
 function stripCommentsAndCollectStrings(src) {
@@ -1186,32 +2496,57 @@ function transpileTsLiteToCommonJs(src) {
   const { code: rawCode, strings } = stripCommentsAndCollectStrings(src);
   let code = rawCode;
 
-  // Strip interface / type declarations
+  // Strip interface / type declarations (supporting semicolonless multi-line or single-line TS type aliases)
   while (true) {
     const m = code.match(/(?:^|\n)[ \t]*(?:export\s+)?(interface|type)\s+\w+/);
     if (!m || m.index === undefined) break;
     const isIface = m[1] === 'interface';
     let i = m.index + m[0].length;
-    let depth = 0;
+    let braceDepth = 0;
+    let parenDepth = 0;
+    let bracketDepth = 0;
+    let angleDepth = 0;
     let sawBrace = false;
     while (i < code.length) {
       const ch = code[i];
+      if (ch === '=' && code[i + 1] === '>') {
+        i += 2;
+        continue;
+      }
       if (ch === '{') {
-        depth++;
+        braceDepth++;
         sawBrace = true;
       } else if (ch === '}') {
-        depth = Math.max(0, depth - 1);
-        if (isIface && sawBrace && depth === 0) {
+        braceDepth = Math.max(0, braceDepth - 1);
+        if (isIface && sawBrace && braceDepth === 0) {
           i++;
           break;
         }
-      } else if (!isIface && ch === ';' && depth === 0) {
-        i++;
-        break;
+      } else if (!isIface) {
+        if (ch === '(') parenDepth++;
+        else if (ch === ')') parenDepth = Math.max(0, parenDepth - 1);
+        else if (ch === '[') bracketDepth++;
+        else if (ch === ']') bracketDepth = Math.max(0, bracketDepth - 1);
+        else if (ch === '<') angleDepth++;
+        else if (ch === '>') angleDepth = Math.max(0, angleDepth - 1);
+        else if (ch === ';' && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0 && angleDepth === 0) {
+          i++;
+          break;
+        } else if (ch === '\n' && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0 && angleDepth === 0) {
+          const curLine = code.slice(m.index, i).trimEnd();
+          const rest = code.slice(i + 1);
+          const nextNonEmpty = rest.split(/\r?\n/).find((l) => l.trim().length > 0)?.trim() || '';
+          const endsWithCont = /[=|&,:?]$|\b(?:extends|infer)$/.test(curLine);
+          const nextIsCont = /^[|&?:]/.test(nextNonEmpty);
+          if (!endsWithCont && !nextIsCont) {
+            i++;
+            break;
+          }
+        }
       }
       i++;
     }
-    code = code.slice(0, m.index) + code.slice(i);
+    code = code.slice(0, m.index) + (m[0].startsWith('\n') ? '\n' : '') + code.slice(i);
   }
 
   // Strip local/export var type annotations before converting exports
@@ -1316,7 +2651,7 @@ function runTimelineModuleInVm(entryPath, projectDir) {
       return moduleCache.get(absPath).exports;
     }
     if (path.extname(absPath).toLowerCase() === '.json') {
-      const parsed = JSON.parse(fs.readFileSync(absPath, 'utf8'));
+      const parsed = JSON.parse(fs.readFileSync(absPath, 'utf8').replace(/^\uFEFF/, ''));
       moduleCache.set(absPath, { exports: parsed });
       return parsed;
     }
@@ -1415,30 +2750,42 @@ function loadCutTimestampsFromTimeline(projectDir, runtimeProps = {}) {
   return loadTimelineMetadataForStills(projectDir, runtimeProps).cuts;
 }
 
-function formatFrameHudBadge(frame, fps, scenes, choiceRevTag = 'R0') {
+function formatFrameHudBadge(frame, fps, scenes, choiceRevTag = 'R0', options = {}) {
   const safeFps = fps > 0 ? fps : 30;
   const sec = Math.max(0, frame / safeFps);
   const tenths = Math.round(sec * 10);
   const totalSec = Math.floor(tenths / 10);
   const tc = `${String(Math.floor(totalSec / 60)).padStart(2, '0')}:${String(totalSec % 60).padStart(2, '0')}.${tenths % 10}`;
+  const lastSceneEnd = scenes.length > 0 ? Number(scenes[scenes.length - 1].endSec) : 0;
+  const effContentEnd = Number.isFinite(Number(options?.contentDurationSec))
+    ? Number(options.contentDurationSec)
+    : lastSceneEnd;
+  const hasExplicitCredit = Boolean(options?.showCredit && Number(options?.creditDurationSec) > 0);
+  if (
+    (hasExplicitCredit && scenes.length > 0 && sec >= effContentEnd - 1e-4) ||
+    (options?.showCredit !== false && scenes.length > 0 && sec > lastSceneEnd + 1e-4)
+  ) {
+    return {
+      sceneIdx: scenes.length,
+      sceneId: 'credit',
+      timecode: tc,
+      badge: `CREDIT ${tc} ${choiceRevTag}`,
+    };
+  }
   let sceneIdx = -1;
   let sceneId = null;
   for (let i = 0; i < scenes.length; i++) {
     const s = scenes[i];
     const start = Number(s.startSec);
     const end = Number(s.endSec);
-    const atTail = i === scenes.length - 1 && sec <= end + 1e-4;
+    const atTail = !hasExplicitCredit && i === scenes.length - 1 && sec <= end + 1e-4;
     if (sec >= start - 1e-4 && (sec < end - 1e-4 || atTail)) {
       sceneIdx = i;
       sceneId = s.id;
       break;
     }
   }
-  let sTag = sceneIdx >= 0 ? `S${sceneIdx + 1}` : 'SF';
-  if (sceneIdx < 0 && scenes.length > 0 && sec > Number(scenes[scenes.length - 1].endSec) + 1e-4) {
-    sceneId = 'credit';
-    sTag = 'CREDIT';
-  }
+  const sTag = sceneIdx >= 0 ? `S${sceneIdx + 1}` : 'SF';
   return {
     sceneIdx,
     sceneId,
@@ -1571,9 +2918,12 @@ function runSelfTest() {
     composeContactGrid([pA, pB, pC, pD, pE], pMultiGrid, 160, ['A', 'B', 'C', 'D', 'E']);
 
     const stIdx = process.argv.indexOf('--self-test');
-    const realSample = process.argv[stIdx + 1];
+    const realSample = stIdx >= 0 ? process.argv[stIdx + 1] : undefined;
     let realDecInfo = 'none';
-    if (realSample && !realSample.startsWith('--') && fs.existsSync(realSample)) {
+    if (realSample && !realSample.startsWith('--')) {
+      if (!fs.existsSync(realSample) || !fs.statSync(realSample).isFile()) {
+        throw new Error(`Invalid --self-test sample argument '${realSample}': expected boolean literal or existing PNG file path`);
+      }
       const realImg = decodePngRgb(realSample);
       realDecInfo = `${realImg.w}x${realImg.h}`;
     }
@@ -1673,6 +3023,30 @@ function runSelfTest() {
     const decRgba = decodePngRgb(pRgba);
 
     const creditHud = formatFrameHudBadge(270, 30, [{ id: 'act-1', startSec: 0, endSec: 8 }], 'R1');
+    // 3b. External-to-src imported project dependency hash invalidation test
+    const depHashProj = path.join(td, 'dep_hash_stills_proj');
+    fs.mkdirSync(path.join(depHashProj, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(depHashProj, 'dataset'), { recursive: true });
+    const depEntry = path.join(depHashProj, 'src', 'index.tsx');
+    fs.mkdirSync(path.join(depHashProj, 'shared'), { recursive: true });
+    fs.writeFileSync(depEntry, "import cfg from '../dataset/color.json';\nimport './app.css';\nexport const C = cfg.color;\n", 'utf8');
+    fs.writeFileSync(path.join(depHashProj, 'src', 'app.css'), "@import '../shared/theme.css';\nbody { color: red; }\n", 'utf8');
+    fs.writeFileSync(path.join(depHashProj, 'shared', 'theme.css'), ':root { --t: 1; }\n', 'utf8');
+    fs.writeFileSync(path.join(depHashProj, 'dataset', 'color.json'), '{"color":"red"}\n', 'utf8');
+    const srcHashRed = computeSourceCodeHashForStills(depHashProj, 'src/index.tsx', depEntry);
+    fs.writeFileSync(path.join(depHashProj, 'dataset', 'color.json'), '{"color":"blue"}\n', 'utf8');
+    const srcHashBlue = computeSourceCodeHashForStills(depHashProj, 'src/index.tsx', depEntry);
+    fs.writeFileSync(path.join(depHashProj, 'shared', 'theme.css'), ':root { --t: 2; }\n', 'utf8');
+    const srcHashCss = computeSourceCodeHashForStills(depHashProj, 'src/index.tsx', depEntry);
+    const resolvedAutoEntry = resolveEntryRelForStills(depHashProj, {}, '');
+    const resolvedCliEntry = resolveEntryRelForStills(depHashProj, { entry: './src\\custom.tsx' }, '');
+    const externalDepHashOk = (
+      srcHashRed !== srcHashBlue &&
+      srcHashBlue !== srcHashCss &&
+      resolvedAutoEntry === 'src/index.tsx' &&
+      resolvedCliEntry === 'src/custom.tsx'
+    );
+
     const scaledProj = path.join(td, 'scaled_tl_proj');
     fs.mkdirSync(path.join(scaledProj, 'src', 'data'), { recursive: true });
     fs.writeFileSync(
@@ -1696,21 +3070,33 @@ function runSelfTest() {
     const quickFramesParsed = parseQuickFramesFlag('1.5,00:04.0,f200', 30, 240);
 
     // 1. CLI non-greedy boolean & --cut-pairs parsing tests
-    const cliBoolTest = parseCliArgs(['--stamp-hud', 'pos.png', '--cut-pairs', 'next-arg', '--transition-mids', 'false']);
+    const cliBoolTest = parseCliArgs(['--stamp-hud', 'pos.png', '--cut-pairs', '--transition-mids', 'false']);
     const cliCutAutoTest = parseCliArgs(['--cut-pairs', 'auto', '--safe-zone', '--help']);
     const cliCutListTest = parseCliArgs(['--cut-pairs', '2.5,5.0']);
+    const cliCutDotSpace = parseCliArgs(['--cut-pairs', '.5']);
+    const cliCutDotEq = parseCliArgs(['--cut-pairs=.5']);
+    const cliCutGarbageSpace = parseCliArgs(['--cut-pairs', 'garbage']);
+    let garbageCutSpaceThrew = false;
+    try {
+      parseCutPairsFlag(cliCutGarbageSpace.flags['cut-pairs']);
+    } catch {
+      garbageCutSpaceThrew = true;
+    }
     const cliParsingOk =
       cliBoolTest.flags['stamp-hud'] === true &&
       cliBoolTest.flags['cut-pairs'] === true &&
       cliBoolTest.flags['transition-mids'] === false &&
-      cliBoolTest.pos.length === 2 &&
+      cliBoolTest.pos.length === 1 &&
       cliBoolTest.pos[0] === 'pos.png' &&
-      cliBoolTest.pos[1] === 'next-arg' &&
       cliCutAutoTest.flags['cut-pairs'] === 'auto' &&
       cliCutAutoTest.flags['safe-zone'] === true &&
       cliCutAutoTest.flags.help === true &&
       cliCutAutoTest.pos.length === 0 &&
-      cliCutListTest.flags['cut-pairs'] === '2.5,5.0';
+      cliCutListTest.flags['cut-pairs'] === '2.5,5.0' &&
+      JSON.stringify(parseCutPairsFlag(cliCutDotSpace.flags['cut-pairs'])) === '[0.5]' &&
+      JSON.stringify(parseCutPairsFlag(cliCutDotEq.flags['cut-pairs'])) === '[0.5]' &&
+      JSON.stringify(parseCutPairsFlag('0.5')) === '[0.5]' &&
+      garbageCutSpaceThrew;
 
     // 2. Pre-HUD luma check catches pure-black dead frame even with stampHud=true
     const blackRgb = Buffer.alloc(320 * 180 * 3, 0);
@@ -1869,6 +3255,830 @@ function runSelfTest() {
       dInRangeInvalid.hit === false &&
       dInRangeInvalid.reason === 'in-only-range(2-5s)';
 
+    // 5. Cache hit derived output backfill (safe-zone & 2x crops) + source sha invalidation (#16)
+    const derivedDir = path.join(td, 'cache_derived_backfill');
+    fs.mkdirSync(derivedDir, { recursive: true });
+    const pCachedBase = path.join(derivedDir, 'f30.png');
+    encodePngRgb(mkBuf(40, 80, 140), w, h, pCachedBase);
+    const shaBase1 = computeFileSha256(pCachedBase);
+    const itemBackfill = { name: 'f30.png', crops: [{ x: 20, y: 20, w: 60, h: 40, suffix: 'zoom' }] };
+    const backfillMeta1 = ensureStillDerivedOutputs({
+      img: decodePngRgb(pCachedBase),
+      item: itemBackfill,
+      outPath: pCachedBase,
+      outDir: derivedDir,
+      globalSafeZone: true,
+      ffmpegBin: FFMPEG,
+      forceRebuild: false,
+      cacheEntry: { sha256: shaBase1 },
+      currentSha: shaBase1,
+    });
+    const szBackfillPath = path.join(derivedDir, 'f30__safezone.png');
+    const cropBackfillPath = path.join(derivedDir, 'f30__zoom.png');
+    const szBeforeTime = fs.existsSync(szBackfillPath) ? fs.readFileSync(szBackfillPath) : Buffer.alloc(0);
+    // Simulate same-dimension safe-zone file tampering on disk: cache hit must detect hash mismatch and regenerate
+    encodePngRgb(mkBuf(0, 255, 0), w, h, szBackfillPath);
+    const szTamperedSha = computeFileSha256(szBackfillPath);
+    const backfillTamperFix = ensureStillDerivedOutputs({
+      img: decodePngRgb(pCachedBase),
+      item: itemBackfill,
+      outPath: pCachedBase,
+      outDir: derivedDir,
+      globalSafeZone: true,
+      ffmpegBin: FFMPEG,
+      forceRebuild: false,
+      cacheEntry: { sha256: shaBase1, ...backfillMeta1 },
+      currentSha: shaBase1,
+    });
+    const szHashVerifiedOk =
+      typeof backfillMeta1.safeZoneSha256 === 'string' &&
+      backfillMeta1.safeZoneSha256.length === 64 &&
+      szTamperedSha !== backfillMeta1.safeZoneSha256 &&
+      backfillTamperFix.safeZoneSha256 === backfillMeta1.safeZoneSha256 &&
+      fs.readFileSync(szBackfillPath).equals(szBeforeTime);
+    // Simulate base frame change: safe-zone must be regenerated for new shaBase2
+    encodePngRgb(mkBuf(210, 60, 40), w, h, pCachedBase);
+    const shaBase2 = computeFileSha256(pCachedBase);
+    const backfillMeta2 = ensureStillDerivedOutputs({
+      img: decodePngRgb(pCachedBase),
+      item: itemBackfill,
+      outPath: pCachedBase,
+      outDir: derivedDir,
+      globalSafeZone: true,
+      ffmpegBin: FFMPEG,
+      forceRebuild: false,
+      cacheEntry: { sha256: shaBase2, ...backfillMeta1 },
+      currentSha: shaBase2,
+    });
+    const derivedBackfillOk =
+      szHashVerifiedOk &&
+      fs.existsSync(szBackfillPath) &&
+      fs.existsSync(cropBackfillPath) &&
+      backfillMeta1.safeZoneSourceSha256 === shaBase1 &&
+      backfillMeta1.cropsSourceSha256 === shaBase1 &&
+      backfillMeta2.safeZoneSourceSha256 === shaBase2 &&
+      !fs.readFileSync(szBackfillPath).equals(szBeforeTime);
+
+    // 6. Crop geometry/dimension change invalidates cached crop PNG even when frame sha256 & suffix stay identical (#6)
+    const cropGeomDir = path.join(td, 'cache_crop_geom');
+    fs.mkdirSync(cropGeomDir, { recursive: true });
+    const pCropBase = path.join(cropGeomDir, 'shot.png');
+    encodePngRgb(mkBuf(90, 130, 170), 240, 120, pCropBase);
+    const shaCropBase = computeFileSha256(pCropBase);
+    const imgCropBase = decodePngRgb(pCropBase);
+    const cropMeta1 = ensureStillDerivedOutputs({
+      img: imgCropBase,
+      item: { name: 'shot.png', crops: [{ x: 10, y: 10, w: 20, h: 40, suffix: 'zoom' }] },
+      outPath: pCropBase,
+      outDir: cropGeomDir,
+      globalSafeZone: false,
+      ffmpegBin: FFMPEG,
+      forceRebuild: false,
+      cacheEntry: { sha256: shaCropBase },
+      currentSha: shaCropBase,
+    });
+    const cropOutPng = path.join(cropGeomDir, 'shot__zoom.png');
+    const cropDims1 = peekPngDimensions(cropOutPng);
+    const cropSha1 = computeFileSha256(cropOutPng);
+    const cropMeta2 = ensureStillDerivedOutputs({
+      img: imgCropBase,
+      item: { name: 'shot.png', crops: [{ x: 40, y: 10, w: 50, h: 40, suffix: 'zoom' }] },
+      outPath: pCropBase,
+      outDir: cropGeomDir,
+      globalSafeZone: false,
+      ffmpegBin: FFMPEG,
+      forceRebuild: false,
+      cacheEntry: { sha256: shaCropBase, ...cropMeta1 },
+      currentSha: shaCropBase,
+    });
+    const cropDims2 = peekPngDimensions(cropOutPng);
+    const cropSha2 = computeFileSha256(cropOutPng);
+    const stripedRgb = Buffer.alloc(240 * 120 * 3);
+    for (let yy = 0; yy < 120; yy++) {
+      for (let xx = 0; xx < 240; xx++) {
+        const idx = (yy * 240 + xx) * 3;
+        stripedRgb[idx] = xx < 60 ? 30 : 220;
+        stripedRgb[idx + 1] = 100;
+        stripedRgb[idx + 2] = yy < 60 ? 50 : 200;
+      }
+    }
+    encodePngRgb(stripedRgb, 240, 120, pCropBase);
+    const shaStriped = computeFileSha256(pCropBase);
+    const imgStriped = decodePngRgb(pCropBase);
+    const sMeta1 = ensureStillDerivedOutputs({
+      img: imgStriped,
+      item: { name: 'shot.png', crops: [{ x: 10, y: 10, w: 50, h: 40, suffix: 'zoom' }] },
+      outPath: pCropBase,
+      outDir: cropGeomDir,
+      globalSafeZone: false,
+      ffmpegBin: FFMPEG,
+      forceRebuild: false,
+      cacheEntry: { sha256: shaStriped },
+      currentSha: shaStriped,
+    });
+    const sSha1 = computeFileSha256(cropOutPng);
+    const sMeta2 = ensureStillDerivedOutputs({
+      img: imgStriped,
+      item: { name: 'shot.png', crops: [{ x: 120, y: 10, w: 50, h: 40, suffix: 'zoom' }] },
+      outPath: pCropBase,
+      outDir: cropGeomDir,
+      globalSafeZone: false,
+      ffmpegBin: FFMPEG,
+      forceRebuild: false,
+      cacheEntry: { sha256: shaStriped, ...sMeta1 },
+      currentSha: shaStriped,
+    });
+    const sSha2 = computeFileSha256(cropOutPng);
+    const stillsAuditFixesOk = (() => {
+      const tmpRoot = fs.mkdtempSync(path.join(path.resolve(process.env.TEMP || process.env.TMPDIR || '/tmp'), 'stills-audit-'));
+      try {
+        const proj = path.join(tmpRoot, 'proj');
+        const extDir = path.join(tmpRoot, 'ext');
+        fs.mkdirSync(path.join(proj, 'src'), { recursive: true });
+        fs.mkdirSync(path.join(proj, 'assets'), { recursive: true });
+        fs.mkdirSync(path.join(proj, 'shared'), { recursive: true });
+        fs.mkdirSync(extDir, { recursive: true });
+        const entryFp = path.join(proj, 'src', 'index.tsx');
+        const cssFp = path.join(proj, 'assets', 'styles.scss');
+        const themeFp = path.join(proj, 'assets', 'theme.css');
+        const ignoredCssFp = path.join(proj, 'assets', 'ignored.css');
+        const afterTsFp = path.join(proj, 'shared', 'after.ts');
+        const cfgFp = path.join(proj, 'remotion.config.ts');
+        fs.writeFileSync(
+          entryFp,
+          "const rx = /[/*]/;\nimport '../assets/styles.scss';\nimport '../shared/after';\nexport const Main = () => <div>{rx ? 'ok' : ''}</div>;\n"
+        );
+        fs.writeFileSync(cssFp, '/* @import "ignored.css"; */\n.a{background:url(//cdn.example.com/bg.png)}@import "theme.css";\nbody { color: red; }\n');
+        fs.writeFileSync(themeFp, ':root { --c: #111111; }\n');
+        fs.writeFileSync(ignoredCssFp, ':root { --x: 1; }\n');
+        fs.writeFileSync(afterTsFp, 'export const AFTER = 1;\n');
+        fs.writeFileSync(cfgFp, 'export const cfg = 1;\n');
+        const h0 = computeSourceCodeHashForStills(proj, 'src/index.tsx', entryFp);
+        fs.writeFileSync(ignoredCssFp, ':root { --x: 2; }\n');
+        const hIgnored = computeSourceCodeHashForStills(proj, 'src/index.tsx', entryFp);
+        fs.writeFileSync(themeFp, ':root { --c: #222222; }\n');
+        const hTheme = computeSourceCodeHashForStills(proj, 'src/index.tsx', entryFp);
+        fs.writeFileSync(afterTsFp, 'export const AFTER = 2;\n');
+        const hAfter = computeSourceCodeHashForStills(proj, 'src/index.tsx', entryFp);
+        fs.writeFileSync(cfgFp, 'export const cfg = 2;\n');
+        const hCfg = computeSourceCodeHashForStills(proj, 'src/index.tsx', entryFp);
+        let missingThrew = false;
+        try {
+          parsePropsInputForStills(path.join(tmpRoot, 'missing-props.json'));
+        } catch {
+          missingThrew = true;
+        }
+        const propsOk = parsePropsInputForStills('{"a":1}').a === 1 && missingThrew;
+        const extDataFp = path.join(extDir, 'extData.json');
+        const extAbs = path.join(extDir, 'OutsideEntry.tsx');
+        fs.writeFileSync(extDataFp, '{"c":"red"}\n');
+        fs.writeFileSync(extAbs, "import data from './extData.json';\nexport const Ext = () => data.c;\n");
+        const extRel = '../ext/OutsideEntry.tsx';
+        const extH1 = computeSourceCodeHashForStills(proj, extRel, extAbs);
+        fs.writeFileSync(extDataFp, '{"c":"blue"}\n');
+        const extH2 = computeSourceCodeHashForStills(proj, extRel, extAbs);
+        fs.writeFileSync(extAbs, "import data from './extData.json';\nexport const Ext = () => data.c + '!';\n");
+        const extH3 = computeSourceCodeHashForStills(proj, extRel, extAbs);
+        const extResolvedOk = path.resolve(proj, extAbs) === path.resolve(extAbs) && extH1 !== extH2 && extH2 !== extH3;
+        // Audit regressions: Adam7 interlaced PNG rejection, UTF-8 BOM project_choices.json loading, and credit start boundary HUD parity
+        const bomChoiceProj = path.join(tmpRoot, 'bom_choice_proj');
+        fs.mkdirSync(bomChoiceProj, { recursive: true });
+        fs.writeFileSync(
+          path.join(bomChoiceProj, 'project_choices.json'),
+          Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('{"revision":3,"current":{"variant":"E","showCredit":true}}\n', 'utf8')])
+        );
+        const bomLoadedChoices = loadSavedChoicesForStills(bomChoiceProj);
+        const bomChoicesOk = bomLoadedChoices?.revision === 3 && bomLoadedChoices?.current?.variant === 'E';
+
+        const pAdam7 = path.join(tmpRoot, 'adam7.png');
+        const adamIhdr = Buffer.alloc(13);
+        adamIhdr.writeUInt32BE(8, 0);
+        adamIhdr.writeUInt32BE(8, 4);
+        adamIhdr[8] = 8;
+        adamIhdr[9] = 2;
+        adamIhdr[12] = 1;
+        const passDims = [[1, 1], [1, 1], [2, 1], [2, 2], [4, 2], [4, 4], [8, 4]];
+        const adamRows = passDims.map(([pw, ph]) => Buffer.alloc(ph * (1 + pw * 3)));
+        fs.writeFileSync(
+          pAdam7,
+          Buffer.concat([PNG_SIG, makeChunk('IHDR', adamIhdr), makeChunk('IDAT', zlib.deflateSync(Buffer.concat(adamRows))), makeChunk('IEND', Buffer.alloc(0))])
+        );
+        let adam7Rejected = false;
+        try {
+          decodePngRgb(pAdam7);
+        } catch {
+          adam7Rejected = true;
+        }
+
+        const hudScenes = [{ id: 'act-1', startSec: 0, endSec: 4 }, { id: 'act-2', startSec: 4, endSec: 8 }];
+        const hudCreditStart = formatFrameHudBadge(240, 30, hudScenes, 'R0', { showCredit: true, creditDurationSec: 3.5, contentDurationSec: 8 });
+        const hudNoCreditEnd = formatFrameHudBadge(240, 30, hudScenes, 'R0', { showCredit: false, creditDurationSec: 3.5, contentDurationSec: 8 });
+        const hudBoundaryOk =
+          hudCreditStart.sceneId === 'credit' &&
+          hudCreditStart.badge === 'CREDIT 00:08.0 R0' &&
+          hudNoCreditEnd.sceneId === 'act-2' &&
+          hudNoCreditEnd.badge === 'S2 00:08.0 R0';
+
+        const slTs = "export type VariantId = 'A' | 'B'\nexport const FPS = 60\nexport const WIDTH = 1080\nexport const HEIGHT = 1920\nexport const SCENES = [{ id: 's1', startSec: 0, endSec: 4 }]\n";
+        fs.mkdirSync(path.join(proj, 'src', 'data'), { recursive: true });
+        const slTlPath = path.join(proj, 'src', 'data', 'sl_timeline.ts');
+        fs.writeFileSync(slTlPath, slTs, 'utf8');
+        const slMod = runTimelineModuleInVm(slTlPath, proj);
+        const slOk = slMod.FPS === 60 && slMod.WIDTH === 1080 && Array.isArray(slMod.SCENES) && slMod.SCENES.length === 1;
+        const pSmallPng = path.join(tmpRoot, 'tiny_solid.png');
+        encodePngRgb(Buffer.alloc(32 * 32 * 3, 0), 32, 32, pSmallPng);
+        const smallPngInfo = checkPngDiskFileAndDims(pSmallPng);
+        const smallPngOk = fs.statSync(pSmallPng).size < 1024 && Boolean(smallPngInfo && smallPngInfo.dims.w === 32 && smallPngInfo.dims.h === 32);
+        let rangeErrsOk = parseOnlyRangeFrames(null, 30) === null && parseOnlyRangeFrames(undefined, 30) === null;
+        const parsedEmptyRangeCli = parseCliArgs(['--only-range=']);
+        for (const badR of ['', '   ', '5', '1-2-3', true, parsedEmptyRangeCli.flags['only-range']]) {
+          let threw = false;
+          try { parseOnlyRangeFrames(badR, 30); } catch { threw = true; }
+          if (!threw) rangeErrsOk = false;
+        }
+        let orderErrsOk = true;
+        for (const badO of ['10', '10,abc', '-1,5', true]) {
+          let threw = false;
+          try { parseCheckOrderFlag(badO); } catch { threw = true; }
+          if (!threw) orderErrsOk = false;
+        }
+        const goodOrder = parseCheckOrderFlag('10, 42');
+        const glOk =
+          resolveGlBackendForStills({ gl: 'swangle' }, {}, 'win32') === 'swangle' &&
+          resolveGlBackendForStills({ gl: 'auto' }, {}, 'win32') === null &&
+          resolveGlBackendForStills({}, { REMOTION_GL: 'swiftshader' }, 'win32') === 'swiftshader' &&
+          resolveGlBackendForStills({}, {}, 'win32') === 'angle' &&
+          resolveGlBackendForStills({}, {}, 'linux') === null;
+
+        const glExpectedBase = {
+          compId: 'MainComposition', width: 144, height: 256, fps: 30, durationInFrames: 240,
+          frame: 10, propsHash: 'p1', mediaAssetHash: 'm1', sourceCodeHash: 's1', hudBadge: null,
+          glBackend: 'swangle',
+        };
+        const glRangeOutside = parseOnlyRangeFrames('2-5', 30);
+        const glChangedStill = evaluateStillCacheDecision({
+          existsOnDisk: true,
+          diskDims: { w: 144, h: 256 },
+          expected: glExpectedBase,
+          cacheEntry: { ...glExpectedBase, glBackend: 'angle' },
+          onlyRange: glRangeOutside,
+        });
+        const glMissingLegacy = evaluateStillCacheDecision({
+          existsOnDisk: true,
+          diskDims: { w: 144, h: 256 },
+          expected: glExpectedBase,
+          cacheEntry: { ...glExpectedBase, glBackend: undefined },
+          onlyRange: glRangeOutside,
+        });
+        const glSameMatch = evaluateStillCacheDecision({
+          existsOnDisk: true,
+          diskDims: { w: 144, h: 256 },
+          expected: glExpectedBase,
+          cacheEntry: { ...glExpectedBase, glBackend: 'swangle' },
+          onlyRange: glRangeOutside,
+        });
+        const glDerivedExpected = {
+          compId: 'MainComposition', width: 128, height: 72, fps: 30, durationInFrames: 240,
+          frames: [10], choiceRev: 'R0', propsHash: 'p1', publicAssetHash: 'm1', mediaAssetHash: 'm1',
+          sourceCodeHash: 's1', glBackend: 'swangle',
+        };
+        const glChangedDerived = evaluateDerivedCacheDecision({
+          existsOnDisk: true,
+          diskDims: { w: 128, h: 72 },
+          expected: glDerivedExpected,
+          cacheEntry: { ...glDerivedExpected, glBackend: 'angle' },
+          onlyRange: glRangeOutside,
+          relevantFrames: glDerivedExpected.frames,
+        });
+        const glCacheInvalidationOk =
+          glChangedStill.hit === false && glChangedStill.reason === 'gl-backend-changed' &&
+          glMissingLegacy.hit === false && glMissingLegacy.reason === 'gl-backend-changed' &&
+          glSameMatch.hit === true &&
+          glChangedDerived.hit === false && glChangedDerived.reason === 'gl-backend-changed';
+
+        const ocFallback = evaluateOrderCheckOutcome({ usedFallback: true, fallbackReason: 'internals missing', maxChannelDiff: 0, tol: 2 });
+        const ocFail = evaluateOrderCheckOutcome({ usedFallback: false, maxChannelDiff: 5, tol: 2 });
+        const ocPass = evaluateOrderCheckOutcome({ usedFallback: false, maxChannelDiff: 0, tol: 2 });
+        const orderOutcomeOk =
+          ocFallback.pass === false && ocFallback.verified === false && ocFallback.status === 'unverified' &&
+          ocFail.pass === false && ocFail.verified === true && ocFail.status === 'failed' &&
+          ocPass.pass === true && ocPass.verified === true && ocPass.status === 'pass';
+
+        let sameOrderThrew = false;
+        try { parseCheckOrderFlag('10,10'); } catch { sameOrderThrew = true; }
+        if (!sameOrderThrew) orderErrsOk = false;
+        const oobOrderCheck = resolveOrderCheckFrames({ warmFrame: 90, targetFrame: 100, label: 'CLI(90->100)' }, 90);
+        const validOrderCheck = resolveOrderCheckFrames({ warmFrame: 7, targetFrame: 30, label: 'CLI(7->30)' }, 90);
+        const orderRangeGuardOk =
+          oobOrderCheck.ok === false &&
+          oobOrderCheck.verified === false &&
+          oobOrderCheck.status === 'failed' &&
+          oobOrderCheck.requestedWarmFrame === 90 &&
+          oobOrderCheck.requestedTargetFrame === 100 &&
+          oobOrderCheck.maxFrame === 89 &&
+          validOrderCheck.ok === true &&
+          validOrderCheck.warmFrame === 7 &&
+          validOrderCheck.targetFrame === 30;
+
+        const staleReportPath = path.join(tmpRoot, 'stale_report_out', 'qa_stills_report.json');
+        persistQaStillsReport(staleReportPath, { version: resolveRuntimePluginVersion(), pass: true, status: 'pass', compId: 'MainComposition', targets: [] });
+        const staleShaBefore = computeFileSha256(staleReportPath);
+        persistQaStillsReport(staleReportPath, { version: resolveRuntimePluginVersion(), pass: false, status: 'failed', error: 'simulated failure', compId: 'MainComposition', targets: [] });
+        const staleShaAfter = computeFileSha256(staleReportPath);
+        const staleParsed = JSON.parse(fs.readFileSync(staleReportPath, 'utf8'));
+        const staleReportOverwrittenOk =
+          staleParsed.pass === false &&
+          staleParsed.status === 'failed' &&
+          staleParsed.error === 'simulated failure' &&
+          staleShaAfter !== staleShaBefore;
+
+        const badFramesOk = [',,', ',', 'f6,', ',f6', '', '   ', true, 's', '.s', '-1', '00:60', '01:60.5', '00:99'].every((badF) => {
+          try { parseQuickFramesFlag(badF, 30, 90); return false; } catch { return true; }
+        });
+        const valid59MmSs = parseQuickFramesFlag('00:59.5,01:00', 30, 3600);
+        const oobQuickFrames = parseQuickFramesFlag('f90,f100', 30, 90);
+        const quickFramesTraceOk =
+          badFramesOk &&
+          valid59MmSs.length === 2 &&
+          valid59MmSs[0].requestedFrame === Math.round(59.5 * 30) &&
+          valid59MmSs[1].requestedFrame === 1800 &&
+          oobQuickFrames.length === 2 &&
+          oobQuickFrames[0].requestedFrame === 90 &&
+          oobQuickFrames[0].frame === 89 &&
+          oobQuickFrames[0].clamped === true &&
+          oobQuickFrames[1].requestedFrame === 100 &&
+          oobQuickFrames[1].frame === 89 &&
+          oobQuickFrames[1].clamped === true;
+
+        // #01 nested dist/build/out in public/ and src/
+        const nestedPubDir = path.join(proj, 'public', 'art', 'dist');
+        const nestedSrcBuildDir = path.join(proj, 'src', 'build');
+        fs.mkdirSync(nestedPubDir, { recursive: true });
+        fs.mkdirSync(nestedSrcBuildDir, { recursive: true });
+        fs.writeFileSync(path.join(nestedPubDir, 'cover.bin'), 'v1-red', 'utf8');
+        fs.writeFileSync(path.join(nestedSrcBuildDir, 'palette.ts'), 'export const PAL = "red";\n', 'utf8');
+        fs.writeFileSync(path.join(proj, 'src', 'use_build.ts'), 'export { PAL } from "./build/palette";\n', 'utf8');
+        const pubHashV1 = computeDirHash(path.join(proj, 'public'));
+        const srcHashV1 = computeSourceCodeHashForStills(proj, 'src/use_build.ts', path.join(proj, 'src', 'use_build.ts'));
+        fs.writeFileSync(path.join(nestedPubDir, 'cover.bin'), 'v2-blue', 'utf8');
+        fs.writeFileSync(path.join(nestedSrcBuildDir, 'palette.ts'), 'export const PAL = "blue";\n', 'utf8');
+        const pubHashV2 = computeDirHash(path.join(proj, 'public'));
+        const srcHashV2 = computeSourceCodeHashForStills(proj, 'src/use_build.ts', path.join(proj, 'src', 'use_build.ts'));
+        const nestedDirsHashOk = pubHashV1 !== pubHashV2 && srcHashV1 !== srcHashV2;
+
+        // #03 strict mode rejects legacy/permissive/errored cache entries
+        const strictExpected = { ...glExpectedBase, glBackend: 'angle', allowBrowserErrors: false };
+        const permissiveHit = evaluateStillCacheDecision({
+          existsOnDisk: true,
+          diskDims: { w: 144, h: 256 },
+          expected: strictExpected,
+          cacheEntry: { ...strictExpected, allowBrowserErrors: true, browserErrorCount: 0 },
+          onlyRange: glRangeOutside,
+        });
+        const erroredHit = evaluateStillCacheDecision({
+          existsOnDisk: true,
+          diskDims: { w: 144, h: 256 },
+          expected: strictExpected,
+          cacheEntry: { ...strictExpected, allowBrowserErrors: false, browserErrorCount: 2 },
+          onlyRange: glRangeOutside,
+        });
+        const legacyNoPolicyHit = evaluateStillCacheDecision({
+          existsOnDisk: true,
+          diskDims: { w: 144, h: 256 },
+          expected: strictExpected,
+          cacheEntry: { ...glExpectedBase, glBackend: 'angle' },
+          onlyRange: glRangeOutside,
+        });
+        const strictCleanHit = evaluateStillCacheDecision({
+          existsOnDisk: true,
+          diskDims: { w: 144, h: 256 },
+          expected: strictExpected,
+          cacheEntry: { ...strictExpected, browserErrorCount: 0 },
+          onlyRange: glRangeOutside,
+        });
+        const permissiveReuseOk = evaluateStillCacheDecision({
+          existsOnDisk: true,
+          diskDims: { w: 144, h: 256 },
+          expected: { ...strictExpected, allowBrowserErrors: true },
+          cacheEntry: { ...strictExpected, allowBrowserErrors: true, browserErrorCount: 1 },
+          onlyRange: glRangeOutside,
+        });
+        const strictPolicyCacheOk =
+          permissiveHit.hit === false && permissiveHit.reason === 'browser-error-policy-mismatch' &&
+          erroredHit.hit === false && erroredHit.reason === 'browser-error-policy-mismatch' &&
+          legacyNoPolicyHit.hit === false && legacyNoPolicyHit.reason === 'browser-error-policy-mismatch' &&
+          strictCleanHit.hit === true &&
+          permissiveReuseOk.hit === true;
+
+        // #09 grid output path collision detection
+        const colOutDir = path.join(tmpRoot, 'grid_col_out');
+        const colReserved = collectReservedStillOutputPaths({
+          outDir: colOutDir,
+          activeTargets: [
+            { name: '01_open.png', safeZone: true, crops: [{ suffix: 'head', x: 0, y: 0, w: 10, h: 10 }] },
+          ],
+          strips: [{ name: 'motion_strip.png' }],
+          uniqueCuts: [1.5],
+          compareGroups: [{ name: 'compare_grid.png', items: ['01_open.png'] }],
+          qaReportPath: path.join(colOutDir, 'qa_stills_report.json'),
+          cacheManifestPath: path.join(colOutDir, 'qa_stills_cache.json'),
+        });
+        const colCompareGroups = [
+          { name: 'compare_grid.png', items: ['01_open.png'] },
+          { name: '01_open.png', items: ['motion_strip.png'] },
+        ];
+        const colGrpReserved = collectReservedStillOutputPaths({
+          outDir: colOutDir,
+          activeTargets: [
+            { name: '01_open.png', safeZone: true, crops: [{ suffix: 'head', x: 0, y: 0, w: 10, h: 10 }] },
+          ],
+          strips: [{ name: 'motion_strip.png' }],
+          uniqueCuts: [1.5],
+          compareGroups: colCompareGroups.filter((_, idx) => idx !== 0),
+          qaReportPath: path.join(colOutDir, 'qa_stills_report.json'),
+          cacheManifestPath: path.join(colOutDir, 'qa_stills_cache.json'),
+        });
+        colGrpReserved.push({ path: path.join(colOutDir, 'main_grid.png'), kind: 'grid-out', label: 'main_grid.png' });
+        const collisionOk =
+          detectGridOutputCollision({ gridOutputPath: path.join(colOutDir, '01_open.png'), reservedOutputs: colReserved }).collided === true &&
+          detectGridOutputCollision({ gridOutputPath: path.join(colOutDir, '01_open__safezone.png'), reservedOutputs: colReserved }).collided === true &&
+          detectGridOutputCollision({ gridOutputPath: path.join(colOutDir, '01_open__head.png'), reservedOutputs: colReserved }).collided === true &&
+          detectGridOutputCollision({ gridOutputPath: path.join(colOutDir, 'motion_strip.png'), reservedOutputs: colReserved }).collided === true &&
+          detectGridOutputCollision({ gridOutputPath: path.join(colOutDir, 'cut_pair_1_1.5s.png'), reservedOutputs: colReserved }).collided === true &&
+          detectGridOutputCollision({ gridOutputPath: path.join(colOutDir, 'compare_grid.png'), reservedOutputs: colReserved }).collided === true &&
+          detectGridOutputCollision({ gridOutputPath: path.join(colOutDir, 'qa_stills_report.json'), reservedOutputs: colReserved }).collided === true &&
+          detectGridOutputCollision({ gridOutputPath: path.join(colOutDir, 'qa_stills_cache.json'), reservedOutputs: colReserved }).collided === true &&
+          detectGridOutputCollision({ gridOutputPath: path.join(colOutDir, 'unique_sheet.png'), reservedOutputs: colReserved }).collided === false &&
+          detectGridOutputCollision({ gridOutputPath: path.join(colOutDir, colCompareGroups[0].name), reservedOutputs: colGrpReserved }).collided === false &&
+          detectGridOutputCollision({ gridOutputPath: path.join(colOutDir, colCompareGroups[1].name), reservedOutputs: colGrpReserved }).collided === true &&
+          detectGridOutputCollision({ gridOutputPath: path.join(colOutDir, 'main_grid.png'), reservedOutputs: colGrpReserved }).collided === true;
+
+        // Compatibility boundary: COMPARE_GROUPS / MOTION_CHECKS count toward checked items even with empty TARGETS
+        const checkedItemsOk =
+          computeCheckedItemsCount({}) === 0 &&
+          computeCheckedItemsCount({ compareGroups: [{ name: 'g.png' }] }) === 1 &&
+          computeCheckedItemsCount({ motionChecks: [{ label: 'm' }] }) === 1;
+
+        const badBoolParsed = parseCliArgs(['--show-credit=flase', '--stamp-hud=garbage', '--safe-zone=true']);
+        const badSpaceBoolParsed = parseCliArgs(['--stamp-hud', 'flase']);
+        const selfTestPngParsed = parseCliArgs(['--self-test', 'sample.png']);
+        let badCutEmptyThrew = false;
+        try {
+          parseCutPairsFlag('');
+        } catch {
+          badCutEmptyThrew = true;
+        }
+        let badCutGarbageThrew = false;
+        try {
+          parseCutPairsFlag('1.5,garbage');
+        } catch {
+          badCutGarbageThrew = true;
+        }
+        const goodCutAuto = parseCutPairsFlag('auto');
+        const goodCutList = parseCutPairsFlag('1.5, 3.2');
+        const strayCwd = path.join(tmpRoot, 'stills_cli_cwd');
+        fs.mkdirSync(strayCwd, { recursive: true });
+        const selfTestBadSub = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--self-test=flase'], { cwd: strayCwd, encoding: 'utf8' });
+        const helpBadBoolSub = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--help', '--stamp-hud=flase'], { cwd: strayCwd, encoding: 'utf8' });
+        const emptyOutDirSub = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--out-dir=', '--gl', 'bogus'], { cwd: strayCwd, encoding: 'utf8' });
+        const emptyCompOut = path.join(tmpRoot, 'empty_comp_out');
+        const emptyCompSub = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--out-dir', emptyCompOut, '--comp='], { cwd: strayCwd, encoding: 'utf8' });
+        let corruptChoiceRejected = false;
+        const badChoiceProj = path.join(tmpRoot, 'bad_choice_proj');
+        fs.mkdirSync(badChoiceProj, { recursive: true });
+        fs.writeFileSync(path.join(badChoiceProj, 'project_choices.json'), '{bad json', 'utf8');
+        try {
+          loadSavedChoicesForStills(badChoiceProj);
+        } catch {
+          corruptChoiceRejected = true;
+        }
+        let nullChoiceRejected = false;
+        fs.writeFileSync(path.join(badChoiceProj, 'project_choices.json'), 'null', 'utf8');
+        try {
+          loadSavedChoicesForStills(badChoiceProj);
+        } catch {
+          nullChoiceRejected = true;
+        }
+        const badBoolStillsOk =
+          badBoolParsed.invalidBoolFlags.length === 2 &&
+          badBoolParsed.flags['show-credit'] === false &&
+          badBoolParsed.flags['stamp-hud'] === false &&
+          badBoolParsed.flags['safe-zone'] === true &&
+          badSpaceBoolParsed.invalidBoolFlags.length > 0 &&
+          selfTestPngParsed.invalidBoolFlags.length === 0 &&
+          badCutEmptyThrew &&
+          badCutGarbageThrew &&
+          goodCutAuto === 'auto' &&
+          JSON.stringify(goodCutList) === JSON.stringify([1.5, 3.2]) &&
+          selfTestBadSub.status !== 0 &&
+          !fs.existsSync(path.join(strayCwd, 'qa_stills', 'qa_stills_report.json')) &&
+          emptyOutDirSub.status !== 0 &&
+          !fs.existsSync(path.join(strayCwd, 'qa_stills_report.json')) &&
+          emptyCompSub.status !== 0 &&
+          fs.existsSync(path.join(emptyCompOut, 'qa_stills_report.json')) &&
+          JSON.parse(fs.readFileSync(path.join(emptyCompOut, 'qa_stills_report.json'), 'utf8')).pass === false &&
+          corruptChoiceRejected &&
+          nullChoiceRejected &&
+          helpBadBoolSub.status !== 0;
+
+        // #02 compact imports & dotted extensionless module resolution
+        const compactImpProj = path.join(tmpRoot, 'compact_imp_proj');
+        fs.mkdirSync(path.join(compactImpProj, 'src', 'styles'), { recursive: true });
+        fs.writeFileSync(path.join(compactImpProj, 'src', 'tools.core.ts'), 'export const CORE = 1;\n', 'utf8');
+        fs.writeFileSync(path.join(compactImpProj, 'src', 'ns.mod.ts'), 'export const N = 2;\n', 'utf8');
+        fs.writeFileSync(path.join(compactImpProj, 'src', 'side.js'), 'globalThis.__side = 1;\n', 'utf8');
+        fs.writeFileSync(path.join(compactImpProj, 'src', 'reexp.ts'), 'export const R = 3;\n', 'utf8');
+        fs.writeFileSync(path.join(compactImpProj, 'src', 'star.ts'), 'export const S = 4;\n', 'utf8');
+        fs.writeFileSync(path.join(compactImpProj, 'src', 'meta.json'), '{"v":1}\n', 'utf8');
+        fs.writeFileSync(path.join(compactImpProj, 'src', 'styles', 'tokens.css'), ':root{--a:1;}\n', 'utf8');
+        fs.writeFileSync(path.join(compactImpProj, 'src', 'styles', 'main.css'), '@import"tokens.css";\n', 'utf8');
+        const compactEntryAbs = path.join(compactImpProj, 'src', 'index.ts');
+        fs.writeFileSync(
+          compactEntryAbs,
+          [
+            "import{CORE}from'./tools.core';",
+            "import*as NS from'./ns.mod';",
+            "import'./side.js';",
+            "export{R}from'./reexp';",
+            "export*from'./star';",
+            "import'./styles/main.css';",
+            "const m=import('./meta.json');",
+            "// import './should_ignore.ts';",
+            "const s=\"import'./should_ignore2.ts'\";",
+            "export const OUT=[CORE,NS.N,m,s];",
+          ].join('\n') + '\n',
+          'utf8'
+        );
+        const hCompactBefore = computeSourceCodeHashForStills(compactImpProj, 'src/index.ts', compactEntryAbs);
+        fs.writeFileSync(path.join(compactImpProj, 'src', 'tools.core.ts'), 'export const CORE = 99;\n', 'utf8');
+        const hCompactCoreEdit = computeSourceCodeHashForStills(compactImpProj, 'src/index.ts', compactEntryAbs);
+        fs.writeFileSync(path.join(compactImpProj, 'src', 'side.js'), 'globalThis.__side = 2;\n', 'utf8');
+        const hCompactSideEdit = computeSourceCodeHashForStills(compactImpProj, 'src/index.ts', compactEntryAbs);
+        fs.writeFileSync(path.join(compactImpProj, 'src', 'styles', 'tokens.css'), ':root{--a:2;}\n', 'utf8');
+        const hCompactCssEdit = computeSourceCodeHashForStills(compactImpProj, 'src/index.ts', compactEntryAbs);
+        const compactImportsOk =
+          hCompactBefore !== hCompactCoreEdit &&
+          hCompactCoreEdit !== hCompactSideEdit &&
+          hCompactSideEdit !== hCompactCssEdit;
+
+        // #09 propsHash accounts for both resolved composition.props and raw inputProps
+        const pairEmpty = computePropsPairHash({ width: 1280 }, undefined);
+        const pairColor = computePropsPairHash({ width: 1280 }, { color: 'blue' });
+        const pairOrderA = computePropsPairHash({ a: 1, b: 2 }, { x: 1, y: 2 });
+        const pairOrderB = computePropsPairHash({ b: 2, a: 1 }, { y: 2, x: 1 });
+        const rawInputPropsHashOk = pairEmpty !== pairColor && pairOrderA === pairOrderB;
+
+        // #10 COMPARE_GROUPS provenance checks reject stale disk files skipped by --frames
+        const cmpProvDir = path.join(tmpRoot, 'cmp_prov_dir');
+        fs.mkdirSync(cmpProvDir, { recursive: true });
+        const pCmpA = path.join(cmpProvDir, '01_a.png');
+        const pCmpB = path.join(cmpProvDir, '01_b.png');
+        encodePngRgb(mkBuf(20, 40, 60), 64, 36, pCmpA);
+        encodePngRgb(mkBuf(30, 50, 70), 64, 36, pCmpB);
+        let staleCompareRejected = false;
+        try {
+          validateCompareGroupInputs({ grp: { name: 'cmp.png', items: ['01_a.png', '01_b.png'] }, outDir: cmpProvDir, verifiedOutputs: new Map() });
+        } catch {
+          staleCompareRejected = true;
+        }
+        const validVerifiedMap = new Map([
+          [normFsKeyStills(pCmpA), { path: pCmpA, sha256: computeFileSha256(pCmpA), sourceKind: 'target:updated' }],
+          [normFsKeyStills(pCmpB), { path: pCmpB, sha256: computeFileSha256(pCmpB), sourceKind: 'target:updated' }],
+        ]);
+        const validCompareAccepted = validateCompareGroupInputs({
+          grp: { name: 'cmp.png', items: ['01_a.png', '01_b.png'] },
+          outDir: cmpProvDir,
+          verifiedOutputs: validVerifiedMap,
+        }).length === 2;
+        encodePngRgb(mkBuf(90, 90, 90), 64, 36, pCmpB);
+        let tamperedCompareRejected = false;
+        try {
+          validateCompareGroupInputs({ grp: { name: 'cmp.png', items: ['01_a.png', '01_b.png'] }, outDir: cmpProvDir, verifiedOutputs: validVerifiedMap });
+        } catch {
+          tamperedCompareRejected = true;
+        }
+        const compareProvenanceOk = staleCompareRejected && validCompareAccepted && tamperedCompareRejected;
+
+        // #11 --grid-out sharing __tmp_* filename survives isolated temp cleanup & passes integrity check
+        const gridShieldOut = path.join(tmpRoot, 'grid_shield_out');
+        fs.mkdirSync(gridShieldOut, { recursive: true });
+        const isoTmpSub = fs.mkdtempSync(path.join(gridShieldOut, '.qa_stills_tmp_'));
+        const tmpShadowFile = path.join(isoTmpSub, 'cut_0_0.png');
+        const realGridOutPath = path.join(gridShieldOut, '__tmp_cut_0_0.png');
+        encodePngRgb(mkBuf(10, 20, 30), 64, 36, tmpShadowFile);
+        encodePngRgb(mkBuf(50, 80, 110), 128, 72, realGridOutPath);
+        const gridMetaMock = { outputPath: realGridOutPath, generated: true, sha256: computeFileSha256(realGridOutPath) };
+        fs.rmSync(isoTmpSub, { recursive: true, force: true });
+        verifyDeliveredPngOutputsIntact({ outDir: gridShieldOut, gridOutputMeta: gridMetaMock, reportCompareGroups: [] });
+        let missingGridCaught = false;
+        fs.unlinkSync(realGridOutPath);
+        try {
+          verifyDeliveredPngOutputsIntact({ outDir: gridShieldOut, gridOutputMeta: gridMetaMock, reportCompareGroups: [] });
+        } catch {
+          missingGridCaught = true;
+        }
+        const gridTempIsolationOk = !fs.existsSync(isoTmpSub) && missingGridCaught;
+
+        // #12 CLI rejects --cut-pairs garbage & --props= before bundling
+        const emptyPropsOut = path.join(tmpRoot, 'empty_props_out');
+        const emptyPropsSub = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--out-dir', emptyPropsOut, '--props='], { cwd: strayCwd, encoding: 'utf8' });
+        const badCutOut = path.join(tmpRoot, 'bad_cut_out');
+        const badCutSpaceSub = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--out-dir', badCutOut, '--cut-pairs', 'garbage'], { cwd: strayCwd, encoding: 'utf8' });
+        const extraCliHardeningOk = emptyPropsSub.status !== 0 && badCutSpaceSub.status !== 0;
+
+        // #29 Unstamped thumbnail & diagnostic fields survive HUD cache hits without false motion
+        const hudBlackPng = path.join(tmpRoot, 'hud_motion_cache.png');
+        const hudBlackBuf = Buffer.alloc(128 * 72 * 3, 0);
+        const hudAuditRes = inspectUnstampedLumaAndStampHud({
+          img: { w: 128, h: 72, rgb: hudBlackBuf },
+          item: { name: 'hud_motion_cache.png', allowBlank: false },
+          hudBadge: 'S1 00:00.0 R0',
+          stampHud: true,
+          outPath: hudBlackPng,
+        });
+        const stampedDisk = decodePngRgb(hudBlackPng);
+        const stampedResizedThumb = resizeRgbBilinear(stampedDisk.rgb, stampedDisk.w, stampedDisk.h, STILLS_THUMB_W, STILLS_THUMB_H);
+        const encodedThumbB64 = encodeUnstampedThumbB64(hudAuditRes.thumb);
+        const decodedThumb = decodeUnstampedThumbB64(encodedThumbB64);
+        const hudBaseExpected = {
+          compId: 'MainComposition',
+          width: 128,
+          height: 72,
+          fps: 30,
+          durationInFrames: 240,
+          frame: 10,
+          propsHash: 'p1',
+          mediaAssetHash: 'm1',
+          sourceCodeHash: 's1',
+          glBackend: 'angle',
+          allowBrowserErrors: false,
+          hudBadge: 'S1 00:00.0 R0',
+        };
+        const hudLegacyMiss = evaluateStillCacheDecision({
+          existsOnDisk: true,
+          diskDims: { w: 128, h: 72 },
+          expected: hudBaseExpected,
+          cacheEntry: { ...hudBaseExpected, browserErrorCount: 0 },
+          onlyRange: glRangeOutside,
+          requireUnstampedDiagnostics: true,
+        });
+        const hudValidHit = evaluateStillCacheDecision({
+          existsOnDisk: true,
+          diskDims: { w: 128, h: 72 },
+          expected: hudBaseExpected,
+          cacheEntry: {
+            ...hudBaseExpected,
+            browserErrorCount: 0,
+            unstampedThumbB64: encodedThumbB64,
+            meanLuma: 0,
+            clipWhitePct: 0,
+            blankDeadFrame: true,
+            overexposed: false,
+          },
+          onlyRange: glRangeOutside,
+          requireUnstampedDiagnostics: true,
+        });
+        const hudUnstampedCacheOk =
+          Boolean(decodedThumb) &&
+          meanRgbDiff(decodedThumb, hudAuditRes.thumb) === 0 &&
+          meanRgbDiff(stampedResizedThumb, hudAuditRes.thumb) > 0 &&
+          hudLegacyMiss.hit === false &&
+          hudLegacyMiss.reason === 'missing-unstamped-cache-diagnostics' &&
+          hudValidHit.hit === true;
+
+        // #8, #9, #21, N8, N9, N15 regressions
+        const pngHardBase = path.join(tmpRoot, 'png_hard_base.png');
+        encodePngRgb(mkBuf(40, 80, 120), 8, 8, pngHardBase);
+        const pngBaseBytes = fs.readFileSync(pngHardBase);
+        // #21: missing IEND, zeroed CRC, and invalid filter type 99
+        const pngNoIend = path.join(tmpRoot, 'png_no_iend.png');
+        fs.writeFileSync(pngNoIend, pngBaseBytes.subarray(0, pngBaseBytes.length - 12));
+        const pngBadCrc = path.join(tmpRoot, 'png_bad_crc.png');
+        const badCrcBuf = Buffer.from(pngBaseBytes);
+        badCrcBuf.writeUInt32BE(0, 8 + 4 + 4 + 13); // zero out IHDR CRC32
+        fs.writeFileSync(pngBadCrc, badCrcBuf);
+        const pngBadFilter = path.join(tmpRoot, 'png_bad_filter.png');
+        const mkRawChunk = (type, payload) => {
+          const tBuf = Buffer.from(type, 'ascii');
+          const lenBuf = Buffer.alloc(4);
+          lenBuf.writeUInt32BE(payload.length, 0);
+          const crcBuf = Buffer.alloc(4);
+          crcBuf.writeUInt32BE(crc32(Buffer.concat([tBuf, payload])), 0);
+          return Buffer.concat([lenBuf, tBuf, payload, crcBuf]);
+        };
+        const ihdr2 = Buffer.alloc(13);
+        ihdr2.writeUInt32BE(2, 0);
+        ihdr2.writeUInt32BE(2, 4);
+        ihdr2[8] = 8;
+        ihdr2[9] = 2;
+        const badScanlines = Buffer.from([99, 10, 20, 30, 40, 50, 60, 0, 10, 20, 30, 40, 50, 60]);
+        fs.writeFileSync(
+          pngBadFilter,
+          Buffer.concat([PNG_SIG, mkRawChunk('IHDR', ihdr2), mkRawChunk('IDAT', zlib.deflateSync(badScanlines)), mkRawChunk('IEND', Buffer.alloc(0))])
+        );
+        const pngHardeningOk = [pngNoIend, pngBadCrc, pngBadFilter].every((badP) => {
+          try { decodePngRgb(badP); return false; } catch { return true; }
+        });
+
+        // #8: MOTION_CHECKS rejects unverified stale disk file, tampered file, and negative/mismatched diff
+        const mcDir = path.join(tmpRoot, 'mc_prov');
+        fs.mkdirSync(mcDir, { recursive: true });
+        const mcA = path.join(mcDir, 'a.png');
+        const mcB = path.join(mcDir, 'b.png');
+        encodePngRgb(mkBuf(10, 20, 30), 64, 36, mcA);
+        encodePngRgb(mkBuf(120, 140, 160), 64, 36, mcB);
+        let mcStaleBlocked = false;
+        try {
+          evaluateMotionCheckItem({ mc: { label: 'stale', a: 'a.png', b: 'b.png' }, outDir: mcDir, verifiedOutputs: new Map(), thumbCache: new Map() });
+        } catch { mcStaleBlocked = true; }
+        const mcVerMap = new Map([
+          [normFsKeyStills(mcA), { path: mcA, sha256: computeFileSha256(mcA), sourceKind: 'target:updated' }],
+          [normFsKeyStills(mcB), { path: mcB, sha256: computeFileSha256(mcB), sourceKind: 'target:updated' }],
+        ]);
+        const mcValidRes = evaluateMotionCheckItem({
+          mc: { label: 'ok', a: 'a.png', b: 'b.png', minDiff: 5 },
+          outDir: mcDir,
+          verifiedOutputs: mcVerMap,
+          thumbCache: new Map(),
+        });
+        let mcNegDiffBlocked = false;
+        try {
+          evaluateMotionCheckItem({
+            mc: { label: 'mismatch', a: 'a.png', b: 'b.png' },
+            outDir: mcDir,
+            verifiedOutputs: mcVerMap,
+            thumbCache: new Map([['a.png', Buffer.alloc(12)], ['b.png', Buffer.alloc(24)]]),
+          });
+        } catch { mcNegDiffBlocked = true; }
+        encodePngRgb(mkBuf(200, 200, 200), 64, 36, mcB);
+        let mcTamperBlocked = false;
+        try {
+          evaluateMotionCheckItem({ mc: { label: 'tamper', a: 'a.png', b: 'b.png' }, outDir: mcDir, verifiedOutputs: mcVerMap, thumbCache: new Map() });
+        } catch { mcTamperBlocked = true; }
+        const motionProvHardeningOk = mcStaleBlocked && mcValidRes.pass === true && mcNegDiffBlocked && mcTamperBlocked;
+
+        // #9: explicit --cut-pairs OOB throws while auto-mode OOB returns null
+        let explicitCutOobThrew = false;
+        try {
+          resolveCutPairFramesOrThrow({ cutSec: 99, fps: 30, durationInFrames: 60, isExplicit: true });
+        } catch { explicitCutOobThrew = true; }
+        const autoCutOobNull = resolveCutPairFramesOrThrow({ cutSec: 99, fps: 30, durationInFrames: 60, isExplicit: false }) === null;
+        const cutOobHardeningOk = explicitCutOobThrew && autoCutOobNull;
+
+        // N8, N9, N15: protected project dir block, unknown flag typo block, and --self-test flase block
+        const protStillsProj = path.join(tmpRoot, 'prot_stills_proj');
+        fs.mkdirSync(path.join(protStillsProj, 'src'), { recursive: true });
+        fs.writeFileSync(path.join(protStillsProj, 'package.json'), '{"name":"prot-stills","private":true}\n', 'utf8');
+        fs.writeFileSync(path.join(protStillsProj, 'src', 'index.ts'), 'export const KEEP = 1;\n', 'utf8');
+        const protOutDirSub = spawnSync(
+          process.execPath,
+          [fileURLToPath(import.meta.url), '--out-dir', path.join(protStillsProj, 'src')],
+          { cwd: protStillsProj, encoding: 'utf8' }
+        );
+        const protGridOutSub = spawnSync(
+          process.execPath,
+          [fileURLToPath(import.meta.url), '--out-dir', path.join(protStillsProj, 'qa_stills'), '--grid-out', path.join(protStillsProj, 'src', 'index.ts')],
+          { cwd: protStillsProj, encoding: 'utf8' }
+        );
+        const unknownFlagOut = path.join(tmpRoot, 'unknown_flag_out');
+        const unknownFlagSub = spawnSync(
+          process.execPath,
+          [fileURLToPath(import.meta.url), '--out-dir', unknownFlagOut, '--only-rang', '1-2'],
+          { cwd: strayCwd, encoding: 'utf8' }
+        );
+        const selfTestFlaseSub = spawnSync(
+          process.execPath,
+          [fileURLToPath(import.meta.url), '--self-test', 'flase'],
+          { cwd: strayCwd, encoding: 'utf8' }
+        );
+        const cliGuardsV3281Ok =
+          protOutDirSub.status !== 0 &&
+          !fs.existsSync(path.join(protStillsProj, 'src', 'qa_stills_report.json')) &&
+          fs.readFileSync(path.join(protStillsProj, 'src', 'index.ts'), 'utf8') === 'export const KEEP = 1;\n' &&
+          protGridOutSub.status !== 0 &&
+          fs.readFileSync(path.join(protStillsProj, 'src', 'index.ts'), 'utf8') === 'export const KEEP = 1;\n' &&
+          unknownFlagSub.status !== 0 &&
+          (unknownFlagSub.stderr || '').includes('--only-rang') &&
+          fs.existsSync(path.join(unknownFlagOut, 'qa_stills_report.json')) &&
+          JSON.parse(fs.readFileSync(path.join(unknownFlagOut, 'qa_stills_report.json'), 'utf8')).pass === false &&
+          selfTestFlaseSub.status !== 0 &&
+          !(selfTestFlaseSub.stdout || '').includes('QA_STILLS_SELF_TEST_OK=1');
+
+        return h0 === hIgnored && h0 !== hTheme && hTheme !== hAfter && hAfter !== hCfg && propsOk && extResolvedOk && bomChoicesOk && adam7Rejected && hudBoundaryOk && slOk && smallPngOk && rangeErrsOk && orderErrsOk && orderRangeGuardOk && quickFramesTraceOk && Boolean(goodOrder && goodOrder.warmFrame === 10 && goodOrder.targetFrame === 42) && glOk && glCacheInvalidationOk && orderOutcomeOk && staleReportOverwrittenOk && nestedDirsHashOk && strictPolicyCacheOk && collisionOk && checkedItemsOk && badBoolStillsOk && compactImportsOk && rawInputPropsHashOk && compareProvenanceOk && gridTempIsolationOk && extraCliHardeningOk && hudUnstampedCacheOk && pngHardeningOk && motionProvHardeningOk && cutOobHardeningOk && cliGuardsV3281Ok;
+      } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+      }
+    })();
+
+    const cropGeomCacheOk =
+      Boolean(cropDims1 && cropDims1.w === 40 && cropDims1.h === 80) &&
+      Boolean(cropDims2 && cropDims2.w === 100 && cropDims2.h === 80) &&
+      cropSha1 !== cropSha2 &&
+      sSha1 !== sSha2 &&
+      Boolean(cropMeta2.cropsMeta?.zoom?.w === 50 && sMeta2.cropsMeta?.zoom?.x === 120) &&
+      STILLS_PLUGIN_FALLBACK_VERSION === resolveRuntimePluginVersion() &&
+      stillsAuditFixesOk;
+
     const ok =
       creditHud.sceneId === 'credit' &&
       creditHud.badge === 'CREDIT 00:09.0 R1' &&
@@ -1882,8 +4092,11 @@ function runSelfTest() {
       quickFramesParsed[2].frame === 200 &&
       cliParsingOk &&
       preHudLumaOk &&
+      externalDepHashOk &&
       submodTimelineOk &&
       derivedCacheOk &&
+      derivedBackfillOk &&
+      cropGeomCacheOk &&
       hudAt28s.sceneId === 'act-1' &&
       hudAt28s.badge.startsWith('S1 00:02.8') &&
       fs.existsSync(pSz) &&
@@ -1927,16 +4140,60 @@ function runSelfTest() {
   return exitCode;
 }
 
+if (CLI_UNKNOWN_FLAGS.length > 0 && (CLI_FLAGS.help === true || CLI_FLAGS['self-test'] || CLI_FLAGS['check-env'])) {
+  console.error(`[FAIL] Unknown option(s): ${CLI_UNKNOWN_FLAGS.join(', ')}. Run with --help to view supported flags.`);
+  process.exit(1);
+}
+
+if (
+  (CLI_FLAGS.help === true && CLI_INVALID_BOOL_FLAGS.length > 0) ||
+  CLI_INVALID_BOOL_FLAGS.some((x) => x.flag === '--self-test' || x.flag === '--check-env' || x.flag === '--help')
+) {
+  const firstBad = CLI_INVALID_BOOL_FLAGS[0];
+  console.error(`[FAIL] Invalid boolean value '${firstBad.rawValue}' for ${firstBad.flag} (expected true|false|1|0|yes|no|on|off)`);
+  process.exit(1);
+}
+
 if (CLI_FLAGS.help === true) {
   console.log(
-    '用法: node qa-stills-template.mjs [--project <dir>] [--out-dir <dir>] [--comp MainComposition] [--props <jsonOrFile>] [--frames <sec|MM:SS|fFrame,...>] [--grid-out <sheet.png>] [--only-range <startSec-endSec>] [--cut-pairs [auto|sec1,sec2,...]] [--transition-mids] [--check-order <warm,target>] [--stamp-hud] [--safe-zone] [--show-credit [bool]] [--self-test]'
+    '用法: node qa-stills-template.mjs [--project <dir>] [--entry <file>] [--out-dir <dir>] [--comp MainComposition] [--props <jsonOrFile>] [--frames <sec|MM:SS|fFrame,...>] [--grid-out <sheet.png>] [--only-range <startSec-endSec>] [--cut-pairs [auto|sec1,sec2,...]] [--transition-mids] [--check-order <warm,target>] [--gl <angle|egl|swiftshader|swangle|vulkan|auto>] [--stamp-hud] [--safe-zone] [--show-credit [bool]] [--self-test]'
   );
   process.exit(0);
 }
 
 if (CLI_FLAGS['check-env'] || CLI_FLAGS['self-test']) {
+  if (CLI_INVALID_BOOL_FLAGS.length > 0) {
+    const firstBad = CLI_INVALID_BOOL_FLAGS[0];
+    console.error(`[FAIL] Invalid boolean value '${firstBad.rawValue}' for ${firstBad.flag} (expected true|false|1|0|yes|no|on|off)`);
+    process.exit(1);
+  }
+  if (CLI_POS.length > (CLI_FLAGS['self-test'] ? 1 : 0)) {
+    console.error(`[FAIL] Unexpected positional argument(s) for ${CLI_FLAGS['self-test'] ? '--self-test' : '--check-env'}: ${CLI_POS.join(' ')}`);
+    process.exit(1);
+  }
+  if (CLI_FLAGS['self-test'] && CLI_POS.length === 1) {
+    const candSample = CLI_POS[0];
+    if (!fs.existsSync(candSample) || !fs.statSync(candSample).isFile()) {
+      console.error(`[FAIL] Invalid argument '${candSample}' after --self-test (expected boolean literal or existing PNG path)`);
+      process.exit(1);
+    }
+  }
   const code = runSelfTest();
   process.exit(code);
+}
+
+if (
+  Object.prototype.hasOwnProperty.call(CLI_FLAGS, 'out-dir') &&
+  (CLI_FLAGS['out-dir'] === true || typeof CLI_FLAGS['out-dir'] !== 'string' || !CLI_FLAGS['out-dir'].trim())
+) {
+  console.error(`[FAIL] Invalid --out-dir '${String(CLI_FLAGS['out-dir'])}' (expected non-empty output directory path)`);
+  process.exit(1);
+}
+try {
+  assertSafeStillsOutputPath(PROJECT_DIR, OUT_DIR, '--out-dir');
+} catch (safeOutErr) {
+  console.error(`[FAIL] ${safeOutErr?.message || safeOutErr}`);
+  process.exit(1);
 }
 
 /**
@@ -1969,7 +4226,6 @@ const MOTION_CHECKS = [];
 const CUT_PAIRS = [];
 const ORDER_CHECKS = [];
 
-fs.mkdirSync(OUT_DIR, { recursive: true });
 const rootRequire = createRequire(path.join(PROJECT_DIR, 'package.json'));
 function resolveRemotionPkgPath(pkgName) {
   try {
@@ -1982,8 +4238,10 @@ function resolveRemotionPkgPath(pkgName) {
 function requireRemotionPkg(pkgName) {
   return rootRequire(resolveRemotionPkgPath(pkgName));
 }
-const { bundle } = requireRemotionPkg('@remotion/bundler');
-const { openBrowser, selectComposition, renderStill } = requireRemotionPkg('@remotion/renderer');
+let bundle = null;
+let openBrowser = null;
+let selectComposition = null;
+let renderStill = null;
 
 async function renderFramesInSinglePersistentPage({
   serveUrl,
@@ -1995,190 +4253,316 @@ async function renderFramesInSinglePersistentPage({
   puppeteerInstance,
   onBrowserLog,
 }) {
-  const rendererPkgJson = resolveRemotionPkgPath('@remotion/renderer/package.json');
-  const rendererReq = createRequire(rendererPkgJson);
-  const rendererDist = path.join(path.dirname(rendererPkgJson), 'dist');
-  const { makeOrReuseServer } = rendererReq(path.join(rendererDist, 'prepare-server.js'));
-  const { setPropsAndEnv } = rendererReq(path.join(rendererDist, 'set-props-and-env.js'));
-  const { puppeteerEvaluateWithCatch } = rendererReq(path.join(rendererDist, 'puppeteer-evaluate.js'));
-  const { seekToFrame } = rendererReq(path.join(rendererDist, 'seek-to-frame.js'));
-  const { takeFrame } = rendererReq(path.join(rendererDist, 'take-frame.js'));
-  const { getAvailableMemory } = rendererReq(path.join(rendererDist, 'memory', 'get-available-memory.js'));
-  const { NoReactInternals } = rendererReq('remotion/no-react');
-
-  const timeoutMs = 30000;
-  const { server, cleanupServer } = await makeOrReuseServer(
-    undefined,
-    {
-      webpackConfigOrServeUrl: serveUrl,
-      port: null,
-      remotionRoot: PROJECT_DIR,
-      offthreadVideoThreads: 2,
-      logLevel: 'info',
-      indent: false,
-      offthreadVideoCacheSizeInBytes: null,
-      binariesDirectory: null,
-      forceIPv4: false,
-      sampleRate: 48000,
-    },
-    { onDownload: () => undefined }
-  );
-
-  let page = null;
   try {
-    page = await puppeteerInstance.newPage({
-      context: server.sourceMap,
-      logLevel: 'info',
-      indent: false,
-      pageIndex: 0,
-      onBrowserLog: onBrowserLog || null,
-      onLog: () => undefined,
-    });
-    await page.setViewport({
-      width: composition.width,
-      height: composition.height,
-      deviceScaleFactor: 1,
-    });
-    const serializedInputProps = NoReactInternals.serializeJSONWithSpecialTypes({
-      staticBase: null,
-      indent: undefined,
-      data: inputProps ?? {},
-    }).serializedString;
-    const serializedResolvedProps = NoReactInternals.serializeJSONWithSpecialTypes({
-      indent: undefined,
-      staticBase: null,
-      data: composition.props ?? {},
-    }).serializedString;
+    const rendererPkgJson = resolveRemotionPkgPath('@remotion/renderer/package.json');
+    const rendererReq = createRequire(rendererPkgJson);
+    const rendererDist = path.join(path.dirname(rendererPkgJson), 'dist');
+    const { makeOrReuseServer } = rendererReq(path.join(rendererDist, 'prepare-server.js'));
+    const { setPropsAndEnv } = rendererReq(path.join(rendererDist, 'set-props-and-env.js'));
+    const { puppeteerEvaluateWithCatch } = rendererReq(path.join(rendererDist, 'puppeteer-evaluate.js'));
+    const { seekToFrame } = rendererReq(path.join(rendererDist, 'seek-to-frame.js'));
+    const { takeFrame } = rendererReq(path.join(rendererDist, 'take-frame.js'));
+    const { getAvailableMemory } = rendererReq(path.join(rendererDist, 'memory', 'get-available-memory.js'));
+    const { NoReactInternals } = rendererReq('remotion/no-react');
 
-    await setPropsAndEnv({
-      serializedInputPropsWithCustomSchema: serializedInputProps,
-      envVariables: {},
-      page,
-      serveUrl: server.serveUrl,
-      initialFrame: frames[0],
-      attempt: 1,
-      timeoutInMilliseconds: timeoutMs,
-      proxyPort: server.offthreadPort,
-      retriesRemaining: 2,
-      audioEnabled: false,
-      videoEnabled: true,
-      indent: false,
-      logLevel: 'info',
-      onServeUrlVisited: () => undefined,
-      isMainTab: true,
-      mediaCacheSizeInBytes: null,
-      preferredEffectBackend: 'auto',
-      initialMemoryAvailable: getAvailableMemory('info'),
-      darkMode: Boolean(chromiumOptions?.darkMode),
-      sampleRate: 48000,
-    });
-
-    await puppeteerEvaluateWithCatch({
-      pageFunction: (id, props, durationInFrames, fps, height, width, defaultCodec, defaultOutName, defaultVideoImageFormat, defaultPixelFormat, defaultProResProfile, defaultSampleRate) => {
-        window.remotion_setBundleMode({
-          type: 'composition',
-          compositionName: id,
-          serializedResolvedPropsWithSchema: props,
-          compositionDurationInFrames: durationInFrames,
-          compositionFps: fps,
-          compositionHeight: height,
-          compositionWidth: width,
-          compositionDefaultCodec: defaultCodec,
-          compositionDefaultOutName: defaultOutName,
-          compositionDefaultVideoImageFormat: defaultVideoImageFormat,
-          compositionDefaultPixelFormat: defaultPixelFormat,
-          compositionDefaultProResProfile: defaultProResProfile,
-          compositionDefaultSampleRate: defaultSampleRate,
-        });
+    const timeoutMs = 30000;
+    const { server, cleanupServer } = await makeOrReuseServer(
+      undefined,
+      {
+        webpackConfigOrServeUrl: serveUrl,
+        port: null,
+        remotionRoot: PROJECT_DIR,
+        offthreadVideoThreads: 2,
+        logLevel: 'info',
+        indent: false,
+        offthreadVideoCacheSizeInBytes: null,
+        binariesDirectory: null,
+        forceIPv4: false,
+        sampleRate: 48000,
       },
-      args: [
-        composition.id,
-        serializedResolvedProps,
-        composition.durationInFrames,
-        composition.fps,
-        composition.height,
-        composition.width,
-        composition.defaultCodec,
-        composition.defaultOutName,
-        composition.defaultVideoImageFormat,
-        composition.defaultPixelFormat,
-        composition.defaultProResProfile,
-        composition.defaultSampleRate,
-      ],
-      frame: null,
-      page,
-      timeoutInMilliseconds: timeoutMs,
-    });
+      { onDownload: () => undefined }
+    );
 
-    // 在同一个不刷新的 DOM / WebGL2 上下文中依次跳帧并截图，真实复现跨帧残留污染
-    for (let i = 0; i < frames.length; i++) {
-      await seekToFrame({
-        frame: frames[i],
-        videoEnabled: true,
-        audioEnabled: false,
+    let page = null;
+    try {
+      page = await puppeteerInstance.newPage({
+        context: server.sourceMap,
+        logLevel: 'info',
+        indent: false,
+        pageIndex: 0,
+        onBrowserLog: onBrowserLog || null,
+        onLog: () => undefined,
+      });
+      await page.setViewport({
+        width: composition.width,
+        height: composition.height,
+        deviceScaleFactor: 1,
+      });
+      const serializedInputProps = NoReactInternals.serializeJSONWithSpecialTypes({
+        staticBase: null,
+        indent: undefined,
+        data: inputProps ?? {},
+      }).serializedString;
+      const serializedResolvedProps = NoReactInternals.serializeJSONWithSpecialTypes({
+        indent: undefined,
+        staticBase: null,
+        data: composition.props ?? {},
+      }).serializedString;
+
+      await setPropsAndEnv({
+        serializedInputPropsWithCustomSchema: serializedInputProps,
+        envVariables: {},
         page,
-        composition: composition.id,
+        serveUrl: server.serveUrl,
+        initialFrame: frames[0],
+        attempt: 1,
         timeoutInMilliseconds: timeoutMs,
+        proxyPort: server.offthreadPort,
+        retriesRemaining: 2,
+        audioEnabled: false,
+        videoEnabled: true,
         indent: false,
         logLevel: 'info',
-        attempt: i,
+        onServeUrlVisited: () => undefined,
+        isMainTab: true,
+        mediaCacheSizeInBytes: null,
+        preferredEffectBackend: 'auto',
+        initialMemoryAvailable: getAvailableMemory('info'),
+        darkMode: Boolean(chromiumOptions?.darkMode),
+        sampleRate: 48000,
       });
-      await takeFrame({
-        freePage: page,
-        height: composition.height,
-        width: composition.width,
-        imageFormat: 'png',
-        scale: 1,
-        output: outPaths[i],
-        jpegQuality: 80,
-        wantsBuffer: false,
+
+      await puppeteerEvaluateWithCatch({
+        pageFunction: (id, props, durationInFrames, fps, height, width, defaultCodec, defaultOutName, defaultVideoImageFormat, defaultPixelFormat, defaultProResProfile, defaultSampleRate) => {
+          window.remotion_setBundleMode({
+            type: 'composition',
+            compositionName: id,
+            serializedResolvedPropsWithSchema: props,
+            compositionDurationInFrames: durationInFrames,
+            compositionFps: fps,
+            compositionHeight: height,
+            compositionWidth: width,
+            compositionDefaultCodec: defaultCodec,
+            compositionDefaultOutName: defaultOutName,
+            compositionDefaultVideoImageFormat: defaultVideoImageFormat,
+            compositionDefaultPixelFormat: defaultPixelFormat,
+            compositionDefaultProResProfile: defaultProResProfile,
+            compositionDefaultSampleRate: defaultSampleRate,
+          });
+        },
+        args: [
+          composition.id,
+          serializedResolvedProps,
+          composition.durationInFrames,
+          composition.fps,
+          composition.height,
+          composition.width,
+          composition.defaultCodec,
+          composition.defaultOutName,
+          composition.defaultVideoImageFormat,
+          composition.defaultPixelFormat,
+          composition.defaultProResProfile,
+          composition.defaultSampleRate,
+        ],
+        frame: null,
+        page,
         timeoutInMilliseconds: timeoutMs,
-        remotionSharedMemory: null,
+      });
+
+      // 在同一个不刷新的 DOM / WebGL2 上下文中依次跳帧并截图，真实复现跨帧残留污染
+      for (let i = 0; i < frames.length; i++) {
+        await seekToFrame({
+          frame: frames[i],
+          videoEnabled: true,
+          audioEnabled: false,
+          page,
+          composition: composition.id,
+          timeoutInMilliseconds: timeoutMs,
+          indent: false,
+          logLevel: 'info',
+          attempt: i,
+        });
+        await takeFrame({
+          freePage: page,
+          height: composition.height,
+          width: composition.width,
+          imageFormat: 'png',
+          scale: 1,
+          output: outPaths[i],
+          jpegQuality: 80,
+          wantsBuffer: false,
+          timeoutInMilliseconds: timeoutMs,
+          remotionSharedMemory: null,
+        });
+      }
+    } finally {
+      if (page) await page.close();
+      await cleanupServer(false);
+    }
+    return { usedFallback: false };
+  } catch (err) {
+    console.warn(
+      `[WARN] Single-persistent-page Remotion internals unavailable (${err?.message || err}); falling back to public renderStill() API.`
+    );
+    for (let i = 0; i < frames.length; i++) {
+      await renderStill({
+        composition,
+        serveUrl,
+        frame: frames[i],
+        inputProps,
+        output: outPaths[i],
+        chromiumOptions,
+        puppeteerInstance,
+        onBrowserLog: onBrowserLog || undefined,
       });
     }
-  } finally {
-    if (page) await page.close();
-    await cleanupServer(false);
+    return { usedFallback: true, fallbackReason: err?.message || String(err) };
   }
 }
 
-const SAVED_PROJECT_CHOICES = loadSavedChoicesForStills(PROJECT_DIR);
-const CHOICE_REV_TAG = `R${Number(SAVED_PROJECT_CHOICES?.revision || 0)}`;
 const STAMP_HUD = CLI_FLAGS['stamp-hud'] === true;
+const qaReportPath = path.join(OUT_DIR, 'qa_stills_report.json');
 
-const CLI_INPUT_PROPS = (() => {
-  const saved = SAVED_PROJECT_CHOICES?.current && typeof SAVED_PROJECT_CHOICES.current === 'object' ? SAVED_PROJECT_CHOICES.current : {};
-  let passed = {};
-  if (typeof CLI_FLAGS.props === 'string') {
-    const raw = CLI_FLAGS.props.trim();
-    if (raw.startsWith('{')) passed = JSON.parse(raw);
-    else {
-      const abs = path.resolve(raw);
-      if (fs.existsSync(abs)) passed = JSON.parse(fs.readFileSync(abs, 'utf8'));
-    }
-  }
-  if (CLI_FLAGS['show-credit'] !== undefined) {
-    const rawSc = String(CLI_FLAGS['show-credit']).trim().toLowerCase();
-    if (rawSc === 'true' || rawSc === '1' || rawSc === 'yes' || rawSc === 'on') passed.showCredit = true;
-    else if (rawSc === 'false' || rawSc === '0' || rawSc === 'no' || rawSc === 'off') passed.showCredit = false;
-  }
-  const merged = {
-    ...saved,
-    ...passed,
-    ...(saved.sceneVariants || passed.sceneVariants ? { sceneVariants: { ...(saved.sceneVariants || {}), ...(passed.sceneVariants || {}) } } : {}),
-    ...(saved.sceneOverrides || passed.sceneOverrides ? { sceneOverrides: mergeSceneOverridesForStills(saved.sceneOverrides, passed.sceneOverrides) } : {}),
-  };
-  return Object.keys(merged).length > 0 ? merged : undefined;
-})();
-
-const TIMELINE_META = loadTimelineMetadataForStills(PROJECT_DIR, CLI_INPUT_PROPS || {});
-
-const entryPoint = path.join(PROJECT_DIR, ENTRY_REL);
-console.log(`Bundling ${COMP_ID} from ${entryPoint}...`);
+let SAVED_PROJECT_CHOICES = null;
+let CHOICE_REV_TAG = 'R0';
+let CLI_INPUT_PROPS = undefined;
+let TIMELINE_META = null;
 let serveUrl = null;
 let sharedBrowser = null;
+let baseComp = null;
+let onlyRange = null;
+let effectiveGlBackend = null;
+let mediaAssetHash = null;
+let sourceCodeHash = null;
+const reportTargets = [];
+const reportStrips = [];
+const reportCuts = [];
+const reportOrderChecks = [];
+const reportCompareGroups = [];
+const reportMotionChecks = [];
+let gridOutputMeta = null;
+let cacheManifestPath = null;
+let tmpWorkDir = null;
+let nextCache = null;
+let reportWrittenForFailure = false;
+
+function writeQaStillsReportFile(overallStatus, overallPass, errorMessage = null) {
+  const payload = {
+    version: resolveRuntimePluginVersion(),
+    pass: overallPass,
+    status: overallStatus,
+    ...(errorMessage ? { error: errorMessage } : {}),
+    compId: COMP_ID,
+    width: baseComp?.width ?? null,
+    height: baseComp?.height ?? null,
+    fps: baseComp?.fps ?? null,
+    durationInFrames: baseComp?.durationInFrames ?? null,
+    onlyRange: onlyRange ? `${onlyRange.startSec}-${onlyRange.endSec}` : null,
+    glBackend: effectiveGlBackend,
+    stampHud: STAMP_HUD,
+    choiceRevision: Number(SAVED_PROJECT_CHOICES?.revision || 0),
+    mediaAssetHash,
+    publicAssetHash: mediaAssetHash,
+    sourceCodeHash,
+    timeline: TIMELINE_META
+      ? {
+          sceneCount: TIMELINE_META.scenes.length,
+          contentDurationSec: TIMELINE_META.contentDurationSec,
+          showCredit: TIMELINE_META.showCredit,
+          creditDurationSec: TIMELINE_META.creditDurationSec,
+          cuts: TIMELINE_META.cuts,
+          scenes: TIMELINE_META.scenes.map((s) => ({ id: s.id, startSec: s.startSec, endSec: s.endSec })),
+        }
+      : null,
+    targets: reportTargets,
+    strips: reportStrips,
+    cutPairs: reportCuts,
+    orderChecks: reportOrderChecks,
+    compareGroups: reportCompareGroups,
+    motionChecks: reportMotionChecks,
+    ...(gridOutputMeta ? { gridOutput: gridOutputMeta } : {}),
+    auditedAtIso: new Date().toISOString(),
+  };
+  return persistQaStillsReport(qaReportPath, payload);
+}
 
 try {
+  if (CLI_UNKNOWN_FLAGS.length > 0) {
+    throw new Error(`Unknown option(s): ${CLI_UNKNOWN_FLAGS.join(', ')}`);
+  }
+  if (CLI_POS.length > 0) {
+    throw new Error(`Unexpected positional argument(s): ${CLI_POS.join(' ')}`);
+  }
+  if (CLI_INVALID_BOOL_FLAGS.length > 0) {
+    const firstBad = CLI_INVALID_BOOL_FLAGS[0];
+    throw new Error(`Invalid boolean value '${firstBad.rawValue}' for ${firstBad.flag} (expected true|false|1|0|yes|no|on|off)`);
+  }
+  for (const reqStrFlag of ['project', 'comp', 'entry', 'props']) {
+    if (Object.prototype.hasOwnProperty.call(CLI_FLAGS, reqStrFlag)) {
+      const v = CLI_FLAGS[reqStrFlag];
+      if (v === true || typeof v !== 'string' || !v.trim()) {
+        throw new Error(`Invalid --${reqStrFlag} '${String(v)}' (expected non-empty value)`);
+      }
+    }
+  }
+  const allowBrowserErrors = process.env.QA_ALLOW_BROWSER_ERRORS === '1';
+  cacheManifestPath = path.join(OUT_DIR, 'qa_stills_cache.json');
+  if (CLI_FLAGS['grid-out'] !== undefined) {
+    if (typeof CLI_FLAGS['grid-out'] !== 'string' || !CLI_FLAGS['grid-out'].trim()) {
+      throw new Error(`Invalid --grid-out '${String(CLI_FLAGS['grid-out'])}' (expected non-empty output PNG path)`);
+    }
+    const rawGrid = CLI_FLAGS['grid-out'].trim();
+    const resolvedGridPath = path.isAbsolute(rawGrid) ? rawGrid : path.join(OUT_DIR, rawGrid);
+    assertSafeStillsOutputPath(PROJECT_DIR, resolvedGridPath, '--grid-out');
+    const metaCollision = detectGridOutputCollision({ gridOutputPath: resolvedGridPath, qaReportPath, cacheManifestPath });
+    if (metaCollision.collided) {
+      throw new Error(`Gate 2 阻断：--grid-out 路径与 ${metaCollision.kind} (${metaCollision.label}) 冲突: ${metaCollision.conflictWith}`);
+    }
+    gridOutputMeta = { requestedPath: rawGrid, outputPath: resolvedGridPath, generated: false, frameCount: 0, sha256: null };
+  }
+  if (CLI_FLAGS['only-range'] !== undefined) {
+    onlyRange = parseOnlyRangeFrames(CLI_FLAGS['only-range'], 30);
+  }
+  if (CLI_FLAGS.frames !== undefined) {
+    parseQuickFramesFlag(CLI_FLAGS.frames, 30, 1000000);
+  }
+  const parsedCutPairsOpt = parseCutPairsFlag(CLI_FLAGS['cut-pairs']);
+  parseCheckOrderFlag(CLI_FLAGS['check-order']);
+  const resolvedGl = resolveGlBackendForStills(CLI_FLAGS);
+  effectiveGlBackend = resolvedGl ?? 'auto';
+
+  ({ bundle } = requireRemotionPkg('@remotion/bundler'));
+  ({ openBrowser, selectComposition, renderStill } = requireRemotionPkg('@remotion/renderer'));
+
+  SAVED_PROJECT_CHOICES = loadSavedChoicesForStills(PROJECT_DIR);
+  CHOICE_REV_TAG = `R${Number(SAVED_PROJECT_CHOICES?.revision || 0)}`;
+  CLI_INPUT_PROPS = (() => {
+    const saved = SAVED_PROJECT_CHOICES?.current && typeof SAVED_PROJECT_CHOICES.current === 'object' ? SAVED_PROJECT_CHOICES.current : {};
+    let passed = {};
+    if (typeof CLI_FLAGS.props === 'string' || CLI_FLAGS.props === true) {
+      passed = parsePropsInputForStills(CLI_FLAGS.props);
+    }
+    if (CLI_FLAGS['show-credit'] !== undefined) {
+      const rawSc = String(CLI_FLAGS['show-credit']).trim().toLowerCase();
+      if (rawSc === 'true' || rawSc === '1' || rawSc === 'yes' || rawSc === 'on') passed.showCredit = true;
+      else if (rawSc === 'false' || rawSc === '0' || rawSc === 'no' || rawSc === 'off') passed.showCredit = false;
+    }
+    const merged = {
+      ...saved,
+      ...passed,
+      ...(saved.sceneVariants || passed.sceneVariants ? { sceneVariants: { ...(saved.sceneVariants || {}), ...(passed.sceneVariants || {}) } } : {}),
+      ...(saved.sceneOverrides || passed.sceneOverrides ? { sceneOverrides: mergeSceneOverridesForStills(saved.sceneOverrides, passed.sceneOverrides) } : {}),
+    };
+    return Object.keys(merged).length > 0 ? merged : undefined;
+  })();
+
+  TIMELINE_META = loadTimelineMetadataForStills(PROJECT_DIR, CLI_INPUT_PROPS || {});
+  fs.mkdirSync(OUT_DIR, { recursive: true });
+  tmpWorkDir = fs.mkdtempSync(path.join(OUT_DIR, '.qa_stills_tmp_'));
+
+  const entryPoint = path.resolve(PROJECT_DIR, ENTRY_REL);
+  console.log(`Bundling ${COMP_ID} from ${entryPoint}...`);
+
   serveUrl = await bundle({
     entryPoint,
     webpackOverride: (cfg) => ({
@@ -2189,7 +4573,7 @@ try {
       },
     }),
   });
-  const chromiumOptions = process.platform === 'win32' ? { gl: 'angle', headless: true } : { headless: true };
+  const chromiumOptions = resolvedGl ? { gl: resolvedGl, headless: true } : { headless: true };
   const sysBrowser = resolveSystemBrowser();
   const browserLaunchOpts = {
     chromiumOptions,
@@ -2212,36 +4596,46 @@ try {
     return comp;
   };
 
-  const baseComp = await getComp(undefined);
-  const onlyRange = parseOnlyRangeFrames(
-    typeof CLI_FLAGS['only-range'] === 'string' ? CLI_FLAGS['only-range'] : null,
+  baseComp = await getComp(undefined);
+  onlyRange = parseOnlyRangeFrames(
+    CLI_FLAGS['only-range'] !== undefined ? CLI_FLAGS['only-range'] : null,
     baseComp.fps
   );
-  const mediaAssetHash = computeDirHash(path.join(PROJECT_DIR, 'public'));
-  const sourceCodeHash = crypto.createHash('sha256')
-    .update(computeDirHash(path.join(PROJECT_DIR, 'src')))
-    .update('\0').update(ENTRY_REL)
-    .update('\0').update(computeFileSha256(entryPoint))
-    .digest('hex').slice(0, 16);
-  const cacheManifestPath = path.join(OUT_DIR, 'qa_stills_cache.json');
+  mediaAssetHash = computeDirHash(path.join(PROJECT_DIR, 'public'));
+  sourceCodeHash = computeSourceCodeHashForStills(PROJECT_DIR, ENTRY_REL, entryPoint);
   let prevCache = {};
   if (fs.existsSync(cacheManifestPath)) {
     try {
-      prevCache = JSON.parse(fs.readFileSync(cacheManifestPath, 'utf8'));
+      const parsedCache = JSON.parse(fs.readFileSync(cacheManifestPath, 'utf8').replace(/^\uFEFF/, ''));
+      prevCache = parsedCache && typeof parsedCache === 'object' && !Array.isArray(parsedCache) ? parsedCache : {};
     } catch {
       prevCache = {};
     }
   }
-  const nextCache = {
-    version: '3.18.0',
-    entries: { ...(prevCache.entries || {}) },
-    strips: { ...(prevCache.strips || {}) },
-    cutPairs: { ...(prevCache.cutPairs || {}) },
+  const sanitizeStrictMap = (rawMap) => {
+    const out = { ...(rawMap && typeof rawMap === 'object' ? rawMap : {}) };
+    if (!allowBrowserErrors) {
+      for (const [k, ent] of Object.entries(out)) {
+        if (
+          !ent ||
+          ent.allowBrowserErrors !== false ||
+          typeof ent.browserErrorCount !== 'number' ||
+          ent.browserErrorCount > 0
+        ) {
+          delete out[k];
+        }
+      }
+    }
+    return out;
   };
-  const reportTargets = [];
-  const reportStrips = [];
-  const reportCuts = [];
-  const reportOrderChecks = [];
+  nextCache = {
+    version: resolveRuntimePluginVersion(),
+    glBackend: effectiveGlBackend,
+    allowBrowserErrors,
+    entries: sanitizeStrictMap(prevCache.entries),
+    strips: sanitizeStrictMap(prevCache.strips),
+    cutPairs: sanitizeStrictMap(prevCache.cutPairs),
+  };
 
   const thumbCache = new Map();
   const CRITICAL_BROWSER_LOG_RE = /CONTEXT_LOST_WEBGL|Too many active WebGL contexts|Shader Error|Link Error|Failed to load resource|Uncaught/i;
@@ -2255,28 +4649,97 @@ try {
     };
   }
 
-  const activeTargets = typeof CLI_FLAGS.frames === 'string' && CLI_FLAGS.frames.trim().length > 0
+  const resolvedCutSecs = [...CUT_PAIRS];
+  const explicitCutSecs = new Set();
+  if (Array.isArray(parsedCutPairsOpt)) {
+    for (const cs of parsedCutPairsOpt) {
+      resolvedCutSecs.push(cs);
+      explicitCutSecs.add(cs);
+    }
+  }
+  if (CLI_FLAGS['cut-pairs'] === true || parsedCutPairsOpt === 'auto' || (CLI_FLAGS['transition-mids'] === true && !Array.isArray(parsedCutPairsOpt))) {
+    resolvedCutSecs.push(...loadCutTimestampsFromTimeline(PROJECT_DIR, CLI_INPUT_PROPS || {}));
+  }
+  const uniqueCuts = Array.from(new Set(resolvedCutSecs));
+
+  const activeTargets = CLI_FLAGS.frames !== undefined
     ? parseQuickFramesFlag(CLI_FLAGS.frames, baseComp.fps, baseComp.durationInFrames)
     : TARGETS;
+  if (gridOutputMeta) {
+    const reservedOutputs = collectReservedStillOutputPaths({
+      outDir: OUT_DIR,
+      activeTargets,
+      strips: STRIPS,
+      uniqueCuts,
+      compareGroups: COMPARE_GROUPS,
+      globalSafeZone: GLOBAL_SAFE_ZONE,
+      qaReportPath,
+      cacheManifestPath,
+    });
+    const gridCollision = detectGridOutputCollision({
+      gridOutputPath: gridOutputMeta.outputPath,
+      qaReportPath,
+      cacheManifestPath,
+      reservedOutputs,
+    });
+    if (gridCollision.collided) {
+      throw new Error(`Gate 2 阻断：--grid-out 输出路径与 ${gridCollision.kind} (${gridCollision.label}) 冲突: ${gridCollision.conflictWith}`);
+    }
+  }
   const capturedTargetPaths = [];
   const capturedTargetLabels = [];
+  const seenTargetFrameNames = new Map();
+  const verifiedThisRunOutputs = new Map();
+  const recordVerifiedOutput = (filePath, sha256, sourceKind) => {
+    if (!filePath || !sha256) return;
+    verifiedThisRunOutputs.set(normFsKeyStills(filePath), { path: path.resolve(filePath), sha256, sourceKind });
+  };
+  const registerTargetDerivedVerified = (item, derivedMeta) => {
+    if (!item?.name || !derivedMeta) return;
+    const stem = item.name.replace(/\.png$/i, '');
+    if (derivedMeta.safeZoneSha256) {
+      recordVerifiedOutput(path.join(OUT_DIR, `${stem}__safezone.png`), derivedMeta.safeZoneSha256, 'safe-zone');
+    }
+    if (Array.isArray(item.crops) && derivedMeta.cropsMeta && typeof derivedMeta.cropsMeta === 'object') {
+      for (const c of item.crops) {
+        const sha = derivedMeta.cropsMeta?.[c?.suffix]?.sha256;
+        if (sha) {
+          recordVerifiedOutput(path.join(OUT_DIR, `${stem}__${c.suffix}.png`), sha, 'crop');
+        }
+      }
+    }
+  };
 
-  for (const item of activeTargets) {
+  for (let tIdx = 0; tIdx < activeTargets.length; tIdx++) {
+    const item = activeTargets[tIdx];
     const itemProps = item.inputProps ?? CLI_INPUT_PROPS;
     const composition = await getComp(itemProps);
     const adapted = adaptAndClampTargetFrame(item, composition.durationInFrames);
-    if (adapted.clamped) {
-      console.warn(`  [WARN] ${item.name} frame=${adapted.originalFrame} out of range (durationInFrames=${composition.durationInFrames}); clamped to ${adapted.frame}`);
+    const reqFrame = Number.isInteger(item.requestedFrame) ? item.requestedFrame : adapted.originalFrame;
+    const wasClamped = Boolean(item.clamped) || adapted.clamped;
+    if (wasClamped) {
+      console.warn(`  [WARN] ${item.name} requestedFrame=${reqFrame} out of range (durationInFrames=${composition.durationInFrames}); clamped to ${adapted.frame}`);
     }
     const frame = adapted.frame;
+    const duplicateOf = seenTargetFrameNames.has(frame) ? seenTargetFrameNames.get(frame) : null;
+    if (duplicateOf) {
+      console.warn(`  [WARN] ${item.name} collapses to duplicate sampled frame=${frame} (already covered by ${duplicateOf})`);
+    } else {
+      seenTargetFrameNames.set(frame, item.name);
+    }
     const itemMeta = item.inputProps
       ? loadTimelineMetadataForStills(PROJECT_DIR, { ...(CLI_INPUT_PROPS || {}), ...item.inputProps })
       : TIMELINE_META;
-    const hudInfo = formatFrameHudBadge(frame, composition.fps, itemMeta.scenes, CHOICE_REV_TAG);
+    const hudInfo = formatFrameHudBadge(frame, composition.fps, itemMeta.scenes, CHOICE_REV_TAG, {
+      showCredit: itemMeta.showCredit,
+      creditDurationSec: itemMeta.creditDurationSec,
+      contentDurationSec: itemMeta.contentDurationSec,
+    });
     const outPath = path.join(OUT_DIR, item.name);
-    const existsOnDisk = fs.existsSync(outPath) && fs.statSync(outPath).size >= 1024;
-    const diskDims = existsOnDisk ? peekPngDimensions(outPath) : null;
-    const propsHash = computeObjectHash(composition.props ?? itemProps ?? {});
+    const diskPngInfo = checkPngDiskFileAndDims(outPath);
+    const existsOnDisk = Boolean(diskPngInfo);
+    const diskDims = diskPngInfo?.dims ?? null;
+    const propsHash = computePropsPairHash(composition.props, itemProps);
     const expectedEntry = {
       compId: COMP_ID,
       width: composition.width,
@@ -2291,6 +4754,8 @@ try {
       publicAssetHash: mediaAssetHash,
       mediaAssetHash,
       sourceCodeHash,
+      glBackend: effectiveGlBackend,
+      allowBrowserErrors,
       hudBadge: STAMP_HUD ? hudInfo.badge : null,
     };
     const cacheEntry = prevCache.entries?.[item.name];
@@ -2301,6 +4766,7 @@ try {
         expected: expectedEntry,
         cacheEntry,
         onlyRange,
+        requireUnstampedDiagnostics: STAMP_HUD,
       }),
       outPath,
       cacheEntry,
@@ -2308,103 +4774,181 @@ try {
     if (cacheDecision.hit) {
       console.log(`  [CACHED reason=${cacheDecision.reason}] ${item.name} (comp=${COMP_ID}, ${composition.width}x${composition.height}, frame=${frame})`);
       const cachedImg = decodePngRgb(outPath);
-      thumbCache.set(item.name, resizeRgbBilinear(cachedImg.rgb, cachedImg.w, cachedImg.h, 64, 36));
+      const derivedMeta = ensureStillDerivedOutputs({
+        img: cachedImg,
+        item,
+        outPath,
+        outDir: OUT_DIR,
+        globalSafeZone: GLOBAL_SAFE_ZONE,
+        ffmpegBin: FFMPEG,
+        forceRebuild: false,
+        cacheEntry,
+        currentSha: cacheEntry.sha256,
+      });
+      const cachedThumb = decodeUnstampedThumbB64(cacheEntry.unstampedThumbB64);
+      let cachedLumaMeta = null;
+      if (cachedThumb && hasValidCachedLumaDiagnostics(cacheEntry)) {
+        thumbCache.set(item.name, cachedThumb);
+        cachedLumaMeta = {
+          unstampedThumbB64: cacheEntry.unstampedThumbB64,
+          meanLuma: cacheEntry.meanLuma,
+          clipWhitePct: cacheEntry.clipWhitePct,
+          blankDeadFrame: cacheEntry.blankDeadFrame,
+          overexposed: cacheEntry.overexposed,
+        };
+      } else {
+        const rawAudit = inspectUnstampedLumaAndStampHud({ img: cachedImg, item, stampHud: false });
+        thumbCache.set(item.name, rawAudit.thumb);
+        cachedLumaMeta = {
+          unstampedThumbB64: encodeUnstampedThumbB64(rawAudit.thumb),
+          meanLuma: Number(rawAudit.lumaFull.mean.toFixed(2)),
+          clipWhitePct: Number(rawAudit.lumaFull.clipWhitePct.toFixed(3)),
+          blankDeadFrame: rawAudit.exposureRisk.isBlankDeadFrame,
+          overexposed: rawAudit.exposureRisk.isOverexposed,
+        };
+      }
+      nextCache.entries[item.name] = {
+        ...cacheEntry,
+        ...cachedLumaMeta,
+        ...derivedMeta,
+      };
+      recordVerifiedOutput(outPath, cacheEntry.sha256, 'target:cached');
+      registerTargetDerivedVerified(item, derivedMeta);
       capturedTargetPaths.push(outPath);
       capturedTargetLabels.push(item.label || hudInfo.timecode);
-      reportTargets.push({ name: item.name, action: 'CACHED', reason: cacheDecision.reason, ...expectedEntry, sha256: cacheEntry.sha256 });
+      reportTargets.push({
+        name: item.name,
+        action: 'CACHED',
+        reason: cacheDecision.reason,
+        ...expectedEntry,
+        browserErrorCount: cacheEntry.browserErrorCount ?? 0,
+        requestedFrame: reqFrame,
+        clamped: wasClamped,
+        duplicateOf,
+        meanLuma: cachedLumaMeta.meanLuma,
+        clipWhitePct: cachedLumaMeta.clipWhitePct,
+        blankDeadFrame: cachedLumaMeta.blankDeadFrame,
+        overexposed: cachedLumaMeta.overexposed,
+        sha256: cacheEntry.sha256,
+      });
       continue;
     }
 
     const browserErrors = [];
-    await renderStill({
-      composition,
-      serveUrl,
-      frame,
-      inputProps: itemProps,
-      output: outPath,
-      chromiumOptions,
-      puppeteerInstance: sharedBrowser,
-      onBrowserLog: makeBrowserLogCollector(item.name, browserErrors),
-    });
-    if (browserErrors.length > 0) {
-      for (const msg of browserErrors) console.error(`  [BROWSER_ERR] ${msg}`);
-      if (process.env.QA_ALLOW_BROWSER_ERRORS !== '1') {
-        throw new Error(`Gate 2 阻断：${item.name} 渲染期间捕获 ${browserErrors.length} 条浏览器错误/WebGL异常！`);
-      }
-    }
-
-    const stat = fs.statSync(outPath);
-    if (stat.size < 1024) throw new Error(`Gate 2 阻断：${item.name} 文件异常过小 (${stat.size} bytes)`);
-
-    const img = decodePngRgb(outPath);
-    // 先检测纯净原帧亮度与死帧风险，再叠加 HUD 角标以免角标干扰死帧/高光判定
-    const lumaAudit = inspectUnstampedLumaAndStampHud({
-      img,
-      item,
-      hudBadge: hudInfo.badge,
-      stampHud: STAMP_HUD,
-      outPath,
-    });
-    const thumb = lumaAudit.thumb;
-    thumbCache.set(item.name, thumb);
-    const lumaFull = lumaAudit.lumaFull;
-    const exposureRisk = lumaAudit.exposureRisk;
-    for (const wMsg of exposureRisk.warnings) {
-      console.warn(`  [WARN] ${item.name} ${wMsg}`);
-    }
-    capturedTargetPaths.push(outPath);
-    capturedTargetLabels.push(item.label || hudInfo.timecode);
-    const sha256 = computeFileSha256(outPath);
-    nextCache.entries[item.name] = { ...expectedEntry, sha256, updatedAtIso: new Date().toISOString() };
-    reportTargets.push({
-      name: item.name,
-      action: 'UPDATED',
-      reason: cacheDecision.reason,
-      ...expectedEntry,
-      meanLuma: Number(lumaFull.mean.toFixed(2)),
-      clipWhitePct: Number(lumaFull.clipWhitePct.toFixed(3)),
-      blankDeadFrame: exposureRisk.isBlankDeadFrame,
-      overexposed: exposureRisk.isOverexposed,
-      sha256,
-    });
-    console.log(`[UPDATED reason=${cacheDecision.reason}] Rendered ${item.name} [${hudInfo.badge}] (${composition.width}x${composition.height}, frame=${frame}, mean=${lumaFull.mean.toFixed(1)}, clipWhite=${lumaFull.clipWhitePct.toFixed(2)}%)`);
-
-    const stem = item.name.replace(/\.png$/i, '');
-    if (item.safeZone || GLOBAL_SAFE_ZONE) {
-      const szOut = path.join(OUT_DIR, `${stem}__safezone.png`);
-      renderSafeZoneCopy(img, szOut);
-      console.log(`  -> Safe-zone guide ${path.basename(szOut)}`);
-    }
-
-    if (Array.isArray(item.crops) && item.crops.length > 0) {
-      for (const c of item.crops) {
-        const cx = Math.max(0, Math.min(img.w - 2, Math.round(c.x)));
-        const cy = Math.max(0, Math.min(img.h - 2, Math.round(c.y)));
-        const cw = Math.max(2, Math.min(img.w - cx, Math.round(c.w)));
-        const ch = Math.max(2, Math.min(img.h - cy, Math.round(c.h)));
-        const cropOut = path.join(OUT_DIR, `${stem}__${c.suffix}.png`);
-        if (FFMPEG) {
-          execFileSync(
-            FFMPEG,
-            ['-y', '-v', 'error', '-i', outPath, '-vf', `crop=${cw}:${ch}:${cx}:${cy},scale=${cw * 2}:${ch * 2}:flags=lanczos`, cropOut],
-            { stdio: 'inherit' }
-          );
-        } else {
-          cropAndScale2xFallback(img, cx, cy, cw, ch, cropOut);
+    const tmpTargetPath = path.join(tmpWorkDir, `target_${process.pid}_${tIdx}_${path.basename(outPath)}`);
+    try {
+      await renderStill({
+        composition,
+        serveUrl,
+        frame,
+        inputProps: itemProps,
+        output: tmpTargetPath,
+        chromiumOptions,
+        puppeteerInstance: sharedBrowser,
+        onBrowserLog: makeBrowserLogCollector(item.name, browserErrors),
+      });
+      if (browserErrors.length > 0) {
+        for (const msg of browserErrors) console.error(`  [BROWSER_ERR] ${msg}`);
+        if (!allowBrowserErrors) {
+          throw new Error(`Gate 2 阻断：${item.name} 渲染期间捕获 ${browserErrors.length} 条浏览器错误/WebGL异常！`);
         }
-        console.log(`  -> Cropped 2x close-up ${path.basename(cropOut)}`);
       }
+
+      const stat = fs.statSync(tmpTargetPath);
+      if (!checkPngDiskFileAndDims(tmpTargetPath)) throw new Error(`Gate 2 阻断：${item.name} 文件异常过小或非有效 PNG (${stat.size} bytes)`);
+
+      const img = decodePngRgb(tmpTargetPath);
+      // 先检测纯净原帧亮度与死帧风险，再叠加 HUD 角标以免角标干扰死帧/高光判定
+      const lumaAudit = inspectUnstampedLumaAndStampHud({
+        img,
+        item,
+        hudBadge: hudInfo.badge,
+        stampHud: STAMP_HUD,
+        outPath: tmpTargetPath,
+      });
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      fs.renameSync(tmpTargetPath, outPath);
+      const thumb = lumaAudit.thumb;
+      thumbCache.set(item.name, thumb);
+      const lumaFull = lumaAudit.lumaFull;
+      const exposureRisk = lumaAudit.exposureRisk;
+      for (const wMsg of exposureRisk.warnings) {
+        console.warn(`  [WARN] ${item.name} ${wMsg}`);
+      }
+      capturedTargetPaths.push(outPath);
+      capturedTargetLabels.push(item.label || hudInfo.timecode);
+      const sha256 = computeFileSha256(outPath);
+      const meanLumaVal = Number(lumaFull.mean.toFixed(2));
+      const clipWhitePctVal = Number(lumaFull.clipWhitePct.toFixed(3));
+      nextCache.entries[item.name] = {
+        ...expectedEntry,
+        browserErrorCount: browserErrors.length,
+        unstampedThumbB64: encodeUnstampedThumbB64(thumb),
+        meanLuma: meanLumaVal,
+        clipWhitePct: clipWhitePctVal,
+        blankDeadFrame: exposureRisk.isBlankDeadFrame,
+        overexposed: exposureRisk.isOverexposed,
+        sha256,
+        updatedAtIso: new Date().toISOString(),
+      };
+      reportTargets.push({
+        name: item.name,
+        action: 'UPDATED',
+        reason: cacheDecision.reason,
+        ...expectedEntry,
+        browserErrorCount: browserErrors.length,
+        requestedFrame: reqFrame,
+        clamped: wasClamped,
+        duplicateOf,
+        meanLuma: meanLumaVal,
+        clipWhitePct: clipWhitePctVal,
+        blankDeadFrame: exposureRisk.isBlankDeadFrame,
+        overexposed: exposureRisk.isOverexposed,
+        sha256,
+      });
+      console.log(`[UPDATED reason=${cacheDecision.reason}] Rendered ${item.name} [${hudInfo.badge}] (${composition.width}x${composition.height}, frame=${frame}, mean=${lumaFull.mean.toFixed(1)}, clipWhite=${lumaFull.clipWhitePct.toFixed(2)}%)`);
+
+      const derivedMeta = ensureStillDerivedOutputs({
+        img,
+        item,
+        outPath,
+        outDir: OUT_DIR,
+        globalSafeZone: GLOBAL_SAFE_ZONE,
+        ffmpegBin: FFMPEG,
+        forceRebuild: true,
+        cacheEntry: null,
+        currentSha: sha256,
+      });
+      Object.assign(nextCache.entries[item.name], derivedMeta);
+      recordVerifiedOutput(outPath, sha256, 'target:updated');
+      registerTargetDerivedVerified(item, derivedMeta);
+    } catch (targetErr) {
+      delete nextCache.entries[item.name];
+      throw targetErr;
+    } finally {
+      if (fs.existsSync(tmpTargetPath)) fs.unlinkSync(tmpTargetPath);
     }
   }
 
-  if (typeof CLI_FLAGS['grid-out'] === 'string' && CLI_FLAGS['grid-out'].trim().length > 0 && capturedTargetPaths.length > 0) {
-    const rawGrid = CLI_FLAGS['grid-out'].trim();
-    const gridOutPath = path.isAbsolute(rawGrid) ? rawGrid : path.join(OUT_DIR, rawGrid);
-    composeContactGrid(capturedTargetPaths, gridOutPath, 640, capturedTargetLabels, 10, 0);
-    console.log(`Generated quick contact grid ${path.basename(gridOutPath)} (${capturedTargetPaths.length} frames)`);
+  if (gridOutputMeta) {
+    if (capturedTargetPaths.length === 0) {
+      throw new Error('Gate 2 阻断：已指定 --grid-out，但本轮未产生任何有效静帧，拒绝跳过拼图输出');
+    }
+    composeContactGrid(capturedTargetPaths, gridOutputMeta.outputPath, 640, capturedTargetLabels, 10, 0);
+    if (!checkPngDiskFileAndDims(gridOutputMeta.outputPath)) {
+      throw new Error(`Gate 2 阻断：拼图输出 ${gridOutputMeta.outputPath} 无效或未生成`);
+    }
+    gridOutputMeta = {
+      ...gridOutputMeta,
+      generated: true,
+      frameCount: capturedTargetPaths.length,
+      sha256: computeFileSha256(gridOutputMeta.outputPath),
+    };
+    console.log(`Generated quick contact grid ${path.basename(gridOutputMeta.outputPath)} (${capturedTargetPaths.length} frames)`);
   }
 
-  for (const strip of STRIPS) {
+  for (let sIdx = 0; sIdx < STRIPS.length; sIdx++) {
+    const strip = STRIPS[sIdx];
     const stripProps = strip.inputProps ?? CLI_INPUT_PROPS;
     const composition = await getComp(stripProps);
     const clampedFrames = strip.frames.map((f) => adaptAndClampTargetFrame({ frame: f }, composition.durationInFrames).frame);
@@ -2412,8 +4956,9 @@ try {
       ? loadTimelineMetadataForStills(PROJECT_DIR, { ...(CLI_INPUT_PROPS || {}), ...strip.inputProps })
       : TIMELINE_META;
     const outPath = path.join(OUT_DIR, strip.name);
-    const existsOnDisk = fs.existsSync(outPath) && fs.statSync(outPath).size >= 1024;
-    const diskDims = existsOnDisk ? peekPngDimensions(outPath) : null;
+    const diskPngInfo = checkPngDiskFileAndDims(outPath);
+    const existsOnDisk = Boolean(diskPngInfo);
+    const diskDims = diskPngInfo?.dims ?? null;
     const tileWidth = strip.tileWidth || 420;
     const expectedStripEntry = {
       compId: COMP_ID,
@@ -2424,10 +4969,12 @@ try {
       frames: clampedFrames,
       tileWidth,
       choiceRev: CHOICE_REV_TAG,
-      propsHash: computeObjectHash(composition.props ?? stripProps ?? {}),
+      propsHash: computePropsPairHash(composition.props, stripProps),
       publicAssetHash: mediaAssetHash,
       mediaAssetHash,
       sourceCodeHash,
+      glBackend: effectiveGlBackend,
+      allowBrowserErrors,
     };
     const stripCacheEntry = prevCache.strips?.[strip.name];
     const stripDecision = resolveVerifiedCacheHit({
@@ -2444,19 +4991,23 @@ try {
     });
     if (stripDecision.hit) {
       console.log(`  [CACHED reason=${stripDecision.reason}] strip ${strip.name} (${clampedFrames.join(', ')})`);
+      recordVerifiedOutput(outPath, stripCacheEntry.sha256, 'strip:cached');
       reportStrips.push({
         name: strip.name,
         action: 'CACHED',
         reason: stripDecision.reason,
         ...expectedStripEntry,
+        browserErrorCount: stripCacheEntry.browserErrorCount ?? 0,
         sha256: stripCacheEntry.sha256,
       });
       continue;
     }
     const tmpPaths = [];
     try {
+      let stripErrorCount = 0;
       for (let i = 0; i < clampedFrames.length; i++) {
-        const tp = path.join(OUT_DIR, `__tmp_${strip.name}_${i}.png`);
+        const tp = path.join(tmpWorkDir, `strip_${sIdx}_${i}_${path.basename(strip.name)}`);
+        tmpPaths.push(tp);
         const stripErrors = [];
         await renderStill({
           composition,
@@ -2468,17 +5019,23 @@ try {
           puppeteerInstance: sharedBrowser,
           onBrowserLog: makeBrowserLogCollector(`${strip.name}#${clampedFrames[i]}`, stripErrors),
         });
-        if (stripErrors.length > 0 && process.env.QA_ALLOW_BROWSER_ERRORS !== '1') {
+        stripErrorCount += stripErrors.length;
+        if (stripErrors.length > 0 && !allowBrowserErrors) {
           throw new Error(`Gate 2 阻断：序列拼图 ${strip.name} 第 ${clampedFrames[i]} 帧捕获浏览器错误: ${stripErrors[0]}`);
         }
-        tmpPaths.push(tp);
       }
-      const labels = clampedFrames.map((cf, i) => `${i + 1} ${formatFrameHudBadge(cf, composition.fps, stripMeta.scenes, CHOICE_REV_TAG).timecode}`);
+      const labels = clampedFrames.map((cf, i) => `${i + 1} ${formatFrameHudBadge(cf, composition.fps, stripMeta.scenes, CHOICE_REV_TAG, {
+        showCredit: stripMeta.showCredit,
+        creditDurationSec: stripMeta.creditDurationSec,
+        contentDurationSec: stripMeta.contentDurationSec,
+      }).timecode}`);
       composeHorizontalGrid(tmpPaths, outPath, tileWidth, labels, 6);
       const outDims = peekPngDimensions(outPath);
       const sha256 = computeFileSha256(outPath);
+      recordVerifiedOutput(outPath, sha256, 'strip:updated');
       nextCache.strips[strip.name] = {
         ...expectedStripEntry,
+        browserErrorCount: stripErrorCount,
         outWidth: outDims?.w ?? null,
         outHeight: outDims?.h ?? null,
         sha256,
@@ -2489,9 +5046,13 @@ try {
         action: 'UPDATED',
         reason: stripDecision.reason,
         ...expectedStripEntry,
+        browserErrorCount: stripErrorCount,
         sha256,
       });
       console.log(`[UPDATED reason=${stripDecision.reason}] Generated motion strip ${strip.name} (${clampedFrames.join(', ')})`);
+    } catch (stripErr) {
+      delete nextCache.strips[strip.name];
+      throw stripErr;
     } finally {
       for (const tp of tmpPaths) {
         if (fs.existsSync(tp)) fs.unlinkSync(tp);
@@ -2500,29 +5061,25 @@ try {
   }
 
   // 镜头交接连续性审片 (--cut-pairs / CUT_PAIRS)
-  const resolvedCutSecs = [...CUT_PAIRS];
-  if (CLI_FLAGS['cut-pairs'] === true || CLI_FLAGS['cut-pairs'] === 'auto' || CLI_FLAGS['transition-mids'] === true) {
-    resolvedCutSecs.push(...loadCutTimestampsFromTimeline(PROJECT_DIR, CLI_INPUT_PROPS || {}));
-  } else if (typeof CLI_FLAGS['cut-pairs'] === 'string') {
-    for (const tok of CLI_FLAGS['cut-pairs'].split(',')) {
-      const n = Number(tok.trim());
-      if (Number.isFinite(n) && n > 0) resolvedCutSecs.push(n);
-    }
-  }
-  const uniqueCuts = Array.from(new Set(resolvedCutSecs));
   const includeTransMids = CLI_FLAGS['transition-mids'] === true;
-  const basePropsHash = computeObjectHash(baseComp.props ?? CLI_INPUT_PROPS ?? {});
+  const basePropsHash = computePropsPairHash(baseComp.props, CLI_INPUT_PROPS);
   for (let cIdx = 0; cIdx < uniqueCuts.length; cIdx++) {
     const cutSec = uniqueCuts[cIdx];
-    const pairFrames = framesAroundCut(cutSec, baseComp.fps, baseComp.durationInFrames - 1);
+    const pairFrames = resolveCutPairFramesOrThrow({
+      cutSec,
+      fps: baseComp.fps,
+      durationInFrames: baseComp.durationInFrames,
+      isExplicit: explicitCutSecs.has(cutSec),
+    });
     if (!pairFrames) {
       console.warn(`  [WARN] Ignoring cut at ${cutSec}s without an outgoing and incoming sample`);
       continue;
     }
     const cardName = `cut_pair_${cIdx + 1}_${cutSec}s.png`;
     const outPath = path.join(OUT_DIR, cardName);
-    const existsOnDisk = fs.existsSync(outPath) && fs.statSync(outPath).size >= 1024;
-    const diskDims = existsOnDisk ? peekPngDimensions(outPath) : null;
+    const diskPngInfo = checkPngDiskFileAndDims(outPath);
+    const existsOnDisk = Boolean(diskPngInfo);
+    const diskDims = diskPngInfo?.dims ?? null;
     const expectedCutEntry = {
       compId: COMP_ID,
       width: baseComp.width,
@@ -2538,6 +5095,8 @@ try {
       publicAssetHash: mediaAssetHash,
       mediaAssetHash,
       sourceCodeHash,
+      glBackend: effectiveGlBackend,
+      allowBrowserErrors,
     };
     const cutCacheEntry = prevCache.cutPairs?.[cardName];
     const cutDecision = resolveVerifiedCacheHit({
@@ -2554,12 +5113,14 @@ try {
     });
     if (cutDecision.hit) {
       console.log(`  [CACHED reason=${cutDecision.reason}] cut pair ${cardName} (frames=${pairFrames.join(',')})`);
+      recordVerifiedOutput(outPath, cutCacheEntry.sha256, 'cut-pair:cached');
       reportCuts.push({
         cardName,
         action: 'CACHED',
         reason: cutDecision.reason,
         cutSec,
         frames: pairFrames,
+        browserErrorCount: cutCacheEntry.browserErrorCount ?? 0,
         scaleRatio: cutCacheEntry.scaleRatio ?? null,
         centerDelta: cutCacheEntry.centerDelta ?? null,
         advisories: Array.isArray(cutCacheEntry.advisories) ? cutCacheEntry.advisories : [],
@@ -2569,8 +5130,10 @@ try {
     }
     const tmpCutPaths = [];
     try {
+      let cutErrorCount = 0;
       for (let i = 0; i < pairFrames.length; i++) {
-        const tp = path.join(OUT_DIR, `__tmp_cut_${cIdx}_${i}.png`);
+        const tp = path.join(tmpWorkDir, `cut_${cIdx}_${i}.png`);
+        tmpCutPaths.push(tp);
         const cutErrs = [];
         await renderStill({
           composition: baseComp,
@@ -2582,10 +5145,10 @@ try {
           puppeteerInstance: sharedBrowser,
           onBrowserLog: makeBrowserLogCollector(`cut#${cIdx}@${pairFrames[i]}`, cutErrs),
         });
-        if (cutErrs.length > 0 && process.env.QA_ALLOW_BROWSER_ERRORS !== '1') {
+        cutErrorCount += cutErrs.length;
+        if (cutErrs.length > 0 && !allowBrowserErrors) {
           throw new Error(`Gate 2 阻断：切点审片 #${cIdx + 1} 捕获浏览器错误: ${cutErrs[0]}`);
         }
-        tmpCutPaths.push(tp);
       }
       const imgs = tmpCutPaths.map((p) => decodePngRgb(p));
       const metrics = analyzeCutPairMetrics(imgs[0], imgs[1], imgs[2], imgs[3]);
@@ -2600,10 +5163,12 @@ try {
       composeCutPairCard(imgs[0], imgs[1], imgs[2], imgs[3], metrics, outPath, 640);
       const outDims = peekPngDimensions(outPath);
       const sha256 = computeFileSha256(outPath);
+      recordVerifiedOutput(outPath, sha256, 'cut-pair:updated');
       const scaleRatio = Number(metrics.scaleRatio.toFixed(3));
       const centerDelta = Number(metrics.centerDelta.toFixed(3));
       nextCache.cutPairs[cardName] = {
         ...expectedCutEntry,
+        browserErrorCount: cutErrorCount,
         outWidth: outDims?.w ?? null,
         outHeight: outDims?.h ?? null,
         scaleRatio,
@@ -2618,6 +5183,7 @@ try {
         reason: cutDecision.reason,
         cutSec,
         frames: pairFrames,
+        browserErrorCount: cutErrorCount,
         scaleRatio,
         centerDelta,
         advisories: metrics.advisories,
@@ -2629,6 +5195,9 @@ try {
       for (const adv of metrics.advisories) {
         console.log(`  [REVIEW] Cut #${cIdx + 1} (${cutSec}s): ${adv}`);
       }
+    } catch (cutErr) {
+      delete nextCache.cutPairs[cardName];
+      throw cutErr;
     } finally {
       for (const tp of tmpCutPaths) {
         if (fs.existsSync(tp)) fs.unlinkSync(tp);
@@ -2636,54 +5205,115 @@ try {
     }
   }
 
-  for (const grp of COMPARE_GROUPS) {
-    const imgPaths = grp.items.map((n) => path.join(OUT_DIR, n));
-    for (const p of imgPaths) {
-      if (!fs.existsSync(p)) throw new Error(`Gate 2 阻断：COMPARE_GROUPS 缺少文件 ${p}`);
+  for (let gi = 0; gi < COMPARE_GROUPS.length; gi++) {
+    const grp = COMPARE_GROUPS[gi];
+    const imgPaths = validateCompareGroupInputs({ grp, outDir: OUT_DIR, verifiedOutputs: verifiedThisRunOutputs });
+    const outGrpPath = path.join(OUT_DIR, grp.name);
+    const grpReserved = collectReservedStillOutputPaths({
+      outDir: OUT_DIR,
+      activeTargets,
+      strips: STRIPS,
+      uniqueCuts,
+      compareGroups: COMPARE_GROUPS.filter((_, idx) => idx !== gi),
+      globalSafeZone: GLOBAL_SAFE_ZONE,
+      qaReportPath,
+      cacheManifestPath,
+    });
+    if (gridOutputMeta?.outputPath) {
+      grpReserved.push({
+        path: path.resolve(gridOutputMeta.outputPath),
+        kind: 'grid-out',
+        label: path.basename(gridOutputMeta.outputPath),
+      });
+    }
+    const grpCollision = detectGridOutputCollision({ gridOutputPath: outGrpPath, qaReportPath, cacheManifestPath, reservedOutputs: grpReserved });
+    if (grpCollision.collided) {
+      throw new Error(`Gate 2 阻断：COMPARE_GROUPS '${grp.name}' 与 ${grpCollision.kind} (${grpCollision.label}) 路径冲突`);
     }
     const labels = (grp.labels || grp.items.map((_, i) => String.fromCharCode(65 + i))).map((lb) => `${lb} ${CHOICE_REV_TAG}`);
-    composeContactGrid(imgPaths, path.join(OUT_DIR, grp.name), grp.tileWidth || 560, labels, 10, grp.columns || 0);
+    composeContactGrid(imgPaths, outGrpPath, grp.tileWidth || 560, labels, 10, grp.columns || 0);
+    const grpSha = computeFileSha256(outGrpPath);
+    recordVerifiedOutput(outGrpPath, grpSha, 'compare-group');
+    reportCompareGroups.push({
+      name: grp.name,
+      items: [...grp.items],
+      tileWidth: grp.tileWidth || 560,
+      columns: grp.columns || 0,
+      sha256: grpSha,
+    });
     console.log(`Generated multi-variant comparison grid ${grp.name} (${imgPaths.length} variants)`);
   }
 
   for (const mc of MOTION_CHECKS) {
-    const getThumb = (name) => {
-      if (thumbCache.has(name)) return thumbCache.get(name);
-      const img = decodePngRgb(path.join(OUT_DIR, name));
-      const th = resizeRgbBilinear(img.rgb, img.w, img.h, 64, 36);
-      thumbCache.set(name, th);
-      return th;
-    };
-    const diff = meanRgbDiff(getThumb(mc.a), getThumb(mc.b));
-    const minDiff = mc.minDiff ?? 1.0;
-    if (diff >= 0 && diff < minDiff) {
-      console.warn(`  [WARN] Motion check '${mc.label}' (${mc.a} -> ${mc.b}) pixel diff=${diff.toFixed(2)} < ${minDiff}，疑似静止或假运镜！`);
-    } else if (diff >= 0) {
-      console.log(`  [PASS] Motion check '${mc.label}': pixel diff=${diff.toFixed(2)}`);
+    const mcRes = evaluateMotionCheckItem({
+      mc,
+      outDir: OUT_DIR,
+      verifiedOutputs: verifiedThisRunOutputs,
+      thumbCache,
+    });
+    reportMotionChecks.push({
+      label: mcRes.label,
+      a: mcRes.a,
+      b: mcRes.b,
+      diff: mcRes.diff,
+      minDiff: mcRes.minDiff,
+      pass: mcRes.pass,
+    });
+    if (!mcRes.pass) {
+      console.warn(`  [WARN] Motion check '${mc.label}' (${mc.a} -> ${mc.b}) pixel diff=${mcRes.rawDiff.toFixed(2)} < ${mcRes.minDiff}，疑似静止或假运镜！`);
+    } else {
+      console.log(`  [PASS] Motion check '${mc.label}': pixel diff=${mcRes.rawDiff.toFixed(2)}`);
     }
   }
 
   // 同帧顺序一致性检查（单页持久 Chromium 上下文顺序跳帧 vs 独立冷启动单帧，--check-order / ORDER_CHECKS）
   const resolvedOrderChecks = [...ORDER_CHECKS];
-  if (typeof CLI_FLAGS['check-order'] === 'string' && CLI_FLAGS['check-order'].includes(',')) {
-    const [wf, tf] = CLI_FLAGS['check-order'].split(',').map((x) => Number(x.trim()));
-    if (Number.isFinite(wf) && Number.isFinite(tf)) {
-      resolvedOrderChecks.push({ warmFrame: wf, targetFrame: tf, label: `CLI(${wf}->${tf})`, maxChannelDiff: 2 });
-    }
+  const cliOrderCheck = parseCheckOrderFlag(CLI_FLAGS['check-order']);
+  if (cliOrderCheck) {
+    resolvedOrderChecks.push(cliOrderCheck);
   }
+
+  let firstOrderCheckError = null;
+  let orderFailStatus = 'pass';
   for (let oi = 0; oi < resolvedOrderChecks.length; oi++) {
     const oc = resolvedOrderChecks[oi];
     const orderProps = oc.inputProps ?? CLI_INPUT_PROPS;
     const comp = await getComp(orderProps);
-    const warmF = adaptAndClampTargetFrame({ frame: oc.warmFrame }, comp.durationInFrames).frame;
-    const targF = adaptAndClampTargetFrame({ frame: oc.targetFrame }, comp.durationInFrames).frame;
-    const seqWarm = path.join(OUT_DIR, `__tmp_order_warm_${oi}.png`);
-    const seqOut = path.join(OUT_DIR, `__tmp_order_seq_${oi}.png`);
-    const isoOut = path.join(OUT_DIR, `__tmp_order_iso_${oi}.png`);
+    const frameCheck = resolveOrderCheckFrames(oc, comp.durationInFrames);
+    if (!frameCheck.ok) {
+      const errMsg = `Gate 2 阻断：Order check '${oc.label}' 参数无效（${frameCheck.reason}）`;
+      reportOrderChecks.push({
+        label: oc.label,
+        compId: COMP_ID,
+        mode: 'invalid-order-frames',
+        verified: false,
+        status: 'failed',
+        pass: false,
+        reason: frameCheck.reason,
+        requestedWarmFrame: frameCheck.requestedWarmFrame,
+        requestedTargetFrame: frameCheck.requestedTargetFrame,
+        warmFrame: frameCheck.warmFrame,
+        targetFrame: frameCheck.targetFrame,
+        maxFrame: frameCheck.maxFrame,
+        maxChannelDiff: null,
+        meanDiff: null,
+        tol: oc.maxChannelDiff ?? 2,
+      });
+      if (!firstOrderCheckError) {
+        firstOrderCheckError = new Error(errMsg);
+        orderFailStatus = 'failed';
+      }
+      continue;
+    }
+    const warmF = frameCheck.warmFrame;
+    const targF = frameCheck.targetFrame;
+    const seqWarm = path.join(tmpWorkDir, `order_warm_${oi}.png`);
+    const seqOut = path.join(tmpWorkDir, `order_seq_${oi}.png`);
+    const isoOut = path.join(tmpWorkDir, `order_iso_${oi}.png`);
     let isoBrowser = null;
     try {
       const seqErrors = [];
-      await renderFramesInSinglePersistentPage({
+      const orderRenderRes = await renderFramesInSinglePersistentPage({
         serveUrl,
         composition: comp,
         inputProps: orderProps,
@@ -2694,29 +5324,111 @@ try {
         onBrowserLog: makeBrowserLogCollector(`orderSeq:${oc.label}`, seqErrors),
       });
       if (seqErrors.length > 0 && process.env.QA_ALLOW_BROWSER_ERRORS !== '1') {
-        throw new Error(`Gate 2 阻断：Order check '${oc.label}' 同页序列渲染捕获浏览器错误: ${seqErrors[0]}`);
+        const errMsg = `Gate 2 阻断：Order check '${oc.label}' 同页序列渲染捕获浏览器错误: ${seqErrors[0]}`;
+        reportOrderChecks.push({
+          label: oc.label,
+          compId: COMP_ID,
+          mode: orderRenderRes?.usedFallback ? 'public-renderStill-fallback' : 'single-persistent-page-vs-cold-boot',
+          verified: false,
+          status: 'failed',
+          pass: false,
+          reason: errMsg,
+          requestedWarmFrame: frameCheck.requestedWarmFrame,
+          requestedTargetFrame: frameCheck.requestedTargetFrame,
+          warmFrame: warmF,
+          targetFrame: targF,
+          maxChannelDiff: null,
+          meanDiff: null,
+          tol: oc.maxChannelDiff ?? 2,
+        });
+        if (!firstOrderCheckError) {
+          firstOrderCheckError = new Error(errMsg);
+          orderFailStatus = 'failed';
+        }
+        continue;
       }
-      isoBrowser = await openBrowser('chrome', browserLaunchOpts);
-      await renderStill({ composition: comp, serveUrl, frame: targF, inputProps: orderProps, output: isoOut, chromiumOptions, puppeteerInstance: isoBrowser });
-      const seqImg = decodePngRgb(seqOut);
-      const isoImg = decodePngRgb(isoOut);
-      const maxD = maxRgbChannelDiff(seqImg.rgb, isoImg.rgb);
-      const meanD = meanRgbDiff(seqImg.rgb, isoImg.rgb);
+
       const tol = oc.maxChannelDiff ?? 2;
+      let maxD = null;
+      let meanD = null;
+      if (!orderRenderRes?.usedFallback) {
+        const isoErrors = [];
+        isoBrowser = await openBrowser('chrome', browserLaunchOpts);
+        await renderStill({
+          composition: comp,
+          serveUrl,
+          frame: targF,
+          inputProps: orderProps,
+          output: isoOut,
+          chromiumOptions,
+          puppeteerInstance: isoBrowser,
+          onBrowserLog: makeBrowserLogCollector(`orderIso:${oc.label}`, isoErrors),
+        });
+        if (isoErrors.length > 0 && process.env.QA_ALLOW_BROWSER_ERRORS !== '1') {
+          const errMsg = `Gate 2 阻断：Order check '${oc.label}' 冷启动渲染捕获浏览器错误: ${isoErrors[0]}`;
+          reportOrderChecks.push({
+            label: oc.label,
+            compId: COMP_ID,
+            mode: 'single-persistent-page-vs-cold-boot',
+            verified: false,
+            status: 'failed',
+            pass: false,
+            reason: errMsg,
+            requestedWarmFrame: frameCheck.requestedWarmFrame,
+            requestedTargetFrame: frameCheck.requestedTargetFrame,
+            warmFrame: warmF,
+            targetFrame: targF,
+            maxChannelDiff: null,
+            meanDiff: null,
+            tol,
+          });
+          if (!firstOrderCheckError) {
+            firstOrderCheckError = new Error(errMsg);
+            orderFailStatus = 'failed';
+          }
+          continue;
+        }
+        const seqImg = decodePngRgb(seqOut);
+        const isoImg = decodePngRgb(isoOut);
+        maxD = maxRgbChannelDiff(seqImg.rgb, isoImg.rgb);
+        meanD = meanRgbDiff(seqImg.rgb, isoImg.rgb);
+      }
+
+      const orderOutcome = evaluateOrderCheckOutcome({
+        usedFallback: Boolean(orderRenderRes?.usedFallback),
+        fallbackReason: orderRenderRes?.fallbackReason || null,
+        maxChannelDiff: maxD,
+        tol,
+      });
+
       reportOrderChecks.push({
         label: oc.label,
         compId: COMP_ID,
-        mode: 'single-persistent-page-vs-cold-boot',
+        mode: orderRenderRes?.usedFallback ? 'public-renderStill-fallback' : 'single-persistent-page-vs-cold-boot',
+        verified: orderOutcome.verified,
+        status: orderOutcome.status,
+        pass: orderOutcome.pass,
+        reason: orderOutcome.reason,
+        requestedWarmFrame: frameCheck.requestedWarmFrame,
+        requestedTargetFrame: frameCheck.requestedTargetFrame,
         warmFrame: warmF,
         targetFrame: targF,
         maxChannelDiff: maxD,
-        meanDiff: Number(meanD.toFixed(3)),
+        meanDiff: meanD === null ? null : Number(meanD.toFixed(3)),
         tol,
-        pass: maxD >= 0 && maxD <= tol,
       });
-      if (maxD < 0 || maxD > tol) {
-        throw new Error(`Gate 2 阻断：Order check '${oc.label}' 同页持久上下文 (${warmF}->${targF}) 与冷启动单帧 (${targF}) 不一致 (maxChannelDiff=${maxD} > ${tol}, meanDiff=${meanD.toFixed(2)})`);
+
+      if (!orderOutcome.pass) {
+        const errMsg = orderOutcome.status === 'unverified'
+          ? `Gate 2 阻断：Order check '${oc.label}' 无法在同持久页执行（后备独立 renderStill 无法验证同页跳帧状态隔离），已标记为 unverified (${orderOutcome.reason})`
+          : `Gate 2 阻断：Order check '${oc.label}' 同页持久上下文 (${warmF}->${targF}) 与冷启动单帧 (${targF}) 不一致 (maxChannelDiff=${maxD} > ${tol}, meanDiff=${meanD === null ? 'n/a' : meanD.toFixed(2)})`;
+        if (!firstOrderCheckError) {
+          firstOrderCheckError = new Error(errMsg);
+          orderFailStatus = orderOutcome.status;
+        }
+        continue;
       }
+
       console.log(`  [PASS] Order check '${oc.label}' (single-page ${warmF}->${targF} vs cold ${targF}): maxChannelDiff=${maxD} (<= ${tol})`);
     } finally {
       if (isoBrowser) await isoBrowser.close({ silent: true });
@@ -2726,47 +5438,63 @@ try {
     }
   }
 
+  const totalCheckedItems = computeCheckedItemsCount({
+    targets: reportTargets,
+    strips: reportStrips,
+    cutPairs: reportCuts,
+    orderChecks: reportOrderChecks,
+    compareGroups: reportCompareGroups,
+    motionChecks: reportMotionChecks,
+  });
+  if (totalCheckedItems === 0) {
+    throw new Error('Gate 2 阻断：本轮未检查任何审片项（targets/strips/cutPairs/orderChecks/compareGroups/motionChecks 均为空），拒绝输出 pass:true');
+  }
+
+  if (tmpWorkDir && fs.existsSync(tmpWorkDir)) {
+    fs.rmSync(tmpWorkDir, { recursive: true, force: true });
+    tmpWorkDir = null;
+  }
+  verifyDeliveredPngOutputsIntact({
+    outDir: OUT_DIR,
+    gridOutputMeta,
+    reportCompareGroups,
+    verifiedOutputs: verifiedThisRunOutputs,
+  });
+
   fs.writeFileSync(cacheManifestPath, JSON.stringify(nextCache, null, 2) + '\n', 'utf8');
-  const qaReportPath = path.join(OUT_DIR, 'qa_stills_report.json');
-  fs.writeFileSync(
-    qaReportPath,
-    JSON.stringify(
-      {
-        version: '3.18.0',
-        compId: COMP_ID,
-        width: baseComp.width,
-        height: baseComp.height,
-        fps: baseComp.fps,
-        durationInFrames: baseComp.durationInFrames,
-        onlyRange: onlyRange ? `${onlyRange.startSec}-${onlyRange.endSec}` : null,
-        stampHud: STAMP_HUD,
-        choiceRevision: Number(SAVED_PROJECT_CHOICES?.revision || 0),
-        mediaAssetHash,
-        publicAssetHash: mediaAssetHash,
-        sourceCodeHash,
-        timeline: {
-          sceneCount: TIMELINE_META.scenes.length,
-          contentDurationSec: TIMELINE_META.contentDurationSec,
-          showCredit: TIMELINE_META.showCredit,
-          creditDurationSec: TIMELINE_META.creditDurationSec,
-          cuts: TIMELINE_META.cuts,
-          scenes: TIMELINE_META.scenes.map((s) => ({ id: s.id, startSec: s.startSec, endSec: s.endSec })),
-        },
-        targets: reportTargets,
-        strips: reportStrips,
-        cutPairs: reportCuts,
-        orderChecks: reportOrderChecks,
-        auditedAtIso: new Date().toISOString(),
-      },
-      null,
-      2
-    ) + '\n',
-    'utf8'
-  );
+  writeQaStillsReportFile(firstOrderCheckError ? orderFailStatus : 'pass', !firstOrderCheckError, firstOrderCheckError ? firstOrderCheckError.message : null);
+  if (firstOrderCheckError) {
+    reportWrittenForFailure = true;
+    throw firstOrderCheckError;
+  }
   console.log(`QA_STILLS_AND_CROPS_OK=1 (report=${qaReportPath})`);
+} catch (err) {
+  if (cacheManifestPath && nextCache) {
+    try {
+      fs.mkdirSync(path.dirname(cacheManifestPath), { recursive: true });
+      fs.writeFileSync(cacheManifestPath, JSON.stringify(nextCache, null, 2) + '\n', 'utf8');
+    } catch {
+      // ignore secondary cache persistence error
+    }
+  }
+  if (!reportWrittenForFailure) {
+    try {
+      writeQaStillsReportFile('failed', false, err?.message || String(err));
+    } catch {
+      // ignore secondary report write error
+    }
+  }
+  throw err;
 } finally {
   if (sharedBrowser) {
     await sharedBrowser.close({ silent: true });
+  }
+  if (tmpWorkDir && fs.existsSync(tmpWorkDir)) {
+    try {
+      fs.rmSync(tmpWorkDir, { recursive: true, force: true });
+    } catch {
+      // ignore temp dir cleanup errors in finally
+    }
   }
   if (serveUrl && !/^https?:\/\//i.test(serveUrl)) {
     const resolvedBundle = path.resolve(serveUrl);

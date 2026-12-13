@@ -120,10 +120,10 @@ void main() {
     col *= vec3(1.0 + u_warmth * 0.12, 1.0 + u_warmth * 0.02, 1.0 - u_warmth * 0.12);
   }
 
-  // 电影影调映射（0 = 经典高光柔滚降向下兼容，1 = ACES Filmic 真 HDR 压域）
+  // 电影影调映射（0 = 经典高光柔滚降，1 = ACES Filmic 真 HDR 压域，2 = 直通不重复压域）
   if (u_toneMap == 1) {
     col = acesFilmic(max(col, vec3(0.0)));
-  } else {
+  } else if (u_toneMap == 0) {
     col = col / (1.0 + max(vec3(0.0), col - 0.85) * 0.48);
   }
 
@@ -142,9 +142,9 @@ void main() {
     col *= vig;
   }
 
-  // 可选确定性胶片细颗粒（按 15Hz 电影微粒节奏跳动，避免逐帧高频闪烁）
+  // 可选确定性胶片细颗粒（按 15Hz 电影微粒节奏跳动并折回防长片浮点精度衰减）
   if (u_grain > 0.0005) {
-    float g = (hash21(v_uv * u_res + floor(u_time * 15.0) * 19.37) - 0.5) * u_grain;
+    float g = (hash21(v_uv * u_res + mod(floor(u_time * 15.0), 1024.0) * 19.37) - 0.5) * u_grain;
     col += g;
   }
 
@@ -178,8 +178,8 @@ export interface ShaderCanvasProps {
   anamorphic?: number;
   /** 边缘镜头微色散强度（默认 0.0022） */
   chromaticAberration?: number;
-  /** 影调映射：'soft-rolloff'（默认兼容原有着色器）| 'aces'（ACES Filmic 真 HDR 电影影调） */
-  toneMap?: 'soft-rolloff' | 'aces';
+  /** 影调映射：'soft-rolloff'（默认兼容原有着色器）| 'aces'（ACES Filmic 真 HDR 电影影调）| 'none'（直通，供已自行压域的着色器使用） */
+  toneMap?: 'soft-rolloff' | 'aces' | 'none';
   /** 曝光倍率（默认 1.0） */
   exposure?: number;
   /** 对比度（默认 1.0） */
@@ -380,7 +380,13 @@ function compileProgram(gl: WebGL2RenderingContext, fragSrc: string): WebGLProgr
     return sh;
   };
   const vs = compile(gl.VERTEX_SHADER, VERT_SRC);
-  const fs = compile(gl.FRAGMENT_SHADER, fragSrc);
+  let fs: WebGLShader;
+  try {
+    fs = compile(gl.FRAGMENT_SHADER, fragSrc);
+  } catch (err) {
+    gl.deleteShader(vs);
+    throw err;
+  }
   const program = gl.createProgram()!;
   gl.attachShader(program, vs);
   gl.attachShader(program, fs);
@@ -388,7 +394,9 @@ function compileProgram(gl: WebGL2RenderingContext, fragSrc: string): WebGLProgr
   gl.deleteShader(vs);
   gl.deleteShader(fs);
   if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-    throw new Error(`WebGL2 Program Link Error:\n${gl.getProgramInfoLog(program)}`);
+    const linkLog = gl.getProgramInfoLog(program);
+    gl.deleteProgram(program);
+    throw new Error(`WebGL2 Program Link Error:\n${linkLog}`);
   }
   return program;
 }
@@ -412,7 +420,7 @@ export const ShaderCanvas: React.FC<ShaderCanvasProps> = ({
   bloomTint = [1.06, 0.99, 0.93],
   anamorphic = 0,
   chromaticAberration = 0.0022,
-  toneMap = 'soft-rolloff',
+  toneMap,
   exposure = 1,
   contrast = 1,
   saturation = 1,
@@ -427,11 +435,15 @@ export const ShaderCanvas: React.FC<ShaderCanvasProps> = ({
   const renderW = width ?? compW;
   const renderH = height ?? compH;
   const sec = frame / fps - timeOffset;
+  const resolvedToneMap: 'soft-rolloff' | 'aces' | 'none' =
+    toneMap ?? (fragmentShader.includes('u_skipFilmGrade') ? 'aces' : 'soft-rolloff');
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [contextEpoch, setContextEpoch] = useState(0);
   const contextLostRef = useRef(false);
+  const disposingRef = useRef(false);
   const pendingRestoreHandleRef = useRef<number | null>(null);
+  const restoreTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const glStateRef = useRef<{
     gl: WebGL2RenderingContext;
     sceneProg: WebGLProgram;
@@ -457,6 +469,10 @@ export const ShaderCanvas: React.FC<ShaderCanvasProps> = ({
   } | null>(null);
 
   const releasePendingRestore = () => {
+    if (restoreTimerRef.current !== null) {
+      clearTimeout(restoreTimerRef.current);
+      restoreTimerRef.current = null;
+    }
     const h = pendingRestoreHandleRef.current;
     if (h !== null) {
       pendingRestoreHandleRef.current = null;
@@ -464,16 +480,41 @@ export const ShaderCanvas: React.FC<ShaderCanvasProps> = ({
     }
   };
 
+  const triggerContextAwait = (reason: string) => {
+    contextLostRef.current = true;
+    if (pendingRestoreHandleRef.current === null) {
+      pendingRestoreHandleRef.current = delayRender(reason);
+    }
+    if (restoreTimerRef.current === null) {
+      restoreTimerRef.current = setTimeout(() => {
+        restoreTimerRef.current = null;
+        try {
+          cancelRender(new Error(`${reason} timed out after 8000ms.`));
+        } catch {
+          // cancelRender throws intentionally after recording failure
+        }
+        releasePendingRestore();
+      }, 8000);
+    }
+  };
+
   useEffect(() => {
+    disposingRef.current = false;
     const canvas = canvasRef.current;
     if (!canvas) return undefined;
     const onLost = (e: Event) => {
+      if (disposingRef.current) return;
       e.preventDefault();
-      contextLostRef.current = true;
       glStateRef.current = null;
       console.warn('ShaderCanvas: WebGL2 context lost, awaiting restore...');
+      triggerContextAwait('ShaderCanvas waiting for WebGL2 context restore');
     };
     const onRestored = () => {
+      if (disposingRef.current) return;
+      if (restoreTimerRef.current !== null) {
+        clearTimeout(restoreTimerRef.current);
+        restoreTimerRef.current = null;
+      }
       contextLostRef.current = false;
       glStateRef.current = null;
       setContextEpoch((v) => v + 1);
@@ -481,6 +522,7 @@ export const ShaderCanvas: React.FC<ShaderCanvasProps> = ({
     canvas.addEventListener('webglcontextlost', onLost);
     canvas.addEventListener('webglcontextrestored', onRestored);
     return () => {
+      disposingRef.current = true;
       canvas.removeEventListener('webglcontextlost', onLost);
       canvas.removeEventListener('webglcontextrestored', onRestored);
       releasePendingRestore();
@@ -518,43 +560,15 @@ export const ShaderCanvas: React.FC<ShaderCanvasProps> = ({
 
     // 必须在上下文重建完成并真正重绘（且 gl.finish）之后再 continueRender，严禁先放行截帧导致白屏/黑帧
     const waitForContextRestore = (reason: string) => {
-      if (pendingRestoreHandleRef.current === null) {
-        pendingRestoreHandleRef.current = delayRender(reason);
-      }
-      let timerId: ReturnType<typeof setTimeout> | null = null;
-      const onAwaitRestored = () => {
-        if (timerId !== null) {
-          clearTimeout(timerId);
-          timerId = null;
-        }
-        contextLostRef.current = false;
-        glStateRef.current = null;
-        setContextEpoch((v) => v + 1);
-      };
-      canvas.addEventListener('webglcontextrestored', onAwaitRestored, { once: true });
-      timerId = setTimeout(() => {
-        canvas.removeEventListener('webglcontextrestored', onAwaitRestored);
-        try {
-          cancelRender(new Error(`${reason} timed out after 8000ms.`));
-        } catch {
-          // cancelRender throws intentionally after recording failure
-        }
-        releasePendingRestore();
-      }, 8000);
-      return () => {
-        canvas.removeEventListener('webglcontextrestored', onAwaitRestored);
-        if (timerId !== null) {
-          clearTimeout(timerId);
-          timerId = null;
-        }
-      };
+      triggerContextAwait(reason);
+      return undefined;
     };
 
     const useBloom = bloom > 0.005;
     const usePost =
       useBloom ||
       chromaticAberration > 0.0001 ||
-      toneMap === 'aces' ||
+      resolvedToneMap === 'aces' ||
       vignette > 0.001 ||
       filmGrain > 0.0005 ||
       Math.abs(exposure - 1) > 0.001 ||
@@ -728,7 +742,7 @@ export const ShaderCanvas: React.FC<ShaderCanvasProps> = ({
     const { uRes, uTime, uSkipGrade, custom } = state.sceneUniforms;
     if (uRes) gl.uniform2f(uRes, renderW, renderH);
     if (uTime) gl.uniform1f(uTime, sec);
-    if (uSkipGrade) gl.uniform1i(uSkipGrade, toneMap === 'aces' ? 1 : 0);
+    if (uSkipGrade) gl.uniform1i(uSkipGrade, usePost && resolvedToneMap !== 'none' ? 1 : 0);
 
     for (let i = 0; i < custom.length; i++) {
       const entry = custom[i];
@@ -804,7 +818,7 @@ export const ShaderCanvas: React.FC<ShaderCanvasProps> = ({
     if (cu.uBloomStrength) gl.uniform1f(cu.uBloomStrength, useBloom ? bloom : 0);
     if (cu.uBloomTint) gl.uniform3f(cu.uBloomTint, bloomTint[0], bloomTint[1], bloomTint[2]);
     if (cu.uCaStrength) gl.uniform1f(cu.uCaStrength, chromaticAberration);
-    if (cu.uToneMap) gl.uniform1i(cu.uToneMap, toneMap === 'aces' ? 1 : 0);
+    if (cu.uToneMap) gl.uniform1i(cu.uToneMap, resolvedToneMap === 'aces' ? 1 : resolvedToneMap === 'none' ? 2 : 0);
     if (cu.uExposure) gl.uniform1f(cu.uExposure, exposure);
     if (cu.uContrast) gl.uniform1f(cu.uContrast, contrast);
     if (cu.uSaturation) gl.uniform1f(cu.uSaturation, saturation);
@@ -836,7 +850,7 @@ export const ShaderCanvas: React.FC<ShaderCanvasProps> = ({
     bloomTint,
     anamorphic,
     chromaticAberration,
-    toneMap,
+    resolvedToneMap,
     exposure,
     contrast,
     saturation,

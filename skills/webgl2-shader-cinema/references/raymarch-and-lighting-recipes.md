@@ -67,7 +67,7 @@ vec3 filmGrade(vec3 col, vec2 uv) {
 ```
 
 ## 6. 跨层点光源联动与 Rack-Focus 景深配方（TerrainSandboxCanvas v3.16）
-- **跨层 `pointLight`**：当 `ParticleSculptureCanvas` 中的提灯或光核靠近 `TerrainSandboxCanvas` 沙盘时，通过 `pointLight={{ pos: worldPos, color: [1.0, 0.65, 0.28], intensity: 1.4, radius: 3.2 }}` 将世界坐标点光源注入地形 `FRAG_SRC`，实现人物火光/星核在岩脊与河谷壁面的实时距离平方反比漫反射照明；
+- **跨层 `pointLight`**：当 `ParticleSculptureCanvas` 中的提灯或光核靠近 `TerrainSandboxCanvas` 沙盘时，通过 `pointLight={{ pos: worldPos, color: [1.0, 0.65, 0.28], intensity: 1.4, radius: 3.2 }}` 将世界坐标点光源注入地形 `FRAG_SRC`，实现人物火光/星核在岩脊与河谷壁面的实时按半径指数衰减（`exp(-lDist / max(0.08, u_lightRad))`）漫反射照明；
 - **同源景深拉焦（`focusDistance` / `aperture`）**：给相机及地形/点云同时传入相同的 `focusDistance` 与 `aperture` 参数，地形地貌与 3D 标牌、粒子景深失焦圈即可随 `CinemaCameraRig` 同频平滑移焦，消除多层拼贴的塑料硬边。
 
 ## 7. 屏幕空间各向同性反投影：航拍“万家灯火”防横向拉伸与防桥底条形码（v3.17）

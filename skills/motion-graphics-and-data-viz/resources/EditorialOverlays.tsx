@@ -34,7 +34,7 @@ export const CinemaSealBadge: React.FC<CinemaSealBadgeProps> = ({
   size = 54,
   color = '#D64236',
   backdropColor = 'rgba(182, 34, 28, 0.16)',
-  fontFamily = '"NotoSerifSC", "Source Han Serif SC", "Songti SC", "STSong", Georgia, serif',
+  fontFamily = '"ZCOOLXiaoWei", "NotoSerifSC", "Source Han Serif SC", "Songti SC", "STSong", Georgia, serif',
   opacity = 0.9,
 }) => {
   const chars = Array.from<string>(text).slice(0, 4);
@@ -63,6 +63,7 @@ export const CinemaSealBadge: React.FC<CinemaSealBadgeProps> = ({
             fontSize: chars.length > 2 ? size * 0.34 : size * 0.42,
             lineHeight: 1.05,
             fontWeight: 700,
+            fontSynthesis: 'none',
             color,
           }}
         >
@@ -85,9 +86,9 @@ export type EditorialFontPreset =
 
 const EDITORIAL_FONT_PRESETS: Record<EditorialFontPreset, { title: string; sub: string; weight: number }> = {
   'epic-serif': {
-    title: '"SourceHanHeavy", "NotoSerifSC", "ZCOOLXiaoWei", "Source Han Serif SC", "Songti SC", "STSong", Georgia, serif',
+    title: '"ZCOOLXiaoWei", "SourceHanHeavy", "NotoSerifSC", "Source Han Serif SC", "Songti SC", "STSong", Georgia, serif',
     sub: '"ZCOOLXiaoWei", "NotoSansSC", "Source Han Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif',
-    weight: 800,
+    weight: 400,
   },
   'brush-monument': {
     title: '"MaShanZheng", "ZhiMangXing", "Source Han Serif SC", "Songti SC", serif',
@@ -95,7 +96,7 @@ const EDITORIAL_FONT_PRESETS: Record<EditorialFontPreset, { title: string; sub: 
     weight: 400,
   },
   'calligraphy-kaiti': {
-    title: '"LXGWWenKai", "ZCOOLXiaoWei", "MaShanZheng", "STKaitiLocal", "STKaiti", "Kaiti SC", "KaiTi", "NotoSerifSC", serif',
+    title: '"MaShanZheng", "ZCOOLXiaoWei", "LXGWWenKai", "STKaitiLocal", "STKaiti", "Kaiti SC", "KaiTi", "NotoSerifSC", serif',
     sub: '"ZCOOLXiaoWei", "NotoSerifSC", "Source Han Serif SC", "Songti SC", serif',
     weight: 400,
   },
@@ -120,9 +121,9 @@ const EDITORIAL_FONT_PRESETS: Record<EditorialFontPreset, { title: string; sub: 
     weight: 400,
   },
   'modern-geometric-sans': {
-    title: '"NotoSansSC", "ZCOOLQingKeHuangYou", "Source Han Sans SC", "PingFang SC", "Inter", system-ui, sans-serif',
+    title: '"ZCOOLQingKeHuangYou", "NotoSansSC", "Source Han Sans SC", "PingFang SC", "Microsoft YaHei", "Inter", system-ui, sans-serif',
     sub: '"Inter", "NotoSansSC", "Source Han Sans SC", "PingFang SC", sans-serif',
-    weight: 700,
+    weight: 400,
   },
 };
 
@@ -652,7 +653,7 @@ export const VerticalScrollColumns: React.FC<VerticalScrollColumnsProps> = ({
   endSec,
   tone = 'dark-bg',
   accentColor,
-  fontFamily = '"NotoSerifSC", "Source Han Serif SC", "Songti SC", "STSong", Georgia, serif',
+  fontFamily = '"ZCOOLXiaoWei", "NotoSerifSC", "Source Han Serif SC", "Songti SC", "STSong", Georgia, serif',
   subtitleFontFamily = '"NotoSansSC", "Source Han Sans SC", "PingFang SC", "Microsoft YaHei", "Inter", system-ui, sans-serif',
   zIndex = 26,
 }) => {
@@ -668,6 +669,12 @@ export const VerticalScrollColumns: React.FC<VerticalScrollColumnsProps> = ({
   if (op <= 0.005) return null;
 
   const resScale = Math.min(width / 1920, height / 1080);
+  const availH = Math.round(height * 0.74);
+  const maxColChars = Math.max(1, ...columns.map((c) => Array.from(c.text).length));
+  const colFontSize = Math.max(
+    Math.round(24 * resScale),
+    Math.min(Math.round(58 * resScale), Math.floor(availH / (maxColChars * 1.24)))
+  );
   const isDark = tone === 'dark-bg';
   const hiCol = accentColor ?? (isDark ? '#FCE6C2' : '#B53B28');
   const normCol = isDark ? '#EFE9DC' : '#1E222A';
@@ -690,6 +697,7 @@ export const VerticalScrollColumns: React.FC<VerticalScrollColumnsProps> = ({
           position: 'absolute',
           top: Math.round(height * 0.14),
           left: Math.round(width * 0.085),
+          maxHeight: availH,
           display: 'flex',
           gap: Math.round(54 * resScale),
           alignItems: 'flex-start',
@@ -701,6 +709,7 @@ export const VerticalScrollColumns: React.FC<VerticalScrollColumnsProps> = ({
               <div
                 style={{
                   writingMode: 'vertical-rl',
+                  maxHeight: availH,
                   fontFamily: subtitleFontFamily,
                   fontSize: Math.round(19 * resScale),
                   letterSpacing: '0.4em',
@@ -726,8 +735,10 @@ export const VerticalScrollColumns: React.FC<VerticalScrollColumnsProps> = ({
               key={idx}
               style={{
                 writingMode: 'vertical-rl',
+                maxHeight: availH,
                 fontFamily,
-                fontSize: Math.round(58 * resScale),
+                fontSynthesis: 'none',
+                fontSize: colFontSize,
                 letterSpacing: '0.2em',
                 color: col.highlight ? hiCol : normCol,
                 opacity: p,
@@ -770,7 +781,7 @@ export const ThreePillarTakeaways: React.FC<ThreePillarTakeawaysProps> = ({
   endSec,
   tone = 'dark-bg',
   accentColor = '#D64236',
-  fontFamily = '"NotoSerifSC", "Source Han Serif SC", "Songti SC", "STSong", Georgia, serif',
+  fontFamily = '"ZCOOLXiaoWei", "NotoSerifSC", "Source Han Serif SC", "Songti SC", "STSong", Georgia, serif',
   bodyFontFamily = '"NotoSansSC", "Source Han Sans SC", "PingFang SC", "Microsoft YaHei", "Inter", system-ui, sans-serif',
   zIndex = 26,
 }) => {
@@ -843,6 +854,7 @@ export const ThreePillarTakeaways: React.FC<ThreePillarTakeawaysProps> = ({
                 fontFamily,
                 fontSize: Math.round(32 * resScale),
                 fontWeight: 700,
+                fontSynthesis: 'none',
                 color: titleCol,
                 letterSpacing: '0.1em',
                 textShadow: isDark ? '0 3px 14px rgba(0,0,0,0.86)' : undefined,

@@ -217,7 +217,8 @@ void main() {
   float edgeMag = clamp(length(vec2(gx, gy)) * 2.45, 0.0, 1.0);
 
   vec3 nrm = normalize(vec3(-gx * u_reliefStrength * 2.6, -gy * u_reliefStrength * 2.6, 1.0));
-  vec3 lDir = normalize(u_lightDir);
+  float lLen = length(u_lightDir);
+  vec3 lDir = lLen > 1e-5 ? (u_lightDir / lLen) : vec3(0.0, 0.0, 1.0);
   float ndotl = clamp(dot(nrm, lDir), 0.0, 1.0);
   float rim = pow(clamp(1.0 - nrm.z, 0.0, 1.0), 1.35) * u_rimStrength;
 
@@ -376,6 +377,11 @@ export const VideoStardustCanvas: React.FC<VideoStardustCanvasProps> = ({
   const sec = frame / fps;
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [contextEpoch, setContextEpoch] = useState(0);
+  const contextLostRef = useRef(false);
+  const disposingRef = useRef(false);
+  const pendingRestoreHandleRef = useRef<number | null>(null);
+  const restoreTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const glRef = useRef<VideoStardustGlState | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const seqRef = useRef(0);
@@ -386,6 +392,36 @@ export const VideoStardustCanvas: React.FC<VideoStardustCanvasProps> = ({
     h: number;
     seq: number;
   } | null>(null);
+
+  const releasePendingRestore = () => {
+    if (restoreTimerRef.current !== null) {
+      clearTimeout(restoreTimerRef.current);
+      restoreTimerRef.current = null;
+    }
+    const h = pendingRestoreHandleRef.current;
+    if (h !== null) {
+      pendingRestoreHandleRef.current = null;
+      continueRender(h);
+    }
+  };
+
+  const triggerContextAwait = (reason: string) => {
+    contextLostRef.current = true;
+    if (pendingRestoreHandleRef.current === null) {
+      pendingRestoreHandleRef.current = delayRender(reason);
+    }
+    if (restoreTimerRef.current === null) {
+      restoreTimerRef.current = setTimeout(() => {
+        restoreTimerRef.current = null;
+        try {
+          cancelRender(new Error(`${reason} timed out after 8000ms.`));
+        } catch {
+          // cancelRender throws intentionally after recording failure
+        }
+        releasePendingRestore();
+      }, 8000);
+    }
+  };
 
   useEffect(() => {
     const locks = pendingReleasesRef.current;
@@ -408,18 +444,24 @@ export const VideoStardustCanvas: React.FC<VideoStardustCanvasProps> = ({
     return null;
   }, [sourceKind, src]);
 
+  // Strictly gate loading by visibility boolean to avoid reloading on every animated opacity step
+  const isVisible = opacity > 0.004;
+
   // Load image / sequence frame with strict Remotion delayRender synchronization (fail loudly on missing frame)
   useEffect(() => {
-    if (opacity <= 0.004 || sourceKind === 'video') {
+    if (!isVisible || sourceKind === 'video') {
       if (sourceKind !== 'video') setActiveMedia(null);
       return;
     }
     if (!activeImageUrl) {
-      cancelRender(
-        new Error(
-          `VideoStardustCanvas missing ${sourceKind === 'sequence' ? 'sequence spec' : 'src'} while opacity=${opacity.toFixed(3)}`
-        )
+      const err = new Error(
+        `VideoStardustCanvas missing ${sourceKind === 'sequence' ? 'sequence spec' : 'src'} while opacity=${opacity.toFixed(3)}`
       );
+      try {
+        cancelRender(err);
+      } catch {
+        // ignore cancelRender unavailability outside Remotion render
+      }
       return;
     }
     const mySeq = ++seqRef.current;
@@ -443,21 +485,36 @@ export const VideoStardustCanvas: React.FC<VideoStardustCanvasProps> = ({
         setActiveMedia({ el: img, w: img.naturalWidth || 1, h: img.naturalHeight || 1, seq: mySeq });
       })
       .catch((err) => {
-        if (!cancelled) setActiveMedia(null);
-        releaseOwn();
-        cancelRender(err instanceof Error ? err : new Error(`VideoStardustCanvas failed to load ${activeImageUrl}: ${String(err)}`));
+        if (cancelled) {
+          releaseOwn();
+          return;
+        }
+        setActiveMedia(null);
+        settled = true;
+        pendingReleasesRef.current.delete(mySeq);
+        const failure = err instanceof Error ? err : new Error(`VideoStardustCanvas failed to load ${activeImageUrl}: ${String(err)}`);
+        try {
+          cancelRender(failure);
+        } catch {
+          continueRender(handle);
+        }
       });
     return () => {
       cancelled = true;
       releaseOwn();
     };
-  }, [activeImageUrl, opacity, sourceKind]);
+  }, [activeImageUrl, isVisible, sourceKind]);
 
   // Deterministic seek for 'video' source mode (fail loudly via cancelRender on missing/corrupt/timed-out video)
   useEffect(() => {
-    if (sourceKind !== 'video' || opacity <= 0.004) return;
+    if (sourceKind !== 'video' || !isVisible) return;
     if (!activeVideoUrl) {
-      cancelRender(new Error(`VideoStardustCanvas missing src for sourceKind="video" while opacity=${opacity.toFixed(3)}`));
+      const err = new Error(`VideoStardustCanvas missing src for sourceKind="video" while opacity=${opacity.toFixed(3)}`);
+      try {
+        cancelRender(err);
+      } catch {
+        // ignore cancelRender unavailability outside Remotion render
+      }
       return;
     }
     let vid = videoRef.current;
@@ -503,29 +560,42 @@ export const VideoStardustCanvas: React.FC<VideoStardustCanvasProps> = ({
     };
 
     const failVideo = (reason: string) => {
+      if (cancelled) {
+        cleanupListeners();
+        releaseOwn();
+        return;
+      }
       if (settled || deferredToDraw) return;
       cleanupListeners();
-      if (!cancelled) setActiveMedia(null);
-      releaseOwn();
-      cancelRender(new Error(`VideoStardustCanvas video failed (${activeVideoUrl}): ${reason}`));
+      setActiveMedia(null);
+      settled = true;
+      pendingReleasesRef.current.delete(mySeq);
+      const failure = new Error(`VideoStardustCanvas video failed (${activeVideoUrl}): ${reason}`);
+      try {
+        cancelRender(failure);
+      } catch {
+        continueRender(handle);
+      }
     };
 
     const succeed = () => {
+      if (cancelled) {
+        cleanupListeners();
+        releaseOwn();
+        return;
+      }
       if (settled || deferredToDraw) return;
       if (!vid || vid.videoWidth <= 0 || vid.videoHeight <= 0) {
         failVideo('decoded video frame has zero dimensions');
         return;
       }
       cleanupListeners();
-      if (cancelled) {
-        releaseOwn();
-        return;
-      }
       deferredToDraw = true;
       setActiveMedia({ el: vid, w: vid.videoWidth, h: vid.videoHeight, seq: mySeq });
     };
 
     const onError = () => {
+      if (cancelled || settled) return;
       const mediaErr = vid?.error;
       const detail = mediaErr
         ? `media error code ${mediaErr.code}${mediaErr.message ? ` (${mediaErr.message})` : ''}`
@@ -539,8 +609,8 @@ export const VideoStardustCanvas: React.FC<VideoStardustCanvasProps> = ({
     const doSeek = () => {
       if (!vid || cancelled || settled) return;
       const dur = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : 60;
-      const targetTime = Math.max(0, Math.min(dur - 0.02, (sec - videoStartSec) * videoPlaybackRate));
-      if (Math.abs(vid.currentTime - targetTime) < 0.008 && vid.readyState >= 2) {
+      const targetTime = Math.max(0, Math.min(Math.max(0, dur - 1 / 120), (sec - videoStartSec) * videoPlaybackRate));
+      if (Math.abs(vid.currentTime - targetTime) < 0.0005 && vid.readyState >= 2) {
         succeed();
         return;
       }
@@ -577,19 +647,65 @@ export const VideoStardustCanvas: React.FC<VideoStardustCanvasProps> = ({
       cleanupListeners();
       releaseOwn();
     };
-  }, [sourceKind, activeVideoUrl, sec, videoStartSec, videoPlaybackRate, opacity]);
+  }, [sourceKind, activeVideoUrl, sec, videoStartSec, videoPlaybackRate, isVisible]);
 
-  // Release WebGL2 resources cleanly on unmount
+  // Release WebGL2 resources & register context lost/restored lifecycle cleanly
   useEffect(() => {
+    disposingRef.current = false;
+    const canvas = canvasRef.current;
+    const onLost = (e: Event) => {
+      if (disposingRef.current) return;
+      e.preventDefault();
+      glRef.current = null;
+      console.warn('VideoStardustCanvas: WebGL2 context lost, awaiting restore...');
+      triggerContextAwait('VideoStardustCanvas waiting for WebGL2 context restore');
+    };
+    const onRestored = () => {
+      if (disposingRef.current) return;
+      if (restoreTimerRef.current !== null) {
+        clearTimeout(restoreTimerRef.current);
+        restoreTimerRef.current = null;
+      }
+      contextLostRef.current = false;
+      glRef.current = null;
+      setContextEpoch((v) => v + 1);
+    };
+    if (canvas) {
+      canvas.addEventListener('webglcontextlost', onLost);
+      canvas.addEventListener('webglcontextrestored', onRestored);
+    }
     return () => {
+      disposingRef.current = true;
+      if (canvas) {
+        canvas.removeEventListener('webglcontextlost', onLost);
+        canvas.removeEventListener('webglcontextrestored', onRestored);
+      }
+      releasePendingRestore();
+      const v = videoRef.current;
+      if (v) {
+        try {
+          v.pause();
+          v.removeAttribute('src');
+          v.load();
+        } catch {
+          // ignore media element cleanup error during unmount
+        }
+        videoRef.current = null;
+      }
       const st = glRef.current;
       if (st) {
         const { gl } = st;
-        if (!gl.isContextLost()) {
-          gl.deleteTexture(st.tex);
-          gl.deleteVertexArray(st.vao);
-          gl.deleteProgram(st.prog);
-          gl.getExtension('WEBGL_lose_context')?.loseContext();
+        try {
+          if (!gl.isContextLost()) {
+            gl.deleteTexture(st.tex);
+            gl.deleteVertexArray(st.vao);
+            gl.deleteProgram(st.prog);
+            if (!canvas || !canvas.isConnected) {
+              gl.getExtension('WEBGL_lose_context')?.loseContext();
+            }
+          }
+        } catch {
+          // Ignore cleanup errors when context is already lost
         }
         glRef.current = null;
       }
@@ -599,9 +715,15 @@ export const VideoStardustCanvas: React.FC<VideoStardustCanvasProps> = ({
   // Draw current image/video frame through WebGL2 Micro-Stardust Bronze-Gold Relief Shader
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
+    if (!canvas) return undefined;
+
+    const waitForContextRestore = (reason: string) => {
+      triggerContextAwait(reason);
+      return undefined;
+    };
+
     let st = glRef.current;
-    if (st && st.gl.isContextLost()) {
+    if (st && (st.gl.isContextLost() || contextLostRef.current)) {
       glRef.current = null;
       st = null;
     }
@@ -614,15 +736,44 @@ export const VideoStardustCanvas: React.FC<VideoStardustCanvasProps> = ({
     };
 
     if (!activeMedia || opacity <= 0.004) {
-      if (st) {
+      if (st && !st.gl.isContextLost() && !contextLostRef.current) {
         const { gl } = st;
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
         gl.viewport(0, 0, renderW, renderH);
         gl.clearColor(0, 0, 0, 0);
         gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.flush();
+        if (pendingRestoreHandleRef.current !== null) {
+          gl.finish();
+          releasePendingRestore();
+        }
+      } else if (pendingRestoreHandleRef.current !== null && !contextLostRef.current) {
+        const gl = canvas.getContext('webgl2', {
+          alpha: true,
+          premultipliedAlpha: true,
+          antialias: false,
+          depth: false,
+          preserveDrawingBuffer: true,
+          powerPreference: 'high-performance',
+        });
+        if (!gl || gl.isContextLost()) {
+          finishFrameSeq();
+          return waitForContextRestore('VideoStardustCanvas waiting for WebGL2 context restore');
+        }
+        if (canvas.width !== renderW || canvas.height !== renderH) {
+          canvas.width = renderW;
+          canvas.height = renderH;
+        }
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.viewport(0, 0, renderW, renderH);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.flush();
+        gl.finish();
+        releasePendingRestore();
       }
       finishFrameSeq();
-      return;
+      return undefined;
     }
 
     if (!st) {
@@ -634,9 +785,8 @@ export const VideoStardustCanvas: React.FC<VideoStardustCanvasProps> = ({
         preserveDrawingBuffer: true,
         powerPreference: 'high-performance',
       });
-      if (!gl || gl.isContextLost()) {
-        finishFrameSeq();
-        return;
+      if (!gl || gl.isContextLost() || contextLostRef.current) {
+        return waitForContextRestore('VideoStardustCanvas waiting for WebGL2 context restore');
       }
       const prog = compileVideoStardustProgram(gl);
       const vao = gl.createVertexArray()!;
@@ -695,7 +845,18 @@ export const VideoStardustCanvas: React.FC<VideoStardustCanvasProps> = ({
     gl.uniform3f(gl.getUniformLocation(prog, 'u_colEmber'), pal.ember[0], pal.ember[1], pal.ember[2]);
 
     gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.flush();
+    if (gl.isContextLost() || contextLostRef.current) {
+      glRef.current = null;
+      contextLostRef.current = true;
+      return waitForContextRestore('VideoStardustCanvas lost WebGL2 context mid-frame');
+    }
+    if (pendingRestoreHandleRef.current !== null) {
+      gl.finish();
+      releasePendingRestore();
+    }
     finishFrameSeq();
+    return undefined;
   }, [
     activeMedia,
     opacity,
@@ -717,6 +878,7 @@ export const VideoStardustCanvas: React.FC<VideoStardustCanvasProps> = ({
     groundShadow,
     groundShadowY,
     lightDir,
+    contextEpoch,
   ]);
 
   return (

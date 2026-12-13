@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 纯码影业 · 跨平台一键 Remotion 新项目起盘脚手架（init-project.mjs v3.19.0）
+ * 纯码影业 · 跨平台一键 Remotion 新项目起盘脚手架（init-project.mjs v3.29.0）
  * 零外部 npm 依赖，适用于 Windows / macOS / Linux：
  * - 双模板起盘：'--template general' | '--template red-microcourse'，原子暂存 + `--force` 类型冲突预检与备份回滚；
  * - 依赖/浏览器/FFmpeg 零重复下载复用：生成 pnpm-workspace.yaml（兼容 pnpm v10/v11 自动放行 esbuild 硬链接秒装）、remotion.config.ts 自动检测并复用本机 Chrome/Edge（chrome-for-testing 模式跳过 ~130 MB 无头浏览器重复下载），支持 `--install` 与 `--pm auto|pnpm|npm`；
@@ -9,11 +9,12 @@
  * - 竖屏自动切换跟随路线局部运镜并抬高主标牌与字幕安全区，按实际使用变体懒构建点云缓冲；
  * - 内置 --self-test 全量覆盖 minimal / 2d / 3d / all@9:16 / red-microcourse 5 套真实 tsc 编译 + 缺资源与 --force 冲突双负向回滚。
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -52,6 +53,7 @@ const EXTRA_3D_ENGINES = [
   'skills/webgl2-sdf-particle-sculpture/resources/VideoStardustCanvas.tsx',
   'skills/webgl2-sdf-particle-sculpture/resources/VolumetricBokehCanvas.tsx',
   'skills/webgl2-sdf-particle-sculpture/resources/PoseSequenceKinematics.ts',
+  'skills/webgl2-sdf-particle-sculpture/resources/SculptedProjectileCloud.ts',
   'skills/webgl2-shader-cinema/resources/ShaderCanvas.tsx',
   'skills/webgl2-shader-cinema/resources/TerrainSandboxCanvas.tsx',
   'skills/webgl2-shader-cinema/resources/CinemaShaderPresets.ts',
@@ -80,6 +82,8 @@ function resolveBundledFonts(mode) {
 }
 
 const BOOLEAN_FLAGS = new Set(['force', 'install', 'self-test', 'check-env', 'help', 'with-three']);
+const VALUE_FLAGS = new Set(['template', 'name', 'aspect', 'fps', 'duration', 'engines', 'fonts', 'pm', 'type-root']);
+const KNOWN_FLAGS = new Set([...BOOLEAN_FLAGS, ...VALUE_FLAGS]);
 const BOOL_LITERAL_RE = /^(true|false|1|0|yes|no|on|off)$/i;
 
 function parseBoolLiteral(val) {
@@ -89,6 +93,9 @@ function parseBoolLiteral(val) {
 function parseArgs(argv) {
   const pos = [];
   const flags = {};
+  const invalidBoolFlags = [];
+  const unknownFlags = [];
+  const bareBoolNextTokens = [];
   for (let i = 0; i < argv.length; i++) {
     const tok = argv[i];
     if (tok.startsWith('--')) {
@@ -96,16 +103,33 @@ function parseArgs(argv) {
       if (eqIdx > 2) {
         const key = tok.slice(2, eqIdx);
         const rawVal = tok.slice(eqIdx + 1);
-        flags[key] = BOOLEAN_FLAGS.has(key) && BOOL_LITERAL_RE.test(rawVal) ? parseBoolLiteral(rawVal) : rawVal;
+        if (!KNOWN_FLAGS.has(key)) {
+          unknownFlags.push(`--${key}`);
+        } else if (BOOLEAN_FLAGS.has(key)) {
+          if (BOOL_LITERAL_RE.test(rawVal)) {
+            flags[key] = parseBoolLiteral(rawVal);
+          } else {
+            invalidBoolFlags.push({ flag: `--${key}`, rawValue: rawVal });
+            flags[key] = false;
+          }
+        } else {
+          flags[key] = rawVal;
+        }
       } else {
         const key = tok.slice(2);
         const next = argv[i + 1];
-        if (BOOLEAN_FLAGS.has(key)) {
+        if (!KNOWN_FLAGS.has(key)) {
+          unknownFlags.push(`--${key}`);
+          if (next !== undefined && !next.startsWith('--')) i++;
+        } else if (BOOLEAN_FLAGS.has(key)) {
           if (next !== undefined && BOOL_LITERAL_RE.test(next)) {
             flags[key] = parseBoolLiteral(next);
             i++;
           } else {
             flags[key] = true;
+            if (next !== undefined && !next.startsWith('--')) {
+              bareBoolNextTokens.push({ flag: `--${key}`, rawValue: next, posIndex: pos.length });
+            }
           }
         } else if (next !== undefined && !next.startsWith('--')) {
           flags[key] = next;
@@ -118,15 +142,20 @@ function parseArgs(argv) {
       pos.push(tok);
     }
   }
-  return { pos, flags };
+  const maxPos = (flags['self-test'] || flags['check-env'] || flags.help) ? 0 : 1;
+  if (bareBoolNextTokens.length > 0 && pos.length > maxPos) {
+    const offending = bareBoolNextTokens.find((x) => x.posIndex >= maxPos) || bareBoolNextTokens[0];
+    invalidBoolFlags.push({ flag: offending.flag, rawValue: offending.rawValue });
+  }
+  return { pos, flags, invalidBoolFlags, unknownFlags };
 }
 
 function resolveEngineList(tier, withThree = false) {
   const unique = new Set(MINIMAL_ENGINES);
-  if (tier === '2d' || tier === 'all' || tier === 'three') {
+  if (tier === '2d' || tier === 'all' || tier === 'three' || withThree) {
     for (const f of EXTRA_2D_ENGINES) unique.add(f);
   }
-  if (tier === '3d' || tier === 'all' || tier === 'three') {
+  if (tier === '3d' || tier === 'all' || tier === 'three' || withThree) {
     for (const f of EXTRA_3D_ENGINES) unique.add(f);
   }
   if (tier === 'three' || withThree) {
@@ -358,6 +387,10 @@ export const MainComposition: React.FC<MainCompositionProps> = ({
         const dur = Math.max(0.05, scene.endSec - scene.startSec);
         const effectiveIn = Math.min(dur * 0.35, 0.85 / pace.elementPace);
         const effectiveOut = Math.min(dur * 0.35, 0.85);
+        const nextScene = idx < scenes.length - 1 ? scenes[idx + 1] : null;
+        const nextPace = nextScene ? resolveScenePacing(getEffOverride(nextScene.id)) : null;
+        const nextDur = nextScene ? Math.max(0.05, nextScene.endSec - nextScene.startSec) : 0;
+        const nextInDur = nextScene && nextPace ? Math.min(nextDur * 0.35, 0.85 / nextPace.elementPace) : 0;
         const titlePad = propPad(0.12, dur);
         const [titleStart, titleEnd] = safeRange(
           scene.startSec + Math.min(dur * 0.25, titlePad / pace.elementPace),
@@ -372,6 +405,7 @@ export const MainComposition: React.FC<MainCompositionProps> = ({
             endSec={scene.endSec}
             inDur={effectiveIn}
             outDur={effectiveOut}
+            outLingerDur={nextInDur}
             inType={idx === 0 ? 'ink-dip' : cuts[idx % cuts.length]}
             outType={idx === scenes.length - 1 ? 'sun-bloom' : cuts[(idx + 1) % cuts.length]}
             outOverlap={idx < scenes.length - 1}
@@ -413,7 +447,7 @@ export const MainComposition: React.FC<MainCompositionProps> = ({
         );
       })}
 
-      <CinemaTransitionDirector sec={sec} events={seamEvents} zIndex={overlayBaseZ} />
+      <CinemaTransitionDirector sec={sec} events={seamEvents} width={width} height={height} zIndex={overlayBaseZ} />
       {active && (
         <CinemaSubtitles
           cues={effectiveCues}
@@ -719,6 +753,7 @@ const DynamicSceneShot: React.FC<DynamicSceneShotProps> = ({
               u_coldMode: scSecondaryRgb ? 0.42 : 0,
               ...(scSecondaryRgb ? { u_inkTint: scSecondaryRgb } : {}),
             }}
+            toneMap="aces"
             bloom={0.18}
             bloomTint={scSecondaryRgb}
             chromaticAberration={0.0008}
@@ -970,7 +1005,7 @@ const DynamicSceneShot: React.FC<DynamicSceneShotProps> = ({
               startSec={sc.startSec + Math.min(0.35, scDur * 0.24) / scPace.elementPace}
               durationSec={Math.max(0.08, Math.min(1.4, scDur * 0.55) / scPace.elementPace)}
               suffix="%"
-              style={{ fontSize: isPortrait ? 72 : 92, fontWeight: 800, color: scAccent }}
+              style={{ fontSize: isPortrait ? 72 : 92, fontWeight: 800, fontSynthesis: 'none', color: scAccent }}
             />
             <span
               style={{
@@ -1233,6 +1268,10 @@ export const MainComposition: React.FC<MainCompositionProps> = ({
         const scDur = Math.max(0.05, sc.endSec - sc.startSec);
         const effInDur = Math.min(scDur * 0.35, 0.85 / scPace.elementPace);
         const effOutDur = Math.min(scDur * 0.35, 0.85);
+        const nextSc = idx < scenes.length - 1 ? scenes[idx + 1] : null;
+        const nextPace = nextSc ? resolveScenePacing(getEffOverride(nextSc.id)) : null;
+        const nextDur = nextSc ? Math.max(0.05, nextSc.endSec - nextSc.startSec) : 0;
+        const nextInDur = nextSc && nextPace ? Math.min(nextDur * 0.35, 0.85 / nextPace.elementPace) : 0;
         const figKey = \`\${scVar}:\${scFid ?? 'balanced'}\`;
         const figBuf = idx % 4 === 0 ? figureBufMap.get(figKey) ?? null : null;
         return (
@@ -1243,6 +1282,7 @@ export const MainComposition: React.FC<MainCompositionProps> = ({
             endSec={sc.endSec}
             inDur={effInDur}
             outDur={effOutDur}
+            outLingerDur={nextInDur}
             inType={idx === 0 ? 'ink-dip' : transitionCycle[idx % transitionCycle.length]}
             outType={idx === scenes.length - 1 ? 'sun-bloom' : transitionCycle[(idx + 1) % transitionCycle.length]}
             outOverlap={idx < scenes.length - 1}
@@ -1277,7 +1317,7 @@ export const MainComposition: React.FC<MainCompositionProps> = ({
         dimWindows={voiceDimWindows}
         zIndex={overlayBaseZ}
       />
-      <CinemaTransitionDirector sec={sec} events={seamEvents} zIndex={overlayBaseZ + 1} />
+      <CinemaTransitionDirector sec={sec} events={seamEvents} width={width} height={height} zIndex={overlayBaseZ + 1} />
       {active && (
         <CinemaSubtitles
           cues={effectiveCues}
@@ -1359,11 +1399,9 @@ function commitStageTransactionally(stageDir, absDir, targetExistedBefore, insta
     try {
       if (installDependencies) installDependencies(absDir);
     } catch (err) {
-      try {
-        fs.renameSync(absDir, stageDir);
-      } catch (recoveryError) {
-        throw new AggregateError([err, recoveryError], `Dependency installation failed: ${err.message}. Could not remove the incomplete project at ${absDir}: ${recoveryError.message}`);
-      }
+      console.warn(
+        `[WARN] Project files were generated at ${absDir}, but dependency installation failed (${err?.message || err}). Fix network/registry issues and re-run install inside the project directory.`
+      );
       throw err;
     }
     return;
@@ -1489,20 +1527,24 @@ function scaffoldProject(targetDir, opts) {
   if (!['general', 'red-microcourse'].includes(template)) {
     throw new Error(`Unsupported --template '${template}'. Use general or red-microcourse.`);
   }
-  const aspectSpec = ASPECT_MAP[opts.aspect];
+  const aspectSpec = Object.prototype.hasOwnProperty.call(ASPECT_MAP, opts.aspect) ? ASPECT_MAP[opts.aspect] : undefined;
   if (!aspectSpec) {
     throw new Error(`Unsupported --aspect '${opts.aspect}'. Use 16:9, 9:16, 1:1, or 21:9.`);
   }
 
   let effectiveEngines = opts.engines || 'all';
+  if (!['minimal', '2d', '3d', 'all', 'three'].includes(effectiveEngines)) {
+    throw new Error(`Unsupported --engines '${effectiveEngines}'. Use minimal, 2d, 3d, all, or three.`);
+  }
   if (template === 'red-microcourse' && effectiveEngines !== 'all' && effectiveEngines !== 'three') {
     console.log(`[Note] Template 'red-microcourse' requires full studio bundle; upgrading --engines '${effectiveEngines}' -> 'all'.`);
     effectiveEngines = 'all';
   }
-  if (!['minimal', '2d', '3d', 'all', 'three'].includes(effectiveEngines)) {
-    throw new Error(`Unsupported --engines '${effectiveEngines}'. Use minimal, 2d, 3d, all, or three.`);
-  }
   const includeThree = effectiveEngines === 'three' || Boolean(opts.withThree);
+  if (opts.withThree && effectiveEngines !== 'three' && effectiveEngines !== 'all') {
+    console.log(`[Note] --with-three requires full 2D/3D studio engines; upgrading --engines '${effectiveEngines}' -> 'three'.`);
+    effectiveEngines = 'three';
+  }
 
   let dur = 60;
   if (opts.duration !== undefined) {
@@ -1548,6 +1590,10 @@ function scaffoldProject(targetDir, opts) {
   const scriptsToCopy = [
     'skills/remotion-cinema-pipeline/scripts/qa-gate-runner.mjs',
     'skills/remotion-cinema-pipeline/scripts/qa-stills-template.mjs',
+    'skills/remotion-cinema-pipeline/scripts/render-variants.mjs',
+    'skills/remotion-cinema-pipeline/scripts/project-pack.mjs',
+    'skills/remotion-cinema-pipeline/scripts/jianying-pack.mjs',
+    'skills/remotion-cinema-pipeline/scripts/cinema-voice.mjs',
   ];
   if (effectiveEngines === '3d' || effectiveEngines === 'all' || includeThree) {
     scriptsToCopy.push('skills/webgl2-sdf-particle-sculpture/scripts/bake-stardust-cloud.py');
@@ -1609,6 +1655,10 @@ function scaffoldProject(targetDir, opts) {
       'render:patch': 'node scripts/qa-gate-runner.mjs render-segments MainComposition --out out/output.mp4 --project . --only-scenes',
       'qa:gate4': 'node scripts/qa-gate-runner.mjs gate4 out/output.mp4 --project . --from-manifest MainComposition',
       'qa:gate4:silent': 'node scripts/qa-gate-runner.mjs gate4 out/output.mp4 --project . --from-manifest MainComposition --allow-silent',
+      'render:variants': 'node scripts/render-variants.mjs --project .',
+      'pack:project': 'node scripts/project-pack.mjs --project .',
+      'pack:jianying': 'node scripts/jianying-pack.mjs --project .',
+      'voice:bailian': 'node scripts/cinema-voice.mjs',
     },
     dependencies: {
       '@remotion/cli': '^4.0.424',
@@ -2127,7 +2177,7 @@ function runStrictTscCheck(projDir, typeRoot, label) {
     return;
   }
 
-  const tmpTypeCfg = path.join(os.tmpdir(), `init_selftest_tsc_${Date.now()}_${Math.random().toString(16).slice(2)}.json`);
+  const tmpTypeCfg = path.join(os.tmpdir(), `init_selftest_tsc_${Date.now()}_${crypto.randomUUID()}.json`);
   try {
     const cfg = {
       compilerOptions: {
@@ -2169,6 +2219,31 @@ function testSingleCase(caseOpts, typeRoot) {
     const pkg = JSON.parse(fs.readFileSync(path.join(tempProj, 'package.json'), 'utf8'));
     if (pkg.scripts.render.includes('--crf') || pkg.scripts['render:win'].includes('--crf') || !pkg.scripts['render:fast'] || pkg.scripts['render:fast'].includes('--crf')) {
       throw new Error('Generated render scripts missing render:fast or contain forbidden --crf flag!');
+    }
+    const workflowCommands = {
+      'render:variants': 'render-variants.mjs',
+      'pack:project': 'project-pack.mjs',
+      'pack:jianying': 'jianying-pack.mjs',
+    };
+    for (const [alias, file] of Object.entries(workflowCommands)) {
+      if (pkg.scripts[alias] !== 'node scripts/' + file + ' --project .' ||
+          !fs.statSync(path.join(tempProj, 'scripts', file), { throwIfNoEntry: false })?.isFile()) {
+        throw new Error('Generated workflow is missing: ' + alias);
+      }
+    }
+    if (pkg.scripts['voice:bailian'] !== 'node scripts/cinema-voice.mjs' ||
+        !fs.statSync(path.join(tempProj, 'scripts', 'cinema-voice.mjs'), { throwIfNoEntry: false })?.isFile()) {
+      throw new Error('Generated optional Bailian voice script is missing');
+    }
+    const rootCmdFiles = fs.readdirSync(tempProj).filter((name) => /\.(?:cmd|bat|html)$/i.test(name));
+    if (rootCmdFiles.length > 0) {
+      throw new Error('Unexpected root launcher/UI file scaffolded: ' + rootCmdFiles.join(', '));
+    }
+    const actualScripts = fs.readdirSync(path.join(tempProj, 'scripts')).sort();
+    const expectedScripts = [...info.scriptsCopied].sort();
+    if (JSON.stringify(actualScripts) !== JSON.stringify(expectedScripts) ||
+        actualScripts.some((name) => !/\.(?:mjs|py)$/i.test(name))) {
+      throw new Error(`Unexpected scripts directory contents: actual=${actualScripts.join(',')} expected=${expectedScripts.join(',')}`);
     }
     const pnpmWs = fs.readFileSync(path.join(tempProj, 'pnpm-workspace.yaml'), 'utf8');
     if (!pnpmWs.includes('esbuild: true')) {
@@ -2212,10 +2287,39 @@ function runSelfTest(typeRoot) {
   if (pInstall.pos[0] !== 'my-video' || pInstall.flags.install !== true || pInstall.flags.help !== true) {
     throw new Error(`parseArgs failed --install <dir> --help: ${JSON.stringify(pInstall)}`);
   }
+  const pBadForceEq = parseArgs(['./dir', '--force=flase']);
+  const pBadForceSpace = parseArgs(['./dir', '--force', 'flase']);
+  const pBadInstallEq = parseArgs(['./dir', '--install=garbage']);
+  if (pBadForceEq.invalidBoolFlags.length !== 1 || pBadForceEq.flags.force !== false ||
+      pBadForceSpace.invalidBoolFlags.length !== 1 || pBadForceSpace.invalidBoolFlags[0].flag !== '--force' ||
+      pBadInstallEq.invalidBoolFlags.length !== 1 || pBadInstallEq.flags.install !== false) {
+    throw new Error(`parseArgs must collect invalid boolean flags instead of coercing truthy: ${JSON.stringify({ pBadForceEq, pBadForceSpace, pBadInstallEq })}`);
+  }
+  const protectProj = fs.mkdtempSync(path.join(os.tmpdir(), 'remotion_force_bool_guard_'));
+  try {
+    const sentinelPkg = '{"name":"user-precious-project"}\n';
+    const pkgFile = path.join(protectProj, 'package.json');
+    fs.writeFileSync(pkgFile, sentinelPkg, 'utf8');
+    for (const badArgs of [['--force=flase'], ['--force', 'flase']]) {
+      const res = spawnSync(
+        process.execPath,
+        [fileURLToPath(import.meta.url), protectProj, '--engines', 'minimal', '--fonts', 'none', ...badArgs],
+        { encoding: 'utf8' }
+      );
+      if (res.status === 0) {
+        throw new Error(`Expected init-project ${badArgs.join(' ')} to fail cleanly without overwriting existing project`);
+      }
+      if (fs.readFileSync(pkgFile, 'utf8') !== sentinelPkg) {
+        throw new Error(`init-project ${badArgs.join(' ')} mutated existing package.json on failure`);
+      }
+    }
+  } finally {
+    fs.rmSync(protectProj, { recursive: true, force: true });
+  }
 
   // 0b. 非法 --duration 拒收回归测试（严禁 0 变 60 或 -2 变 8）
   for (const badDur of [0, -2, 0.5, 'abc', '', true, false]) {
-    const badTarget = path.join(os.tmpdir(), `remotion_bad_dur_${Date.now()}_${Math.random().toString(16).slice(2)}`);
+    const badTarget = path.join(os.tmpdir(), `remotion_bad_dur_${Date.now()}_${crypto.randomUUID()}`);
     let rejected = false;
     try {
       scaffoldProject(badTarget, { name: 'bad-dur', template: 'general', aspect: '16:9', fps: 30, duration: badDur, engines: 'minimal', fonts: 'none' });
@@ -2305,7 +2409,7 @@ function runSelfTest(typeRoot) {
     fs.rmSync(dynProj, { recursive: true, force: true });
   }
 
-  // 全量 7 档编译矩阵（覆盖 minimal / 2d / 3d / all@9:16 / red-microcourse / three / red-microcourse+with-three）
+  // 全量 9 档编译矩阵（覆盖 minimal / 2d / 3d / all@9:16 / red-microcourse / three / red-microcourse+with-three / minimal+with-three / 2d+with-three）
   const c1 = testSingleCase({ name: 'test-min', template: 'general', aspect: '16:9', fps: 30, duration: 16, engines: 'minimal', fonts: 'none' }, typeRoot);
   const c2 = testSingleCase({ name: 'test-2d', template: 'general', aspect: '16:9', fps: 30, duration: 16, engines: '2d', fonts: 'core' }, typeRoot);
   const c3 = testSingleCase({ name: 'test-3d', template: 'general', aspect: '16:9', fps: 30, duration: 20, engines: '3d', fonts: 'all' }, typeRoot);
@@ -2313,6 +2417,38 @@ function runSelfTest(typeRoot) {
   const c5 = testSingleCase({ name: 'test-red-mc', template: 'red-microcourse', aspect: '16:9', fps: 30, duration: 20, engines: 'all', fonts: 'all' }, typeRoot);
   const c6 = testSingleCase({ name: 'test-three', template: 'general', aspect: '16:9', fps: 30, duration: 16, engines: 'three', fonts: 'core' }, typeRoot);
   const c7 = testSingleCase({ name: 'test-red-three', template: 'red-microcourse', aspect: '16:9', fps: 30, duration: 16, engines: 'all', withThree: true, fonts: 'core' }, typeRoot);
+  const c8 = testSingleCase({ name: 'test-min-with-three', template: 'general', aspect: '16:9', fps: 30, duration: 16, engines: 'minimal', withThree: true, fonts: 'core' }, typeRoot);
+  const c9 = testSingleCase({ name: 'test-2d-with-three', template: 'general', aspect: '16:9', fps: 30, duration: 16, engines: '2d', withThree: true, fonts: 'core' }, typeRoot);
+
+  // 新建空目录且依赖安装失败时，应保留已生成源码骨架供用户重跑 install
+  const newInstallFailParent = fs.mkdtempSync(path.join(os.tmpdir(), 'remotion_install_keep_'));
+  const newInstallFailDir = path.join(newInstallFailParent, 'proj');
+  let keptOnInstallFail = false;
+  try {
+    let threwInstall = false;
+    try {
+      scaffoldProject(newInstallFailDir, {
+        name: 'install-fail-keep',
+        template: 'general',
+        aspect: '16:9',
+        fps: 30,
+        duration: 16,
+        engines: 'minimal',
+        fonts: 'none',
+        installDependencies: () => {
+          throw new Error('simulated network timeout');
+        },
+      });
+    } catch {
+      threwInstall = true;
+    }
+    keptOnInstallFail = threwInstall && fs.existsSync(path.join(newInstallFailDir, 'package.json')) && fs.existsSync(path.join(newInstallFailDir, 'src', 'MainComposition.tsx'));
+  } finally {
+    fs.rmSync(newInstallFailParent, { recursive: true, force: true });
+  }
+  if (!keptOnInstallFail) {
+    throw new Error('Install-failure preservation test failed: newly scaffolded project was deleted on install error!');
+  }
 
   // 负向原子回滚测试：缺省资产必须在目标目录创建前干净中止，不留半残工程
   const ghostTarget = path.join(os.tmpdir(), `remotion_atomic_rollback_${Date.now()}`);
@@ -2383,11 +2519,17 @@ function runSelfTest(typeRoot) {
     c5.enginesCopied.length !== expAll ||
     c6.enginesCopied.length !== expThree ||
     c7.enginesCopied.length !== expThree ||
+    c8.engines !== 'three' ||
+    c9.engines !== 'three' ||
+    c8.enginesCopied.length !== expThree ||
+    c9.enginesCopied.length !== expThree ||
     !c6.enginesCopied.includes('ThreeCinemaStage.tsx') ||
     !c7.enginesCopied.includes('ThreeCinemaStage.tsx') ||
-    c3.scriptsCopied.length !== 4 ||
-    c5.scriptsCopied.length !== 5 ||
-    c6.scriptsCopied.length !== 5 ||
+    !c8.enginesCopied.includes('ThreeCinemaStage.tsx') ||
+    !c9.enginesCopied.includes('ThreeCinemaStage.tsx') ||
+    c3.scriptsCopied.length !== c1.scriptsCopied.length + 2 ||
+    c5.scriptsCopied.length !== c1.scriptsCopied.length + 3 ||
+    c6.scriptsCopied.length !== c1.scriptsCopied.length + 3 ||
     !c3.scriptsCopied.includes('bake-stardust-cloud.py') ||
     !c3.scriptsCopied.includes('bake-mesh-to-stardust.py') ||
     !c5.scriptsCopied.includes('bake-stardust-cloud.py') ||
@@ -2428,11 +2570,58 @@ function runSelfTest(typeRoot) {
   } finally {
     fs.rmSync(fakeBundledRoot, { recursive: true, force: true });
   }
-  console.log(`INIT_PROJECT_SELFTEST_OK=1 (cases=7, min=${expMin}, 2d=${exp2d}, 3d=${exp3d}, all=${expAll}@9:16, red=${expAll}, three=${expThree}, short4s=ok, dynScenes=ok, rollback=ok, forceConflictSafe=ok, bundledBinLookup=ok)`);
+  const strFlagTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'remotion_init_strflag_'));
+  try {
+    const selfUrlPath = fileURLToPath(import.meta.url);
+    for (const [idx, badArgs] of [
+      ['--pm'],
+      ['--pm='],
+      ['--template'],
+      ['--aspect'],
+      ['--engines'],
+      ['--fonts'],
+      ['--name'],
+      ['--name='],
+    ].entries()) {
+      const targetSub = path.join(strFlagTmp, `bad_${idx}`);
+      const subRes = spawnSync(process.execPath, [selfUrlPath, targetSub, ...badArgs], { encoding: 'utf8' });
+      if (subRes.status === 0 || fs.existsSync(targetSub)) {
+        throw new Error(`Expected init-project.mjs ${badArgs.join(' ')} to fail cleanly without creating target`);
+      }
+    }
+    const badTypeRootRes = spawnSync(process.execPath, [selfUrlPath, '--check-env', '--type-root='], { encoding: 'utf8' });
+    if (badTypeRootRes.status === 0) {
+      throw new Error('Expected init-project.mjs --type-root= to fail cleanly');
+    }
+    const typoTarget = path.join(strFlagTmp, 'typo_flag_proj');
+    const typoFlagRes = spawnSync(process.execPath, [selfUrlPath, typoTarget, '--fsp', '60'], { encoding: 'utf8' });
+    if (typoFlagRes.status === 0 || fs.existsSync(typoTarget)) {
+      throw new Error('Expected init-project.mjs to reject unknown option --fsp without creating target directory');
+    }
+  } finally {
+    fs.rmSync(strFlagTmp, { recursive: true, force: true });
+  }
+  console.log(`INIT_PROJECT_SELFTEST_OK=1 (cases=9, min=${expMin}, 2d=${exp2d}, 3d=${exp3d}, all=${expAll}@9:16, red=${expAll}, three=${expThree}, minThree=${expThree}, 2dThree=${expThree}, short4s=ok, dynScenes=ok, rollback=ok, installKeep=ok, forceConflictSafe=ok, bundledBinLookup=ok)`);
   return 0;
 }
 
-const { pos, flags } = parseArgs(process.argv.slice(2));
+const { pos, flags, invalidBoolFlags, unknownFlags } = parseArgs(process.argv.slice(2));
+if (unknownFlags.length > 0) {
+  console.error(`[FAIL] Unknown option(s): ${unknownFlags.join(', ')}. Run with --help to view supported flags.`);
+  process.exit(1);
+}
+if (invalidBoolFlags.length > 0) {
+  const first = invalidBoolFlags[0];
+  console.error(`[FAIL] Invalid boolean value '${first.rawValue}' for ${first.flag} (expected true|false|1|0|yes|no|on|off)`);
+  process.exit(1);
+}
+if (Object.prototype.hasOwnProperty.call(flags, 'type-root')) {
+  const trVal = flags['type-root'];
+  if (trVal === true || typeof trVal !== 'string' || !trVal.trim()) {
+    console.error('[FAIL] Option --type-root requires a non-empty value.');
+    process.exit(1);
+  }
+}
 const cliTypeRoot = typeof flags['type-root'] === 'string' && flags['type-root'].trim() ? path.resolve(flags['type-root']) : null;
 if (flags['self-test']) {
   process.exit(runSelfTest(cliTypeRoot));
@@ -2442,12 +2631,17 @@ if (flags['check-env']) {
 }
 
 function readPluginVersion() {
-  try {
-    const raw = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'plugin.json'), 'utf8'));
-    return typeof raw.version === 'string' && raw.version.trim() ? raw.version.trim() : 'unknown';
-  } catch {
-    return 'unknown';
+  for (const rel of ['plugin.json', path.join('.zcode-plugin', 'plugin.json')]) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, rel), 'utf8'));
+      if (typeof raw.version === 'string' && raw.version.trim()) {
+        return raw.version.trim();
+      }
+    } catch {
+      // try next manifest location
+    }
   }
+  return 'unknown';
 }
 
 function runPkgMgrSync(cmd, args, opts = {}) {
@@ -2607,6 +2801,34 @@ function detectHostEnvironmentSummary(typeRoot = null) {
   const bundledFfprobe = !hasSystemFfprobe && typeRoot ? findBundledRemotionBin(typeRoot, 'ffprobe') : null;
   const ffmpegSource = hasSystemFfmpeg ? 'PATH' : bundledFfmpeg ? 'bundled' : null;
   const ffprobeSource = hasSystemFfprobe ? 'PATH' : bundledFfprobe ? 'bundled' : null;
+  const ffmpegBin = hasSystemFfmpeg ? 'ffmpeg' : bundledFfmpeg;
+  let ffmpegHasH264 = false;
+  let ffmpegHasLibx264 = false;
+  let ffmpegHasLoudnorm = false;
+  if (ffmpegBin) {
+    try {
+      const encOut = execFileSync(ffmpegBin, ['-hide_banner', '-encoders'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 8000,
+      });
+      ffmpegHasLibx264 = /\blibx264\b/i.test(encOut);
+      ffmpegHasH264 = /\b(?:libx264|h264_nvenc|h264_mf|h264_qsv|h264_amf|h264_videotoolbox)\b/i.test(encOut);
+    } catch {
+      ffmpegHasH264 = false;
+      ffmpegHasLibx264 = false;
+    }
+    try {
+      const fltOut = execFileSync(ffmpegBin, ['-hide_banner', '-filters'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 8000,
+      });
+      ffmpegHasLoudnorm = /\bloudnorm\b/i.test(fltOut);
+    } catch {
+      ffmpegHasLoudnorm = false;
+    }
+  }
   const nodeMajor = Number(String(process.versions.node || '0').split('.')[0]);
   const pnpmVersion = probePkgMgrVersion('pnpm');
   const npmVersion = probePkgMgrVersion('npm');
@@ -2619,6 +2841,9 @@ function detectHostEnvironmentSummary(typeRoot = null) {
     ffprobeSource,
     hasFfmpeg: Boolean(ffmpegSource),
     hasFfprobe: Boolean(ffprobeSource),
+    ffmpegHasH264,
+    ffmpegHasLibx264,
+    ffmpegHasLoudnorm,
     nodeVersion: process.version,
     nodeMajorOk: Number.isFinite(nodeMajor) && nodeMajor >= 18,
     pnpmVersion,
@@ -2647,6 +2872,16 @@ function runHostEnvCheck(typeRoot = null) {
       '未在 PATH 中找到 (分段拼接、热修补与 Gate 4 必需；或传 --type-root 复用工程内置二进制)'
     )}`
   );
+  if (env.hasFfmpeg) {
+    if (!env.ffmpegHasH264) {
+      console.log('  [WARN] ffmpeg 编码器能力: 未检测到 libx264 或硬件 H.264 编码器，正式 H.264 成片封装可能失败');
+    } else if (!env.ffmpegHasLibx264) {
+      console.log('  [WARN] ffmpeg 编码器能力: 未检测到 libx264（仅见硬件 H.264 编码器），软编回退可能不可用');
+    }
+    if (!env.ffmpegHasLoudnorm) {
+      console.log('  [WARN] ffmpeg 滤镜能力: 未检测到 loudnorm 滤镜，Gate 4 True-Peak (dBTP) 检测将被阻断');
+    }
+  }
   console.log(
     `  [${env.hasFfprobe ? 'OK' : 'MISSING'}] ffprobe: ${fmtBinLabel(
       env.ffprobeSource,
@@ -2691,6 +2926,16 @@ if (flags.help === true || !pos[0]) {
   console.log('  node init-project.mjs --check-env [--type-root <remotion-project-with-node_modules>]');
   console.log('  node init-project.mjs --self-test [--type-root <remotion-project-with-node_modules>]');
   process.exit(0);
+}
+
+for (const reqKey of ['pm', 'name', 'template', 'aspect', 'engines', 'fonts']) {
+  if (Object.prototype.hasOwnProperty.call(flags, reqKey)) {
+    const val = flags[reqKey];
+    if (val === true || typeof val !== 'string' || !val.trim()) {
+      console.error(`[FAIL] Option --${reqKey} requires a non-empty value.`);
+      process.exit(1);
+    }
+  }
 }
 
 const pm = detectPackageManager(typeof flags.pm === 'string' ? flags.pm : 'auto', Boolean(flags.install));
