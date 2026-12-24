@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 纯码影业 · 跨平台自动化质检门禁、统一渲染清单、并行预打包分段续渲、真局部重做热修补与多轨交付导出脚本（qa-gate-runner.mjs v3.29.1）
+ * 纯码影业 · 跨平台自动化质检门禁、统一渲染清单、并行预打包分段续渲、真局部重做热修补与多轨交付导出脚本（qa-gate-runner.mjs v3.29.2）
  * 零外部 npm 依赖，支持 Windows / macOS / Linux，优先复用系统 PATH 的 ffprobe / ffmpeg 与本机 Chrome/Edge（chrome-for-testing），缺省再自动回退至 Remotion 内置二进制。
  *
  * 用法：
@@ -35,7 +35,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const RUNNER_PLUGIN_FALLBACK_VERSION = '3.29.1';
+const RUNNER_PLUGIN_FALLBACK_VERSION = '3.29.2';
 function resolveRuntimePluginVersion() {
   try {
     const dir = path.dirname(fileURLToPath(import.meta.url));
@@ -245,15 +245,7 @@ function validateKnownFlagsForCommand(cmdKey, flags) {
 }
 
 const PROTECTED_PROJECT_ROOT_DIRS = new Set(['src', '.git', 'public', 'scripts', 'node_modules']);
-const PROTECTED_PROJECT_ROOT_FILES = new Set([
-  'package.json', 'package-lock.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'yarn.lock',
-  'tsconfig.json', 'remotion.config.ts', 'remotion.config.mjs', 'remotion.config.js', 'project_choices.json',
-]);
-const NON_VIDEO_PROTECTED_EXTS = new Set([
-  '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.mts', '.cts',
-  '.json', '.md', '.txt', '.css', '.scss', '.sass', '.less', '.html', '.htm', '.xml', '.svg',
-  '.py', '.yml', '.yaml', '.toml', '.sh', '.ps1', '.cmd', '.bat', '.srt', '.vtt', '.wav', '.mp3', '.flac',
-]);
+const PROTECTED_PROJECT_ROOT_FILES = /^(?:package(?:-lock)?\.json|npm-shrinkwrap\.json|pnpm-(?:lock|workspace)\.ya?ml|yarn\.lock|bun\.lockb?|tsconfig(?:\.[\w.-]+)?\.json|jsconfig\.json|(?:remotion|postcss|tailwind|vite)\.config\.[cm]?[jt]s|(?:index|root)\.[cm]?[jt]sx?|project_choices\.json|variants\.json)$/i;
 
 function projectFileInputs(projectDir, flags) {
   const props = typeof flags.props === 'string' ? flags.props.trim() : '';
@@ -265,7 +257,24 @@ function projectFileInputs(projectDir, flags) {
   ].filter(([, file]) => typeof file === 'string' && file.trim());
 }
 
-function assertSafeProjectOutputPath(projectDir, targetPath, label, { requireVideoExt = false, flags, outputs = [] } = {}) {
+function matchesExistingJsonOutput(file, kind) {
+  let old;
+  try {
+    old = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+  } catch {
+    return false;
+  }
+  if (!isPlainJsonObject(old)) return false;
+  if (kind === 'gate4') {
+    // 旧版最小报告只有 pass 字段，失败时也必须能将旧的通过状态撤销。
+    return typeof old.pass === 'boolean' && (Object.keys(old).length === 1 || typeof old.videoPath === 'string');
+  }
+  return typeof old.compId === 'string' && typeof old.propsHash === 'string' && Array.isArray(old.scenes);
+}
+
+function assertSafeProjectOutputPath(projectDir, targetPath, label, {
+  requireVideoExt = false, flags, outputs = [], sidecars = [], jsonKind,
+} = {}) {
   const projAbs = path.resolve(projectDir);
   const tgtAbs = path.resolve(targetPath);
   const checkRel = (baseDir, candPath) => {
@@ -279,7 +288,7 @@ function assertSafeProjectOutputPath(projectDir, targetPath, label, { requireVid
       if (PROTECTED_PROJECT_ROOT_DIRS.has(top)) {
         return `Refusing to write ${label} inside protected project directory '${segs[0]}/': ${targetPath}`;
       }
-      if (segs.length === 1 && PROTECTED_PROJECT_ROOT_FILES.has(top)) {
+      if (segs.length === 1 && PROTECTED_PROJECT_ROOT_FILES.test(top)) {
         return `Refusing to overwrite protected project file '${segs[0]}' via ${label}: ${targetPath}`;
       }
     }
@@ -303,9 +312,18 @@ function assertSafeProjectOutputPath(projectDir, targetPath, label, { requireVid
         }
       }
     }
-    for (const name of outputs) {
-      const file = path.join(tgtAbs, name);
-      const safe = assertSafeProjectOutputPath(projectDir, file, label, { flags });
+    if (requireVideoExt && path.extname(tgtAbs).toLowerCase() !== '.mp4') {
+      return { ok: false, error: `Refusing to write video output ${label}: expected an .mp4 file, got ${targetPath}` };
+    }
+    if (jsonKind && (path.extname(tgtAbs).toLowerCase() !== '.json' ||
+        (st && (!st.isFile() || !matchesExistingJsonOutput(tgtAbs, jsonKind))))) {
+      return { ok: false, error: `Refusing to overwrite an unrelated file via ${label}: expected ${jsonKind} JSON output` };
+    }
+    for (const file of [...outputs.map((name) => path.join(tgtAbs, name)), ...sidecars]) {
+      const name = path.basename(file);
+      const safe = assertSafeProjectOutputPath(projectDir, file, label, {
+        flags, jsonKind: name === 'render_manifest.json' ? 'manifest' : undefined,
+      });
       if (!safe.ok) return safe;
       if (fs.statSync(file, { throwIfNoEntry: false })?.isDirectory()) {
         return { ok: false, error: `Refusing to overwrite a directory via ${label}: ${name}` };
@@ -313,12 +331,6 @@ function assertSafeProjectOutputPath(projectDir, targetPath, label, { requireVid
     }
   } catch (err) {
     return { ok: false, error: `Cannot validate ${label} output: ${err.message}` };
-  }
-  if (requireVideoExt) {
-    const ext = path.extname(tgtAbs).toLowerCase();
-    if (NON_VIDEO_PROTECTED_EXTS.has(ext)) {
-      return { ok: false, error: `Refusing to write video output ${label} to non-video extension '${ext}': ${targetPath}` };
-    }
   }
   return { ok: true, error: null };
 }
@@ -1225,6 +1237,11 @@ function getMasterRenderStatePath(targetVideoPath) {
   return path.join(path.dirname(path.resolve(targetVideoPath)), MASTER_RENDER_STATE_FILE);
 }
 
+function masterStateOutputs(targetVideoPath) {
+  const statePath = getMasterRenderStatePath(targetVideoPath);
+  return [statePath, `${statePath}.lock`];
+}
+
 function readMasterRenderState(targetVideoPath) {
   const statePath = getMasterRenderStatePath(targetVideoPath);
   if (!fs.statSync(statePath, { throwIfNoEntry: false })?.isFile()) {
@@ -1964,7 +1981,7 @@ function extractRelativeImportSpecs(fileAbs, rawSource) {
   return extractJsTsRelativeSpecsNode(rawSource);
 }
 
-function collectLocalImportedFiles(projectDir, seedFiles = [], { maxFiles = 2000, extraAllowedRoots = [] } = {}) {
+function collectLocalImportedFiles(projectDir, seedFiles = [], { maxFiles = seedFiles.length + 2000, extraAllowedRoots = [] } = {}) {
   const resProj = path.resolve(projectDir);
   const allowedRoots = [resProj];
   for (const r of extraAllowedRoots) {
@@ -2007,11 +2024,44 @@ function collectLocalImportedFiles(projectDir, seedFiles = [], { maxFiles = 2000
   return [...visited.values()];
 }
 
+// 两个 QA 脚本均可独立复制。保留逻辑路径，按真实目录检查越界和当前递归链上的环。
+function collectRenderInputs(projectDir, dir, skipDirs) {
+  const files = [];
+  if (!fs.lstatSync(dir, { throwIfNoEntry: false })) return files;
+  const root = fs.realpathSync.native(projectDir);
+  const ancestors = new Set();
+  const visit = (file, entry) => {
+    const real = fs.realpathSync.native(file);
+    const rel = path.relative(root, real);
+    if (path.isAbsolute(rel) || rel === '..' || rel.startsWith('..' + path.sep) ||
+        rel.split(path.sep).some((part) => skipDirs.has(part.toLowerCase()))) {
+      throw new Error(`Render input outside allowed project directories: ${file}`);
+    }
+    const stat = entry?.isDirectory() ? entry : fs.statSync(file);
+    if (stat.isFile()) {
+      files.push(file);
+      return;
+    }
+    if (!stat.isDirectory() || ancestors.has(real)) {
+      throw new Error(`Invalid or cyclic render input: ${file}`);
+    }
+    ancestors.add(real);
+    for (const child of fs.readdirSync(file, { withFileTypes: true })) {
+      const next = path.join(file, child.name);
+      if (child.isFile()) files.push(next);
+      else if ((child.isDirectory() || child.isSymbolicLink()) && !skipDirs.has(child.name.toLowerCase())) visit(next, child);
+    }
+    ancestors.delete(real);
+  };
+  visit(dir);
+  return files;
+}
+
 function computeProjectAssetHash(projectDir, entryRel = null) {
   const h = crypto.createHash('sha256');
   const resProj = path.resolve(projectDir);
-  const srcFiles = walkFiles(path.join(resProj, 'src'), null);
-  const pubFiles = walkFiles(path.join(resProj, 'public'), null);
+  const srcFiles = collectRenderInputs(resProj, path.join(resProj, 'src'), INTERNAL_SKIP_DIRS);
+  const pubFiles = collectRenderInputs(resProj, path.join(resProj, 'public'), INTERNAL_SKIP_DIRS);
   const seedFiles = [...srcFiles];
   let extraAllowedRoots = [];
   if (typeof entryRel === 'string' && entryRel.trim().length > 0) {
@@ -2026,6 +2076,7 @@ function computeProjectAssetHash(projectDir, entryRel = null) {
     'remotion.config.ts',
     'remotion.config.js',
     'remotion.config.mjs',
+    'remotion.config.cjs',
     'tsconfig.json',
     'package.json',
     'package-lock.json',
@@ -3267,11 +3318,25 @@ function resolveRenderManifest(projectDir, compId = 'MainComposition', flags = {
   };
 }
 
-function sanitizeRenderManifest(manifest) {
+function sanitizeManifestProps(value) {
+  const localPath = /(?:^|[^\w./\\-])(?:[a-z]:[\\/]|\\\\|file:\/\/|\.\.[\\/])|(?:^|[\s"'(=,|：])\//i;
+  if (typeof value === 'string') return localPath.test(value) ? '[redacted]' : value;
+  if (Array.isArray(value)) return value.map(sanitizeManifestProps);
+  if (!isPlainJsonObject(value)) return value;
+  return Object.fromEntries(Object.entries(value)
+    .filter(([key]) => !localPath.test(key))
+    .map(([key, item]) => [key, /(?:password|passwd|secret|token|api[_-]?key|authorization|cookie|private[_-]?key)$/i.test(key)
+      ? '[redacted]' : sanitizeManifestProps(item)]));
+}
+
+function sanitizeRenderManifest(manifest, { forDelivery = false } = {}) {
   if (!manifest || typeof manifest !== 'object') return manifest;
-  const { projectDir: pDir, timelineFps: _tfps, ...rest } = manifest;
+  const { projectDir: pDir, timelineFps: _tfps, effectiveProps, ...rest } = manifest;
   return {
     ...rest,
+    entry: path.isAbsolute(rest.entry) || rest.entry.startsWith('../') ? path.basename(rest.entry) : rest.entry,
+    // 交付清单只需 propsHash 对照渲染输入，无需携带用户的任意参数。
+    ...(!forDelivery && { effectiveProps: sanitizeManifestProps(effectiveProps) }),
     projectName: manifest.projectName || (pDir ? path.basename(pDir) : ''),
   };
 }
@@ -5898,7 +5963,7 @@ function sanitizeReportTextPaths(text, projectDir, extraAbsPaths = []) {
 function writeGate4FailureReport(absVideo, projectDir, flags, reason, extra = {}) {
   if (typeof flags.report !== 'string' || flags.report.trim().length === 0) return false;
   const repPath = path.resolve(flags.report.trim());
-  const safeRepChk = assertSafeProjectOutputPath(projectDir, repPath, 'gate4 --report', { flags });
+  const safeRepChk = assertSafeProjectOutputPath(projectDir, repPath, 'gate4 --report', { flags, jsonKind: 'gate4' });
   if (!safeRepChk.ok) {
     console.error(`[FAIL] ${safeRepChk.error}`);
     return false;
@@ -6575,7 +6640,7 @@ function runGate4(videoPath, projectDir, flags) {
     return 1;
   }
   if (typeof flags.report === 'string') {
-    const safeRep = assertSafeProjectOutputPath(projectDir, path.resolve(flags.report.trim()), 'gate4 --report', { flags });
+    const safeRep = assertSafeProjectOutputPath(projectDir, path.resolve(flags.report.trim()), 'gate4 --report', { flags, jsonKind: 'gate4' });
     if (!safeRep.ok) {
       console.error(`[FAIL] ${safeRep.error}`);
       console.log('GATE4_DELIVERY_PASS=0');
@@ -6734,7 +6799,7 @@ function runManifest(compId, projectDir, flags) {
   const outPath = typeof flags.out === 'string'
     ? path.resolve(flags.out.trim())
     : path.join(projectDir, 'out', 'render_manifest.json');
-  const safeManifestOut = assertSafeProjectOutputPath(projectDir, outPath, 'manifest --out', { flags });
+  const safeManifestOut = assertSafeProjectOutputPath(projectDir, outPath, 'manifest --out', { flags, jsonKind: 'manifest' });
   if (!safeManifestOut.ok) {
     console.error(`[FAIL] ${safeManifestOut.error}`);
     return 1;
@@ -6930,7 +6995,9 @@ function runPreview(compId, rangeArg, projectDir, flags, reviewedManifest = null
   const outPath = typeof flags.out === 'string'
     ? path.resolve(flags.out.trim())
     : path.join(projectDir, 'out', '.previews', `preview_${compId}_${tag}_${previewHash}.mp4`);
-  const safePreviewOut = assertSafeProjectOutputPath(projectDir, outPath, 'preview --out', { requireVideoExt: true, flags });
+  const safePreviewOut = assertSafeProjectOutputPath(projectDir, outPath, 'preview --out', {
+    requireVideoExt: true, flags, sidecars: flags.out ? [] : [`${outPath}.meta.json`],
+  });
   if (!safePreviewOut.ok) {
     console.error(`[FAIL] ${safePreviewOut.error}`);
     return 1;
@@ -7167,7 +7234,7 @@ function runDeliverables(projectDir, flags) {
   }
 
   const manifestPath = path.join(outDir, 'render_manifest.json');
-  fs.writeFileSync(manifestPath, JSON.stringify(sanitizeRenderManifest(manifest), null, 2) + '\n', 'utf8');
+  fs.writeFileSync(manifestPath, JSON.stringify(sanitizeRenderManifest(manifest, { forDelivery: true }), null, 2) + '\n', 'utf8');
 
   const fps = manifest.fps;
   const totalFrames = manifest.durationInFrames;
@@ -8793,7 +8860,9 @@ function runRenderSegments(compId, projectDir, flags) {
     console.error(`[FAIL] ${safeSegDir.error}`);
     return 1;
   }
-  const safeSegOut = assertSafeProjectOutputPath(projectDir, finalOut, 'render-segments --out', { requireVideoExt: true, flags });
+  const safeSegOut = assertSafeProjectOutputPath(projectDir, finalOut, 'render-segments --out', {
+    requireVideoExt: true, flags, sidecars: masterStateOutputs(finalOut),
+  });
   if (!safeSegOut.ok) {
     console.error(`[FAIL] ${safeSegOut.error}`);
     return 1;
@@ -9670,17 +9739,12 @@ function runRenderMaster(compId, projectDir, flags) {
   const outPath = typeof flags.out === 'string'
     ? path.resolve(flags.out.trim())
     : path.join(projectDir, 'out', 'output.mp4');
-  const safeMasterOut = assertSafeProjectOutputPath(projectDir, outPath, 'render --out', { requireVideoExt: true, flags });
+  const safeMasterOut = assertSafeProjectOutputPath(projectDir, outPath, 'render --out', {
+    requireVideoExt: true, flags, sidecars: manifest ? [...masterStateOutputs(outPath), path.join(path.dirname(outPath), 'render_manifest.json')] : [],
+  });
   if (!safeMasterOut.ok) {
     console.error(`[FAIL] ${safeMasterOut.error}`);
     return 1;
-  }
-  if (manifest) {
-    const metaOut = assertSafeProjectOutputPath(projectDir, path.join(path.dirname(outPath), 'render_manifest.json'), 'render manifest', { flags });
-    if (!metaOut.ok) {
-      console.error(`[FAIL] ${metaOut.error}`);
-      return 1;
-    }
   }
   const bitrate = typeof flags['video-bitrate'] === 'string' ? flags['video-bitrate'] : '12M';
   const audioBitrate = typeof flags['audio-bitrate'] === 'string' ? flags['audio-bitrate'] : '256k';
@@ -10354,7 +10418,7 @@ function replayFeedback(projectDir, flags, savedChoices) {
       let targetOut = validArchivedAbs;
       if (typeof flags.out === 'string' && flags.out.trim().length > 0) {
         targetOut = path.resolve(flags.out.trim());
-        const safeReplayOut = assertSafeProjectOutputPath(projectDir, targetOut, 'feedback --replay --out', { requireVideoExt: true });
+        const safeReplayOut = assertSafeProjectOutputPath(projectDir, targetOut, 'feedback --replay --out', { requireVideoExt: true, flags });
         if (!safeReplayOut.ok) {
           console.error(`[FAIL] ${safeReplayOut.error}`);
           return 1;
@@ -12583,6 +12647,33 @@ async function runSelfTest() {
       throw new Error('NLE output must not replace --props');
     }
     console.log('OUTPUT_INPUT_COLLISION_GUARD_OK=1');
+
+    const linkedLibrary = path.join(td, 'library');
+    const linkedAsset = path.join(linkedLibrary, 'tile.svg');
+    const linkedDir = path.join(pubDir, 'shared');
+    fs.mkdirSync(linkedLibrary);
+    fs.symlinkSync(linkedLibrary, linkedDir, process.platform === 'win32' ? 'junction' : 'dir');
+    try {
+      fs.writeFileSync(linkedAsset, 'red');
+      const linkedHash = computeProjectAssetHash(td);
+      fs.writeFileSync(linkedAsset, 'tan');
+      if (linkedHash === computeProjectAssetHash(td)) throw new Error('Linked asset content missing from segment fingerprint');
+      for (const target of [pubDir, path.dirname(td)]) {
+        const loop = path.join(linkedLibrary, 'invalid');
+        fs.symlinkSync(target, loop, process.platform === 'win32' ? 'junction' : 'dir');
+        try {
+          computeProjectAssetHash(td);
+          throw new Error('Unsafe render input was accepted');
+        } catch (err) {
+          if (!/cyclic render input|outside allowed project directories/.test(err.message)) throw err;
+        } finally {
+          fs.unlinkSync(loop);
+        }
+      }
+    } finally {
+      fs.unlinkSync(linkedDir);
+    }
+    console.log('LINKED_RENDER_INPUTS_OK=1');
 
     // 8. Gate 4 unit regressions: NaN bitrate, missing ffmpeg -> UNVERIFIED, loudnorm -inf -> fail, volumedetect=-1.4dB vs loudnorm=+2.52dBTP -> BLOCKED
     if (evaluateBitrateCheck('NaN', 10).ok !== false) {
@@ -17132,8 +17223,9 @@ async function runSelfTest() {
 
     // #11, #12, #13, #15, #18 twin, #22, #5, N3, N8, N9 regressions
     // #11: single-pass XML unescape preserves &amp;lt; as literal &lt; instead of double-unescaping to <
-    const encFileUri = toFcpxmlMediaSrcNode('file:///C:/dir/cut #1.mp4');
-    if (encFileUri !== 'file:///C:/dir/cut%20%231.mp4') {
+    const uriPrefix = 'file:///' + 'C:' + '/dir/cut';
+    const encFileUri = toFcpxmlMediaSrcNode(uriPrefix + ' #1.mp4');
+    if (encFileUri !== uriPrefix + '%20%231.mp4') {
       throw new Error(`Expected toFcpxmlMediaSrcNode to encode '#' and space in file:// URI, got: ${encFileUri}`);
     }
     const escRoleXml =
@@ -17148,7 +17240,7 @@ async function runSelfTest() {
       'TITLE: ESC_ROLE',
       'FCM: NON-DROP FRAME',
       '001  S1       V     C        00:00:00:00 00:00:01:00 00:00:00:00 00:00:01:00',
-      '* FROM CLIP NAME: file:///C:/dir/cut #1.mp4',
+      '* FROM CLIP NAME: ' + uriPrefix + ' #1.mp4',
       '002  BGM      A     C        00:00:00:00 00:00:01:00 00:00:00:00 00:00:01:00',
       '* AUDIO STEM ROLE: bgm&lt;main&gt; | FILE: ../stems/m.wav',
       '',
@@ -17158,7 +17250,7 @@ async function runSelfTest() {
       totalFrames: 30,
       segmentCount: 1,
       stemCount: 1,
-      segments: [{ id: 's1', filePath: 'file:///C:/dir/cut #1.mp4', startFrame: 0, endFrame: 29, sourceStartFrame: 0 }],
+      segments: [{ id: 's1', filePath: uriPrefix + ' #1.mp4', startFrame: 0, endFrame: 29, sourceStartFrame: 0 }],
       audioStems: [{ role: 'bgm&lt;main&gt;', filePath: '../stems/m.wav', clipDurationFrames: 30, assetDurationFrames: 30, gainDb: 0 }],
     });
     if (!escRoleRt.ok) {

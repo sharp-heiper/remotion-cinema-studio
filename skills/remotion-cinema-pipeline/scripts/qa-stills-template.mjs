@@ -1,5 +1,5 @@
 /**
- * 纯码影业 · 多节点关键帧 + Gate 0 多套(4-6+)流派样片多行宫格比选 + 运动轨迹拼图 + 局部 2× 放大 + 镜头交接审片 + 可追溯增量缓存与同页帧序质检脚本（v3.29.1）
+ * 纯码影业 · 多节点关键帧 + Gate 0 多套(4-6+)流派样片多行宫格比选 + 运动轨迹拼图 + 局部 2× 放大 + 镜头交接审片 + 可追溯增量缓存与同页帧序质检脚本（v3.29.2）
  * 零外部 npm 依赖，跨 Windows / macOS / Linux 通用：
  * - A/B/C 并排对比图、运动序列拼图、镜头交接叠加对照图、安全区参考线、死帧与暗底局部死白筛查均由 Node.js 原生 node:zlib 纯内存完成；
  * - 支持 `--frames <12.5,01:20,f360>` 免改代码快捷抓帧与 `--grid-out <sheet.png>` 一键拼宫格，支持 `--transition-mids` 抽检转场中点防意外死黑/过曝；
@@ -23,7 +23,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
-const STILLS_PLUGIN_FALLBACK_VERSION = '3.29.1';
+const STILLS_PLUGIN_FALLBACK_VERSION = '3.29.2';
 function resolveRuntimePluginVersion() {
   try {
     const dir = path.dirname(fileURLToPath(import.meta.url));
@@ -122,10 +122,7 @@ function parseCliArgs(argv) {
 const { pos: CLI_POS, flags: CLI_FLAGS, invalidBoolFlags: CLI_INVALID_BOOL_FLAGS, unknownFlags: CLI_UNKNOWN_FLAGS } = parseCliArgs(process.argv.slice(2));
 
 const STILLS_PROTECTED_ROOT_DIRS = new Set(['src', '.git', 'public', 'scripts', 'node_modules']);
-const STILLS_PROTECTED_ROOT_FILES = new Set([
-  'package.json', 'package-lock.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'yarn.lock',
-  'tsconfig.json', 'remotion.config.ts', 'remotion.config.mjs', 'remotion.config.js', 'project_choices.json',
-]);
+const STILLS_PROTECTED_ROOT_FILES = /^(?:package(?:-lock)?\.json|npm-shrinkwrap\.json|pnpm-(?:lock|workspace)\.ya?ml|yarn\.lock|bun\.lockb?|tsconfig(?:\.[\w.-]+)?\.json|jsconfig\.json|(?:remotion|postcss|tailwind|vite)\.config\.[cm]?[jt]s|(?:index|root)\.[cm]?[jt]sx?|project_choices\.json|variants\.json)$/i;
 
 function canonicalStillPath(target) {
   let cursor = path.resolve(target);
@@ -150,7 +147,7 @@ function checkStillDestination(projAbs, tgtAbs, label, targetPath) {
     if (STILLS_PROTECTED_ROOT_DIRS.has(top)) {
       throw new Error(`Refusing to write ${label} into protected project directory '${segs[0]}/': ${targetPath}`);
     }
-    if (segs.length === 1 && STILLS_PROTECTED_ROOT_FILES.has(top)) {
+    if (segs.length === 1 && STILLS_PROTECTED_ROOT_FILES.test(top)) {
       throw new Error(`Refusing to overwrite protected project file '${segs[0]}' via ${label}: ${targetPath}`);
     }
   }
@@ -1151,17 +1148,10 @@ function collectLocalImportedFilesForStills(projectDir, seedFiles = [], maxFiles
     visited.set(key, resAbs);
     queue.push(resAbs);
   };
-  const walkSeeds = (d) => {
-    if (!fs.existsSync(d)) return;
-    for (const ent of fs.readdirSync(d, { withFileTypes: true })) {
-      if (ent.isDirectory()) {
-        if (!STILLS_INTERNAL_SKIP_DIRS.has(ent.name.toLowerCase())) walkSeeds(path.join(d, ent.name));
-      } else if (ent.isFile()) {
-        enqueue(path.join(d, ent.name));
-      }
-    }
-  };
-  walkSeeds(path.join(resProj, 'src'));
+  // 遍历上限用于额外发现的依赖，不能截掉已经找到的源码或联接文件。
+  const srcFiles = collectRenderInputs(resProj, path.join(resProj, 'src'), STILLS_INTERNAL_SKIP_DIRS);
+  maxFiles += srcFiles.length + seedFiles.length;
+  for (const file of srcFiles) enqueue(file);
   for (const s of seedFiles) enqueue(s);
 
   const cssExts = new Set(['.css', '.scss', '.sass', '.less']);
@@ -1720,20 +1710,43 @@ function computeSourceCodeHashForStills(projectDir, entryRel, entryAbs) {
   return h.digest('hex').slice(0, 16);
 }
 
+// 两个 QA 脚本均可独立复制。保留逻辑路径，按真实目录检查越界和当前递归链上的环。
+function collectRenderInputs(projectDir, dir, skipDirs) {
+  const files = [];
+  if (!fs.lstatSync(dir, { throwIfNoEntry: false })) return files;
+  const root = fs.realpathSync.native(projectDir);
+  const ancestors = new Set();
+  const visit = (file, entry) => {
+    const real = fs.realpathSync.native(file);
+    const rel = path.relative(root, real);
+    if (path.isAbsolute(rel) || rel === '..' || rel.startsWith('..' + path.sep) ||
+        rel.split(path.sep).some((part) => skipDirs.has(part.toLowerCase()))) {
+      throw new Error(`Render input outside allowed project directories: ${file}`);
+    }
+    const stat = entry?.isDirectory() ? entry : fs.statSync(file);
+    if (stat.isFile()) {
+      files.push(file);
+      return;
+    }
+    if (!stat.isDirectory() || ancestors.has(real)) {
+      throw new Error(`Invalid or cyclic render input: ${file}`);
+    }
+    ancestors.add(real);
+    for (const child of fs.readdirSync(file, { withFileTypes: true })) {
+      const next = path.join(file, child.name);
+      if (child.isFile()) files.push(next);
+      else if ((child.isDirectory() || child.isSymbolicLink()) && !skipDirs.has(child.name.toLowerCase())) visit(next, child);
+    }
+    ancestors.delete(real);
+  };
+  visit(dir);
+  return files;
+}
+
 function computeDirHash(dirPath, exts) {
   const h = crypto.createHash('sha256');
-  const collected = [];
-  const walk = (d) => {
-    if (!fs.existsSync(d)) return;
-    for (const ent of fs.readdirSync(d, { withFileTypes: true })) {
-      if (ent.isDirectory()) {
-        if (!STILLS_INTERNAL_SKIP_DIRS.has(ent.name.toLowerCase())) walk(path.join(d, ent.name));
-      } else if (ent.isFile() && (!exts || exts.has(path.extname(ent.name).toLowerCase()))) {
-        collected.push(path.join(d, ent.name));
-      }
-    }
-  };
-  walk(dirPath);
+  const collected = collectRenderInputs(path.dirname(dirPath), dirPath, STILLS_INTERNAL_SKIP_DIRS)
+    .filter((file) => !exts || exts.has(path.extname(file).toLowerCase()));
   collected.sort();
   for (const fp of collected) {
     const rel = path.relative(dirPath, fp).replace(/\\/g, '/');
@@ -3633,6 +3646,25 @@ function runSelfTest() {
         const srcHashV2 = computeSourceCodeHashForStills(proj, 'src/use_build.ts', path.join(proj, 'src', 'use_build.ts'));
         const nestedDirsHashOk = pubHashV1 !== pubHashV2 && srcHashV1 !== srcHashV2;
 
+        const library = path.join(proj, 'linked-library');
+        const linkedTile = path.join(library, 'tile.svg');
+        fs.mkdirSync(library);
+        for (const base of ['public', 'src']) {
+          const alias = path.join(proj, base, 'shared');
+          fs.symlinkSync(library, alias, process.platform === 'win32' ? 'junction' : 'dir');
+          const digest = () => base === 'public' ? computeDirHash(path.join(proj, base))
+            : computeSourceCodeHashForStills(proj, 'src/use_build.ts', path.join(proj, 'src', 'use_build.ts'));
+          try {
+            fs.writeFileSync(linkedTile, 'red');
+            const before = digest();
+            fs.writeFileSync(linkedTile, 'tan');
+            if (digest() === before) throw new Error(`Linked ${base} content missing from still fingerprint`);
+          } finally {
+            fs.unlinkSync(alias);
+          }
+        }
+        console.log('LINKED_STILL_INPUTS_OK=1');
+
         // #03 strict mode rejects legacy/permissive/errored cache entries
         const strictExpected = { ...glExpectedBase, glBackend: 'angle', allowBrowserErrors: false };
         const permissiveHit = evaluateStillCacheDecision({
@@ -4653,6 +4685,9 @@ try {
   tmpWorkDir = fs.mkdtempSync(path.join(OUT_DIR, '.qa_stills_tmp_'));
 
   const entryPoint = path.resolve(PROJECT_DIR, ENTRY_REL);
+  // 先检查循环或越界联接，避免打包器提前跟随。
+  mediaAssetHash = computeDirHash(path.join(PROJECT_DIR, 'public'));
+  sourceCodeHash = computeSourceCodeHashForStills(PROJECT_DIR, ENTRY_REL, entryPoint);
   console.log(`Bundling ${COMP_ID} from ${entryPoint}...`);
 
   serveUrl = await bundle({
@@ -4693,8 +4728,6 @@ try {
     CLI_FLAGS['only-range'] !== undefined ? CLI_FLAGS['only-range'] : null,
     baseComp.fps
   );
-  mediaAssetHash = computeDirHash(path.join(PROJECT_DIR, 'public'));
-  sourceCodeHash = computeSourceCodeHashForStills(PROJECT_DIR, ENTRY_REL, entryPoint);
   let prevCache = {};
   if (fs.existsSync(cacheManifestPath)) {
     try {

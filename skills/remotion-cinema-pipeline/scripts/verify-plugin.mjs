@@ -985,6 +985,7 @@ function runWorkflowToolsRegression() {
     const mixedLabels = [
       localClip + '<br>尾注', 'https://example.invalid/ demo ' + localClip, '来源：' + localClip,
       'https://example.invalid/;' + localClip, 'source data:' + localClip,
+      'https://example.invalid/tools|' + localClip, '\\\\x\\share\\clip.mp4',
       '来源：\\\\fileserver\\share\\clip.mp4', '来源：/Volumes/Media/clip.mp4',
     ];
     for (const [i, label] of mixedLabels.entries()) {
@@ -1022,6 +1023,13 @@ function runWorkflowToolsRegression() {
       'src/unc.json': JSON.stringify({ source: '\\\\素材库\\项目一\\clip' }),
       'src/unicode.ts': 'export const file = "\\u0044\\x3a\\\\Media\\\\clip";',
       'src/template.ts': 'export const file = `\\u{44}\\x3a\\\\Media\\\\clip`;',
+      'src/raw.ts': 'export const source = String.raw`' + localClip + '`;',
+      'src/tag.ts': 'const tag = String.raw; export const source = tag`' + localClip + '`;',
+      'src/raw-tail.ts': 'export const source = String.raw`${prefix} ' + localClip + '`;',
+      'tsconfig.json': '// 来源：' + localClip + '\n{"compilerOptions":{}}',
+      'src/duplicate.json': '{"title":' + JSON.stringify(localClip) + ',"title":"current"}',
+      'src/escaped.json': '{"title":"\\u0044:\\\\Demo\\\\clip","title":"current"}',
+      'scripts/qa-gate-runner.mjs': fs.readFileSync(path.join(SCRIPT_DIR, 'qa-gate-runner.mjs'), 'utf8') + '\n// ' + localClip,
     };
     for (const [name, value] of Object.entries(heterogeneous)) writeTagProj(name, value);
     const heldOut = path.join(packBase, 'case_mixed_types');
@@ -1031,6 +1039,27 @@ function runWorkflowToolsRegression() {
       assert.equal(fs.existsSync(path.join(heldOut, name)), false, name);
       assert.ok(!heldManifest.files.some((record) => record.path === name), name);
     }
+    const csvProj = path.join(packBase, 'withheld-only');
+    const csvOut = path.join(packBase, 'withheld-out');
+    fs.mkdirSync(path.join(csvProj, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(csvProj, 'package.json'), '{"name":"demo"}');
+    fs.writeFileSync(path.join(csvProj, 'src', 'index.ts'), 'export {};');
+    fs.writeFileSync(path.join(csvProj, 'src', 'source.csv'), 'origin\n' + localClip);
+    runNode([packScript, '--project', csvProj, '--out', csvOut, '--allow-missing'], 'withheld CSV without missing references');
+    const csvManifest = path.join(csvOut, 'project-pack-manifest.json');
+    const partial = JSON.parse(fs.readFileSync(csvManifest, 'utf8'));
+    assert.equal(partial.status, 'partial');
+    assert.deepEqual(partial.unresolved, []);
+    assert.equal(partial.excludedCounts['embedded-private-absolute-path'], 1);
+    const strictArgs = [packScript, '--verify', csvOut, '--require-complete'];
+    for (const counts of [partial.excludedCounts, null, [], { ignored: -1 }, { ignored: 0.5 }, { ignored: '1' }]) {
+      fs.writeFileSync(csvManifest, JSON.stringify({ ...partial, status: 'no-known-blockers', excludedCounts: counts }));
+      const bad = runNode(strictArgs, 'reject contradictory or malformed counts', { allowFailure: true });
+      assert.equal(bad.status, 1);
+      assert.match(bad.stderr, /excludedCounts/);
+      assert.doesNotMatch(bad.stdout, /PROJECT_PACK_VERIFY_OK=1|packageStatus=complete/);
+    }
+    console.log('PACK_PRIVACY_REGRESSION_OK=1');
     writeTagProj('package.json', JSON.stringify({ name: 'demo', description: localClip }));
     const noPkg = path.join(packBase, 'case_missing_package');
     const missingPkg = runNode([packScript, '--project', tagLeakProj, '--out', noPkg, '--allow-missing'], 'reject withheld package metadata', { allowFailure: true });
@@ -1173,6 +1202,63 @@ function runWorkflowToolsRegression() {
     }
     assert.equal(fs.readFileSync(originalFile, 'utf8'), 'original');
     assert.equal(fs.existsSync(path.join(protectedSrc, 'new')), false);
+    const runGuard = (args, error) => {
+      const res = runNode([path.join(SCRIPT_DIR, 'qa-gate-runner.mjs'), ...args, '--project', protectedProj],
+        'QA output guard ' + args[0], { allowFailure: Boolean(error) });
+      if (error) {
+        assert.equal(res.status, 1);
+        assert.match(res.stderr, error);
+      }
+    };
+    for (const file of ['variants.json', 'tsconfig.build.json', 'remotion.config.cjs', 'custom-plan.json']) {
+      const dest = path.join(protectedProj, file);
+      const plan = '{"version":1,"composition":"MainComposition","variants":[{"id":"a","props":{}}]}';
+      fs.writeFileSync(dest, plan);
+      runGuard(['manifest', 'MainComposition', '--out', dest], /Refusing to overwrite/);
+      runGuard(['gate4', path.join(protectedProj, 'missing.mp4'), '--report', dest], /Refusing to overwrite/);
+      assert.equal(fs.readFileSync(dest, 'utf8'), plan);
+    }
+    const guardOut = path.join(protectedProj, 'out');
+    fs.mkdirSync(guardOut);
+    const cover = path.join(guardOut, 'cover.png');
+    fs.writeFileSync(cover, 'original');
+    for (const command of ['preview', 'render', 'render-segments']) {
+      runGuard([command, 'MainComposition', ...(command === 'preview' ? ['0-0.5'] : []),
+        '--out', cover, '--dry-run'], /expected an \.mp4 file/);
+      assert.equal(fs.readFileSync(cover, 'utf8'), 'original');
+    }
+    const video = path.join(guardOut, 'result.mp4');
+    for (const file of ['.master_render_state.json', '.master_render_state.json.lock']) {
+      const propsFile = path.join(guardOut, file);
+      const data = '{"variant":"A"}';
+      fs.writeFileSync(propsFile, data);
+      for (const command of ['render', 'render-segments']) {
+        runGuard([command, 'MainComposition', '--out', video, '--props', propsFile, '--dry-run'], /overwrite --props input/);
+        assert.equal(fs.readFileSync(propsFile, 'utf8'), data);
+        assert.equal(fs.existsSync(video), false);
+      }
+      fs.unlinkSync(propsFile);
+    }
+    const propsInput = path.join(guardOut, 'options.json');
+    const propsJson = JSON.stringify({ variant: 'A', nested: [{ original: localClip, token: 'test-only-marker',
+      [localClip]: 'private-key-marker', url: 'https://example.invalid/ok', relative: 'shared/tile.svg' }] });
+    fs.writeFileSync(propsInput, propsJson);
+    const localManifest = path.join(guardOut, 'local.json');
+    const delivery = path.join(guardOut, 'delivery');
+    runGuard(['manifest', 'MainComposition', '--out', localManifest, '--props', propsInput]);
+    runGuard(['deliverables', '--out-dir', delivery, '--props', propsInput]);
+    const saved = JSON.parse(fs.readFileSync(localManifest, 'utf8'));
+    const sent = JSON.parse(fs.readFileSync(path.join(delivery, 'render_manifest.json'), 'utf8'));
+    assert.equal(saved.effectiveProps.variant, 'A');
+    assert.equal(saved.effectiveProps.nested[0].url, 'https://example.invalid/ok');
+    assert.equal(saved.effectiveProps.nested[0].relative, 'shared/tile.svg');
+    assert.doesNotMatch(JSON.stringify(saved), /Client-Example|test-only-marker|private-key-marker/);
+    assert.ok(!('effectiveProps' in sent) && sent.propsHash && sent.propsHash === saved.propsHash);
+    for (const file of fs.readdirSync(delivery)) {
+      assert.doesNotMatch(fs.readFileSync(path.join(delivery, file), 'utf8'), /Client-Example|test-only-marker|private-key-marker/);
+    }
+    assert.equal(fs.readFileSync(propsInput, 'utf8'), propsJson);
+    console.log('RENDER_OUTPUT_PRIVACY_OK=1');
     runNode(
       [path.join(SCRIPT_DIR, 'init-project.mjs'), initProj, '--template', 'red-microcourse', '--aspect', '16:9'],
       'init red-microcourse for project-pack'
@@ -1190,6 +1276,7 @@ function runWorkflowToolsRegression() {
     assert.ok(nestedMf.files.some((f) => f.path === 'src/styles/design-tokens.ts'), 'design-tokens.ts must be included');
     assert.ok(!nestedMf.files.some((f) => f.path.includes('auth-token.json')), 'auth-token.json must stay excluded');
     assert.equal(nestedMf.excludedCounts['private-name'], 1);
+    runNode([packScript, '--verify', packedScaffoldDir, '--require-complete'], 'normal exclusions remain complete');
     runNode([packScript, '--project', initProj, '--out', packedNestedZip], 'project-pack nested zip');
     const zipStat = fs.statSync(packedNestedZip, { throwIfNoEntry: false });
     assert.ok(zipStat?.isFile() && zipStat.size > 100_000, 'Expected non-empty ZIP archive from project-pack.mjs');
@@ -3167,6 +3254,7 @@ if (releaseMode) {
   if (result.status !== 0) throw new Error(`Gate runner self-test failed (${result.status ?? result.signal ?? 'no status'}).`);
   const passedMarkers = new Set(gateOutput.split(/\r?\n/).map((line) => line.trim()));
   const requiredMarkers = [
+    'LINKED_RENDER_INPUTS_OK=1',
     'RELEASE_MEDIA_STALE_MASTER_OK=1',
     'RELEASE_MEDIA_MULTI_COMP_OK=1',
     'RELEASE_MEDIA_LEGACY_MIX_OK=1',

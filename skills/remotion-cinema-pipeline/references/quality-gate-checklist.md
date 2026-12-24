@@ -1,4 +1,4 @@
-# 纯码影业 · 五道质检门禁、导演分级路由与快修闭环（v3.29.1）
+# 纯码影业 · 五道质检门禁、导演分级路由与快修闭环（v3.29.2）
 
 > **铁律**：全量渲染启动前，**必须依次通过 Gate 0 → Gate 1 → Gate 2 → Gate 3（有音轨时）**；成片落地后必须完成 **Gate 4** 才允许交付，且全程预览、分镜导出与验收均以 `qa-gate-runner.mjs manifest` 唯一清单为事实源。具体核查深度由 AI 按下方**导演分级路由**弹性适配片长与题材，杜绝“轻量片拖沓”或“大制作漏检”。
 
@@ -13,6 +13,8 @@
 | **选样** | 输出 `4–6+` 套真实拉开流派的样片 + 一句创作理由，支持直接选「按推荐做」或 `"B+C"` 混搭 | `choice <show\|apply\|rollback>` -> `project_choices.json` |
 | **改稿** | 接受 `"00:05 字幕提一点"` 类自然语言/时间码意见，直接映射为可逆调整与局部对照重渲 | `feedback --at` + `qa-stills-template.mjs --stamp-hud --only-range` |
 | **交付** | 展示改稿前后对照与实测 `loudnorm dBTP` 报告，按需附带多轨字幕、分轨音频与 NLE 工程 | `render-segments` / `deliverables` / `export-nle` / `gate4 --report` |
+
+渲染前确认 `src/`、`public/` 下的联接目标位于工程内且无循环。视频输出使用 `.mp4`，清单和质检报告分开使用 `.json`。参数文件请避开输出目录中的 `render_manifest.json`、`.master_render_state.json` 及其锁文件。交付时使用 `deliverables` 生成的清单，凭 `propsHash` 核对参数，原始参数文件留在本地。
 
 ---
 

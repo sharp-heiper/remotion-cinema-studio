@@ -819,13 +819,17 @@ function tokenizeAndAnalyzeJs(content, suffix) {
       }
       if (ch === '`') {
         const seg = readTemplateSegment(content, i + 1);
+        // 标签可能经别名或成员访问调用，除了转义后的值还要检查原始模板片段。
+        const tag = tokens[tokens.length - 1];
+        const tagged = tag?.type === 'word' || tag?.value === ']' || tag?.value === ')';
+        if (tagged) extraStrings.push({ value: content.slice(i + 1, seg.end - (seg.hasInterp ? 2 : 1)), index: i });
         if (!seg.hasInterp) {
           tokens.push({ type: 'string', value: seg.text, quote: '`', hasInterpolation: false, index: i });
           i = seg.end;
         } else {
           if (seg.text) extraStrings.push({ value: seg.text, index: i });
           tokens.push({ type: 'template_open', index: i });
-          tplStack.push({ braceDepth: 1 });
+          tplStack.push({ braceDepth: 1, tagged });
           i = seg.end;
         }
         continue;
@@ -842,6 +846,7 @@ function tokenizeAndAnalyzeJs(content, suffix) {
           top.braceDepth--;
           if (top.braceDepth === 0) {
             const seg = readTemplateSegment(content, i + 1);
+            if (top.tagged) extraStrings.push({ value: content.slice(i + 1, seg.end - (seg.hasInterp ? 2 : 1)), index: i + 1 });
             if (seg.text) extraStrings.push({ value: seg.text, index: i + 1 });
             if (seg.hasInterp) {
               top.braceDepth = 1;
@@ -1015,7 +1020,7 @@ function isPlaceholderPathHit(fullStr, matchStart, hit) {
 function detectEmbeddedLocalPath(rawStr) {
   if (typeof rawStr !== 'string') return null;
   // 仅跳过链接本身，继续检查同一段说明文字中的其他路径。
-  const s = rawStr.replace(/\b(?:https?:\/\/|blob:|mailto:|tel:|data:[^,\s"'`<>\\:]*,)[^\s"'`<>\\,;，。；：、！？“”‘’（）【】]+/gi, ' ').trim();
+  const s = rawStr.replace(/\b(?:https?:\/\/|blob:|mailto:|tel:|data:[^,\s"'`<>\\:]*,)[^\s"'`<>\\,;|，。；：、！？“”‘’（）【】]+/gi, ' ').trim();
   if (!s) return null;
   // 1) file:// 本地文件 URI（须后接真实路径，排除空协议前缀模板 "file:///" 与自身含占位符的示例）
   for (const m of s.matchAll(/\bfile:\/\/(?:\/[A-Za-z]:[\\/][^\s"'`<>|*?]+|[A-Za-z]:[\\/][^\s"'`<>|*?]+|\/[^/\s"'`<>|*?][^\s"'`<>|*?]*|[A-Za-z0-9._-]{2,}\/[^\s"'`<>|*?]+)/gi)) {
@@ -1029,11 +1034,11 @@ function detectEmbeddedLocalPath(rawStr) {
       return 'embedded-local-absolute-path';
     }
   }
-  // 3) UNC 网络共享路径（如 \\fileserver\share\clip.mp4，排除纯正则转义如 \\s \\d \\w）
-  for (const m of s.matchAll(/(?<![\w./\\-])\\\\[\p{L}\p{N}._-]{2,}\\[^\s"'`<>|*?\\]+/gu)) {
+  // 3) 单字符主机名要求共享名后还有路径，避免把连续正则转义误判为共享文件。
+  for (const m of s.matchAll(/(?<![\w./\\-])\\\\[\p{L}\p{N}._-](?:[\p{L}\p{N}._-]+|(?=\\[^\s"'`<>|*?\\]+\\))\\[^\s"'`<>|*?\\]+/gu)) {
     if (!isPlaceholderPathHit(s, m.index, m[0])) return 'embedded-unc-share-path';
   }
-  // 4) 不可移植的本机挂载绝对路径（如 /Volumes/...、/mnt/c/...）
+  // 4) 不可移植的本机挂载绝对路径
   for (const m of s.matchAll(/(?<![\w./\\-])\/(?:(?:Volumes|Users|home)\/[^/\s"'`<>]+|mnt\/[a-zA-Z]\/[^\s"'`<>]+)/g)) {
     if (!isPlaceholderPathHit(s, m.index, m[0])) return 'embedded-local-absolute-path';
   }
@@ -1122,22 +1127,33 @@ function scanRefs(root, packed) {
     'scripts/project-pack.mjs', 'scripts/render-variants.mjs', 'scripts/jianying-pack.mjs',
     'scripts/cinema-voice.mjs',
   ]);
+  // v3.29.1 脚手架有两份工具内含固定的路径示例。只有原版完整文件可以豁免。
+  const legacyExamples = new Map([
+    ['scripts/project-pack.mjs', 'adc6984a66150ac2cfb76bbe440c90e8289496157f5efb970ed2db4dd9d8d0cd'],
+    ['scripts/qa-gate-runner.mjs', 'd8362dd46fdf467afd4d4cf4e80cabda542c79217efd310052de061362bd89fb'],
+  ]);
   for (const [file, content] of packed.textCandidates) {
-    if (bundledTools.has(file)) continue; // Embedded self-test fixtures are not project media references.
+    if (legacyExamples.has(file) && packed.files.get(file)?.sha256 === legacyExamples.get(file)) continue;
+    // 交付的是原文件。解析对象会丢弃注释和重复键，先逐个检查原始字符串与注释。
+    if (/\.(?:jsonc?|gltf|geojson)$/i.test(file)) {
+      for (const match of content.matchAll(/"(?:\\.|[^"\\\r\n])*"|\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)/g)) {
+        let value = match[0];
+        if (value.startsWith('"')) {
+          try { value = JSON.parse(value); } catch { /* 非标准 JSON 按原文检查 */ }
+        }
+        const kind = detectEmbeddedLocalPath(value);
+        if (kind) problem(location(file, content, match.index), '[absolute path omitted]', kind);
+      }
+    }
     const isRootLock = /^package-lock\.json$/i.test(file);
     if (isRootLock || file === 'package.json' || file.endsWith('/package.json')) {
       let pkg;
-      let pathKind = null;
       try {
-        pkg = JSON.parse(content.replace(/^\uFEFF/, ''), (key, value) => {
-          pathKind ??= detectEmbeddedLocalPath(key) || detectEmbeddedLocalPath(value);
-          return value;
-        });
+        pkg = JSON.parse(content.replace(/^\uFEFF/, ''));
       } catch {
         problem({ file, line: 1 }, file, 'invalid-json');
         continue;
       }
-      if (pathKind) problem({ file, line: 1 }, '[absolute path omitted]', pathKind);
       if (isRootLock) continue; // 锁文件需检查本地路径，但依赖元数据不作为工程素材引用。
       const pkgDirRel = path.posix.dirname(file);
       const searchCursor = new Map();
@@ -1193,6 +1209,7 @@ function scanRefs(root, packed) {
     const isMarkupLike = /^(?:html|htm|svg)$/.test(suffix);
     const isJsonLike = /^(?:gltf|geojson|json|jsonc)$/.test(suffix);
     if (isJsLike) {
+      const isTool = bundledTools.has(file);
       const { tokens, jsxAttrs, extraStrings } = tokenizeAndAnalyzeJs(content, suffix);
       const locAt = (idx) => location(file, content, idx);
       for (const extra of extraStrings) {
@@ -1207,6 +1224,8 @@ function scanRefs(root, packed) {
             problem(locAt(tok.index), '[absolute path omitted]', pathKind);
           }
         }
+        // 工具自测里的媒体引用无需打包，但工具文件本身仍须检查路径。
+        if (isTool) continue;
         const prevIsDot = i > 0 && tokens[i - 1].type === 'punct' && tokens[i - 1].value === '.';
         const prevIsDecl = i > 0 && tokens[i - 1].type === 'word' && (tokens[i - 1].value === 'function' || tokens[i - 1].value === 'class');
         if (tok.type === 'word' && tok.value === 'import' && !prevIsDot) {
@@ -1321,6 +1340,7 @@ function scanRefs(root, packed) {
           }
         }
       }
+      if (isTool) continue;
       for (const attr of jsxAttrs) {
         if (attr.type === 'static' || attr.type === 'expr-string') {
           const val = attr.value;
@@ -1428,14 +1448,6 @@ function scanRefs(root, packed) {
         };
         walkJson(parsedJson);
       } else {
-        for (const match of source.matchAll(/"((?:\\.|[^"\\\r\n])*)"/g)) {
-          let decoded = match[1];
-          try { decoded = JSON.parse('"' + match[1] + '"'); } catch { /* keep raw */ }
-          const localPathKind = detectEmbeddedLocalPath(decoded);
-          if (localPathKind) {
-            problem(location(file, source, match.index), '[absolute path omitted]', localPathKind);
-          }
-        }
         for (const match of source.matchAll(/"(?:uri|src|poster|file|asset|fontPath|audioPath|videoPath)"\s*:\s*"([^"\r\n]+)"/g)) {
           const value = match[1];
           if (!value) continue;
@@ -1483,6 +1495,19 @@ function checkVerificationRoot(dir) {
   if (!st?.isDirectory() || st.isSymbolicLink()) throw new Error('Verification directory is missing or is a link.');
   return fs.realpathSync(abs);
 }
+function countPrivacyBlocks(counts) {
+  return [
+    'possible-embedded-secret',
+    'embedded-private-absolute-path',
+    'embedded-local-absolute-path',
+    'embedded-unc-share-path',
+    'non-portable-absolute-path',
+    'text-too-large-to-check',
+    'non-text-content',
+    'invalid-glb',
+  ].reduce((n, k) => n + (counts[k] || 0), 0);
+}
+
 function verify(dir, opts = {}) {
   const allowInstalled = Boolean(opts['--allow-installed']);
   const requireComplete = Boolean(opts['--require-complete']);
@@ -1496,6 +1521,14 @@ function verify(dir, opts = {}) {
   if (manifest?.schemaVersion !== 1 || !['no-known-blockers', 'partial'].includes(manifest.status) ||
       !Array.isArray(manifest.files) || !Array.isArray(manifest.unresolved)) throw new Error('Invalid project package manifest.');
   if (manifest.files.length === 0) throw new Error('Project package manifest contains no files.');
+  const { excludedCounts = {} } = manifest;
+  if (!excludedCounts || typeof excludedCounts !== 'object' || Array.isArray(excludedCounts) ||
+      Object.values(excludedCounts).some((n) => !Number.isSafeInteger(n) || n < 0)) {
+    throw new Error('Invalid project package excludedCounts.');
+  }
+  if (manifest.status === 'no-known-blockers' && countPrivacyBlocks(excludedCounts)) {
+    throw new Error('Project package status contradicts withheld files in excludedCounts.');
+  }
   const errors = [];
   const visited = new Set();
   const expectedFiles = new Set();
@@ -1632,16 +1665,7 @@ function pack(opts) {
     bundle.counts[reason] = (bundle.counts[reason] || 0) + 1;
     bundle.denied.set(relFile, reason);
   }
-  const privacyBlocks = [
-    'possible-embedded-secret',
-    'embedded-private-absolute-path',
-    'embedded-local-absolute-path',
-    'embedded-unc-share-path',
-    'non-portable-absolute-path',
-    'text-too-large-to-check',
-    'non-text-content',
-    'invalid-glb',
-  ].reduce((n, k) => n + (bundle.counts[k] || 0), 0);
+  const privacyBlocks = countPrivacyBlocks(bundle.counts);
   for (const item of unresolved) console.error('[UNRESOLVED] ' + item.file + ':' + item.line + ' ' + item.reference + ' (' + item.reason + ')');
   if (privacyBlocks) console.error('[UNRESOLVED] ' + privacyBlocks + ' source or config file(s) withheld by the portability/privacy checks; names and content omitted.');
   if ((unresolved.length || privacyBlocks) && !opts['--allow-missing']) {

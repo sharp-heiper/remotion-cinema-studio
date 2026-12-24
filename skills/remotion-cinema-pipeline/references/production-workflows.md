@@ -35,6 +35,8 @@ npm run pack:project -- --out ../movie-relocation.zip
 ```
 
 - `--out` 可指向工程目录外的新文件夹或 `.zip` 文件，打包后自动生成 `project-pack-manifest.json`。
+- 随工程复制的工具脚本也要接受路径检查。分享前请检查注释、带标签的模板字符串、JSON 重复键和网址旁的素材来源。打包不会跟随目录联接，搬家前请将联接素材复制为普通文件。
+- 验包会拒绝与隐私扣留计数矛盾的完整状态。普通排除项（如 `node_modules/`）不影响完整性。哈希只核对清单与文件是否一致，收到外部工程时仍需确认来源。
 - 工具仅收录工程允许列表中的源码、媒体与配置（含 `.geojson` 地图数据），自动排除 `node_modules`、`out/`、`scratch/`、临时缓存、`public/audio/voice-samples/`（小组成员复刻参考干声，防外泄声纹隐私；确需随包带走时追加 `--include-voice-samples`）、私钥/证书名文件及疑似密钥或本机绝对路径；并对源码（含 JS/TS 解码后字符串字面量、JSON/JSONC/GeoJSON 全部字符串值、`.mtl` 贴图与 `.obj` `mtllib`）内的 `staticFile`、相对导入、媒体引用、本地盘符/UNC 路径与本地依赖做静态可移植性扫描（发现缺失、本机绝对路径或越界链接默认拒签，传入 `--allow-missing` 才生成明确标为 `partial` 的部分包）。
 - 拷贝或解压到新目录/新机器后，**先在安装依赖前**执行 `node scripts/project-pack.mjs --verify <解包目录>` 做严格全目录校验（逐文件核对 SHA-256 与字节数，并确认目录中无清单外夹带文件；输出 `packageStatus=complete|partial`，若为 `partial` 部分包会列出未解决项而不会提示直接安装，自动化交接可追加 `--require-complete` 强制拦截任何缺项包）；确认 `packageStatus=complete` 后再安装工程依赖并运行渲染。若需在安装依赖后复验原始源码清单，可追加 `--allow-installed` 跳过 `node_modules/` 及未随原包附带、由包管理器新生成的根目录锁文件（原包自带的锁文件仍严格校验 SHA-256，且其他清单外文件仍会被拦截；切勿为通过普通校验盲目删除锁文件）。若需临时使用官方 npm 源，可在新工程目录执行 `npm install --registry=https://registry.npmjs.org`，无需更改全局镜像配置。
 
