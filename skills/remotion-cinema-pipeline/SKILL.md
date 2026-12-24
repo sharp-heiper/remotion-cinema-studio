@@ -3,7 +3,7 @@ name: remotion-cinema-pipeline
 description: 通用纯代码 Remotion 视频全流程工程与质检规范（全题材/全画幅）：坚持剧本驱动与纯代码/真 3D 优先（严禁默认推静态底图），按需调度 Three.js 混合舞台、真 3D 网格星尘雕塑、6-DOF 运镜、3D 地形沙盘、动机化切境、真 HDR 着色器与红色微课模板；强制分镜确认、4–6+ 套跨流派样片比选及五道硬质检门禁（2× 审片、分段热修补、闪帧与 True-Peak 验收）。
 ---
 
-# 通用纯代码 Remotion 视频制片与质检规范（v3.29.0）
+# 通用纯代码 Remotion 视频制片与质检规范（v3.29.1）
 
 > 全局跨题材创作与工程底线见 [rules/AGENTS.md](../../rules/AGENTS.md)。
 

@@ -1,5 +1,5 @@
 /**
- * 纯码影业 · 多节点关键帧 + Gate 0 多套(4-6+)流派样片多行宫格比选 + 运动轨迹拼图 + 局部 2× 放大 + 镜头交接审片 + 可追溯增量缓存与同页帧序质检脚本（v3.29.0）
+ * 纯码影业 · 多节点关键帧 + Gate 0 多套(4-6+)流派样片多行宫格比选 + 运动轨迹拼图 + 局部 2× 放大 + 镜头交接审片 + 可追溯增量缓存与同页帧序质检脚本（v3.29.1）
  * 零外部 npm 依赖，跨 Windows / macOS / Linux 通用：
  * - A/B/C 并排对比图、运动序列拼图、镜头交接叠加对照图、安全区参考线、死帧与暗底局部死白筛查均由 Node.js 原生 node:zlib 纯内存完成；
  * - 支持 `--frames <12.5,01:20,f360>` 免改代码快捷抓帧与 `--grid-out <sheet.png>` 一键拼宫格，支持 `--transition-mids` 抽检转场中点防意外死黑/过曝；
@@ -23,7 +23,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
-const STILLS_PLUGIN_FALLBACK_VERSION = '3.29.0';
+const STILLS_PLUGIN_FALLBACK_VERSION = '3.29.1';
 function resolveRuntimePluginVersion() {
   try {
     const dir = path.dirname(fileURLToPath(import.meta.url));
@@ -127,9 +127,19 @@ const STILLS_PROTECTED_ROOT_FILES = new Set([
   'tsconfig.json', 'remotion.config.ts', 'remotion.config.mjs', 'remotion.config.js', 'project_choices.json',
 ]);
 
-function assertSafeStillsOutputPath(projectDir, targetPath, label) {
-  const projAbs = path.resolve(projectDir);
-  const tgtAbs = path.resolve(targetPath);
+function canonicalStillPath(target) {
+  let cursor = path.resolve(target);
+  const tail = [];
+  while (!fs.lstatSync(cursor, { throwIfNoEntry: false })) {
+    const parent = path.dirname(cursor);
+    if (cursor === parent) throw new Error('Cannot resolve still output directory');
+    tail.push(path.basename(cursor));
+    cursor = parent;
+  }
+  return path.join(fs.realpathSync(cursor), ...tail.reverse());
+}
+
+function checkStillDestination(projAbs, tgtAbs, label, targetPath) {
   const rel = path.relative(projAbs, tgtAbs);
   if (rel === '') {
     throw new Error(`Refusing to use project root as ${label}: ${targetPath}`);
@@ -144,26 +154,23 @@ function assertSafeStillsOutputPath(projectDir, targetPath, label) {
       throw new Error(`Refusing to overwrite protected project file '${segs[0]}' via ${label}: ${targetPath}`);
     }
   }
-  if (fs.existsSync(projAbs) && fs.existsSync(tgtAbs)) {
-    try {
-      const realProj = fs.realpathSync(projAbs);
-      const realTgt = fs.realpathSync(tgtAbs);
-      const realRel = path.relative(realProj, realTgt);
-      if (realRel === '') {
-        throw new Error(`Refusing to use project root as ${label}: ${targetPath}`);
-      }
-      if (!realRel.startsWith('..') && !path.isAbsolute(realRel)) {
-        const segs = realRel.split(/[\\/]/).filter(Boolean);
-        const top = (segs[0] || '').toLowerCase();
-        if (STILLS_PROTECTED_ROOT_DIRS.has(top)) {
-          throw new Error(`Refusing to write ${label} into protected project directory '${segs[0]}/': ${targetPath}`);
-        }
-        if (segs.length === 1 && STILLS_PROTECTED_ROOT_FILES.has(top)) {
-          throw new Error(`Refusing to overwrite protected project file '${segs[0]}' via ${label}: ${targetPath}`);
-        }
-      }
-    } catch (err) {
-      if (err instanceof Error && err.message.startsWith('Refusing to ')) throw err;
+}
+
+function assertSafeStillsOutputPath(projectDir, targetPath, label) {
+  checkStillDestination(path.resolve(projectDir), path.resolve(targetPath), label, targetPath);
+  const realTarget = canonicalStillPath(targetPath);
+  checkStillDestination(canonicalStillPath(projectDir), realTarget, label, targetPath);
+  if (label === '--out-dir') return;
+  const st = fs.lstatSync(targetPath, { throwIfNoEntry: false });
+  if (st && (!st.isFile() || st.nlink > 1)) {
+    throw new Error(`Refusing to overwrite linked or non-regular output via ${label}`);
+  }
+  const props = typeof CLI_FLAGS.props === 'string' ? CLI_FLAGS.props.trim() : '';
+  const inputs = [path.resolve(projectDir, ENTRY_REL)];
+  if (props && !props.startsWith('{')) inputs.push(path.resolve(props));
+  for (const input of inputs) {
+    if (normFsKeyStills(canonicalStillPath(input)) === normFsKeyStills(realTarget)) {
+      throw new Error(`Refusing to overwrite input via ${label}`);
     }
   }
 }
@@ -1878,7 +1885,7 @@ function collectReservedStillOutputPaths({
 
 function detectGridOutputCollision({ gridOutputPath, qaReportPath = null, cacheManifestPath = null, reservedOutputs = [] }) {
   if (!gridOutputPath) return { collided: false, conflictWith: null, kind: null, label: null };
-  const gridKey = normFsKeyStills(gridOutputPath);
+  const gridKey = normFsKeyStills(canonicalStillPath(gridOutputPath));
   const all = [...reservedOutputs];
   if (qaReportPath) {
     all.unshift({ path: path.resolve(qaReportPath), kind: 'qa-report', label: path.basename(qaReportPath) });
@@ -1888,7 +1895,7 @@ function detectGridOutputCollision({ gridOutputPath, qaReportPath = null, cacheM
   }
   for (const entry of all) {
     if (!entry || !entry.path) continue;
-    if (normFsKeyStills(entry.path) === gridKey) {
+    if (normFsKeyStills(canonicalStillPath(entry.path)) === gridKey) {
       return { collided: true, conflictWith: entry.path, kind: entry.kind || 'reserved', label: entry.label || path.basename(entry.path) };
     }
   }
@@ -4028,6 +4035,19 @@ function runSelfTest() {
         // N8, N9, N15: protected project dir block, unknown flag typo block, and --self-test flase block
         const protStillsProj = path.join(tmpRoot, 'prot_stills_proj');
         fs.mkdirSync(path.join(protStillsProj, 'src'), { recursive: true });
+        const collisionDir = path.join(protStillsProj, 'out-collision');
+        fs.mkdirSync(collisionDir);
+        for (const file of ['qa_stills_report.json', 'qa_stills_cache.json']) {
+          const input = path.join(collisionDir, file);
+          fs.writeFileSync(input, '{"variant":"A"}');
+          const blocked = spawnSync(process.execPath, [
+            fileURLToPath(import.meta.url), '--out-dir', collisionDir, '--props', input, '--gl', 'bogus',
+          ], { cwd: protStillsProj, encoding: 'utf8' });
+          if (blocked.status !== 1 || !blocked.stderr.includes('Refusing to overwrite input') ||
+              fs.readFileSync(input, 'utf8') !== '{"variant":"A"}') {
+            throw new Error('Still failure handling must preserve the input props file');
+          }
+        }
         fs.writeFileSync(path.join(protStillsProj, 'package.json'), '{"name":"prot-stills","private":true}\n', 'utf8');
         fs.writeFileSync(path.join(protStillsProj, 'src', 'index.ts'), 'export const KEEP = 1;\n', 'utf8');
         const protOutDirSub = spawnSync(
@@ -4191,6 +4211,10 @@ if (
 }
 try {
   assertSafeStillsOutputPath(PROJECT_DIR, OUT_DIR, '--out-dir');
+  // 失败处理也会写报告或缓存，因此必须在进入可写的错误处理分支之前排除冲突。
+  for (const name of ['qa_stills_report.json', 'qa_stills_cache.json']) {
+    assertSafeStillsOutputPath(PROJECT_DIR, path.join(OUT_DIR, name), name);
+  }
 } catch (safeOutErr) {
   console.error(`[FAIL] ${safeOutErr?.message || safeOutErr}`);
   process.exit(1);
@@ -4446,12 +4470,80 @@ let tmpWorkDir = null;
 let nextCache = null;
 let reportWrittenForFailure = false;
 
+function toSafeStillsReportPath(targetPath, projectDir) {
+  if (typeof targetPath !== 'string' || !targetPath.trim()) return targetPath;
+  const absTarget = path.resolve(targetPath.trim());
+  const rel = path.relative(path.resolve(projectDir), absTarget);
+  if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+    return rel.replace(/\\/g, '/');
+  }
+  return path.basename(absTarget);
+}
+
+function sanitizeStillsReportText(text, projectDir, extraAbsPaths = []) {
+  if (typeof text !== 'string' || !text) return text;
+  let out = text;
+  // 1) 优先替换已知完整路径（按长度降序，避免先被目录前缀或主目录截断残留子目录层级）
+  const known = [...new Set(extraAbsPaths.filter((p) => typeof p === 'string' && p.trim()).map((p) => path.resolve(p.trim())))]
+    .sort((a, b) => b.length - a.length);
+  for (const absP of known) {
+    const safeP = toSafeStillsReportPath(absP, projectDir);
+    out = out.split(absP).join(safeP);
+    const posixAbs = absP.replace(/\\/g, '/');
+    if (posixAbs !== absP) out = out.split(posixAbs).join(safeP);
+  }
+  // 目录段允许空格，文件名后的空格仍保留错误码等上下文。
+  out = out.replace(/[A-Za-z]:[\\/](?:[^\r\n"'<>|:*?\\/]+[\\/])*[^\s"'<>|:*?\\/]+/g, (hit) => {
+    const trimmed = hit.replace(/[),.;:\]]+$/, '');
+    const suffix = hit.slice(trimmed.length);
+    if (process.platform !== 'win32') return path.win32.basename(trimmed) + suffix;
+    return toSafeStillsReportPath(trimmed, projectDir) + suffix;
+  });
+  out = out.replace(/\\\\[^\s"'<>|:*?\\]+\\(?:[^\r\n"'<>|:*?\\]+\\)*[^\s"'<>|:*?\\]+/g, '[unc-path]');
+  out = out.replace(/(?:^|(?<=[\s"'`(=,:：]))\/(?:Users|home|mnt\/[a-z]|Volumes|private\/var|tmp)\/(?:[^\r\n"'<>|:*?\/]+\/)*[^\s"'<>|:*?\/]+/g, (hit) => {
+    const trimmed = hit.replace(/[),.;:\]]+$/, '');
+    const suffix = hit.slice(trimmed.length);
+    return toSafeStillsReportPath(trimmed, projectDir) + suffix;
+  });
+  // 3) 兜底处理含空格的用户主目录残余路径
+  const homeDir = os.homedir();
+  if (typeof homeDir === 'string' && homeDir.trim()) {
+    const absHome = path.resolve(homeDir);
+    for (const hVariant of [...new Set([absHome, absHome.replace(/\\/g, '/')])]) {
+      const escHome = hVariant.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      out = out.replace(new RegExp(`${escHome}([\\\\/][^\\r\\n"'<>|:*?]+)?`, 'g'), (_m, sub) => {
+        if (!sub) return '~';
+        const trimmed = (hVariant + sub).replace(/[),.;:\]]+$/, '');
+        const suffix = (hVariant + sub).slice(trimmed.length);
+        return toSafeStillsReportPath(trimmed, projectDir) + suffix;
+      });
+    }
+  }
+  return out;
+}
+
 function writeQaStillsReportFile(overallStatus, overallPass, errorMessage = null) {
+  const safeGridMeta = gridOutputMeta
+    ? {
+        ...gridOutputMeta,
+        requestedPath: path.isAbsolute(gridOutputMeta.requestedPath) || gridOutputMeta.requestedPath.split(/[\\/]/).includes('..')
+          ? toSafeStillsReportPath(gridOutputMeta.outputPath, PROJECT_DIR)
+          : gridOutputMeta.requestedPath.replace(/\\/g, '/'),
+        outputPath: toSafeStillsReportPath(gridOutputMeta.outputPath, PROJECT_DIR),
+      }
+    : null;
+  const props = typeof CLI_FLAGS.props === 'string' ? CLI_FLAGS.props.trim() : '';
+  const safeError = errorMessage
+    ? sanitizeStillsReportText(errorMessage, PROJECT_DIR, [
+        PROJECT_DIR, OUT_DIR, qaReportPath, gridOutputMeta?.outputPath, path.resolve(PROJECT_DIR, ENTRY_REL),
+        props && !props.startsWith('{') ? path.resolve(props) : null,
+      ])
+    : null;
   const payload = {
     version: resolveRuntimePluginVersion(),
     pass: overallPass,
     status: overallStatus,
-    ...(errorMessage ? { error: errorMessage } : {}),
+    ...(safeError ? { error: safeError } : {}),
     compId: COMP_ID,
     width: baseComp?.width ?? null,
     height: baseComp?.height ?? null,
@@ -4480,7 +4572,7 @@ function writeQaStillsReportFile(overallStatus, overallPass, errorMessage = null
     orderChecks: reportOrderChecks,
     compareGroups: reportCompareGroups,
     motionChecks: reportMotionChecks,
-    ...(gridOutputMeta ? { gridOutput: gridOutputMeta } : {}),
+    ...(safeGridMeta ? { gridOutput: safeGridMeta } : {}),
     auditedAtIso: new Date().toISOString(),
   };
   return persistQaStillsReport(qaReportPath, payload);
@@ -4665,17 +4757,12 @@ try {
   const activeTargets = CLI_FLAGS.frames !== undefined
     ? parseQuickFramesFlag(CLI_FLAGS.frames, baseComp.fps, baseComp.durationInFrames)
     : TARGETS;
+  const reservedOutputs = collectReservedStillOutputPaths({
+    outDir: OUT_DIR, activeTargets, strips: STRIPS, uniqueCuts, compareGroups: COMPARE_GROUPS,
+    globalSafeZone: GLOBAL_SAFE_ZONE, qaReportPath, cacheManifestPath,
+  });
+  for (const output of reservedOutputs) assertSafeStillsOutputPath(PROJECT_DIR, output.path, output.kind);
   if (gridOutputMeta) {
-    const reservedOutputs = collectReservedStillOutputPaths({
-      outDir: OUT_DIR,
-      activeTargets,
-      strips: STRIPS,
-      uniqueCuts,
-      compareGroups: COMPARE_GROUPS,
-      globalSafeZone: GLOBAL_SAFE_ZONE,
-      qaReportPath,
-      cacheManifestPath,
-    });
     const gridCollision = detectGridOutputCollision({
       gridOutputPath: gridOutputMeta.outputPath,
       qaReportPath,

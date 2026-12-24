@@ -8,7 +8,7 @@ import { StringDecoder } from 'node:string_decoder';
 const MANIFEST = 'project-pack-manifest.json';
 const DIRECTORIES = new Set(['src', 'public', 'scripts', 'assets', 'media', 'audio', 'fonts', 'styles']);
 const ROOT_FILES = /^(?:package(?:-lock)?\.json|npm-shrinkwrap\.json|pnpm-(?:lock|workspace)\.ya?ml|yarn\.lock|bun\.lockb?|tsconfig(?:\.[\w.-]+)?\.json|jsconfig\.json|remotion\.config\.[cm]?[jt]s|(?:postcss|tailwind|vite)\.config\.[cm]?[jt]s|index\.[cm]?[jt]sx?|root\.[cm]?[jt]sx?|license(?:[.-][\w.-]+)?|project_choices\.json|variants\.json)$/i;
-const TEXT = new Set('js jsx mjs cjs ts tsx mts cts css scss sass less html htm json jsonc yaml yml toml txt md xml svg gltf srt vtt ass csv tsv py lock sh ps1 cmd mtl'.split(' '));
+const TEXT = new Set('js jsx mjs cjs ts tsx mts cts css scss sass less html htm json jsonc geojson yaml yml toml txt md xml svg gltf srt vtt ass csv tsv py lock sh ps1 cmd mtl'.split(' '));
 const BINARY = new Set('png jpg jpeg webp avif gif bmp tif tiff ico mp4 mov webm mkv m4v mpg mpeg avi wav mp3 m4a flac aac ogg opus aiff aif woff woff2 ttf otf ttc glb obj bin f32 ktx ktx2 hdr exr'.split(' '));
 const VOICE_SAMPLES_PATH = /^public\/audio\/voice-samples(?:\/|$)/i;
 const FALSE_PROJECT_DIR = /^(?:\.|node_modules$|scratch$|out$|dist$|build$|coverage$|cache$|caches$|__pycache__$|downloads?$|credentials?$|secrets?$|certificates?$|private$)/i;
@@ -20,14 +20,14 @@ const ROOT_LOCK = /^(?:bun\.lockb|yarn\.lock)$/i;
 
 function printHelp() {
   console.log('Usage: node project-pack.mjs --project <folder> --out <new-folder-or-file.zip> [--allow-missing] [--include-voice-samples]');
-  console.log('       node project-pack.mjs --verify <unpacked-folder> [--allow-installed]');
+  console.log('       node project-pack.mjs --verify <unpacked-folder> [--allow-installed] [--require-complete]');
   console.log('Copies approved local project sources and media, never downloads dependencies or follows links.');
 }
 function parse(args) {
   const result = {};
   for (let idx = 0; idx < args.length; ++idx) {
     const arg = args[idx];
-    if (arg === '--allow-missing' || arg === '--include-voice-samples' || arg === '--allow-installed' || arg === '--help' || arg === '-h') {
+    if (arg === '--allow-missing' || arg === '--include-voice-samples' || arg === '--allow-installed' || arg === '--require-complete' || arg === '--help' || arg === '-h') {
       result[arg === '-h' ? '--help' : arg] = true;
     } else if (['--project', '--out', '--verify'].includes(arg) && args[idx + 1] && !args[idx + 1].startsWith('--') && !(arg in result)) {
       result[arg] = args[++idx];
@@ -231,7 +231,7 @@ function inspectGlbMetadata(abs, fileSize) {
       if (blocked) return;
       if (typeof node === 'string') {
         if (SECRET.test(node)) { blocked = 'possible-embedded-secret'; return; }
-        if (PRIVATE_PATH.test(node)) { blocked = 'embedded-private-absolute-path'; return; }
+        if (PRIVATE_PATH.test(node) || detectEmbeddedLocalPath(node)) { blocked = 'embedded-private-absolute-path'; return; }
         return;
       }
       if (Array.isArray(node)) {
@@ -240,10 +240,11 @@ function inspectGlbMetadata(abs, fileSize) {
       }
       if (node && typeof node === 'object') {
         for (const [k, v] of Object.entries(node)) {
+          if (detectEmbeddedLocalPath(k)) { blocked = 'embedded-private-absolute-path'; return; }
           if (typeof v === 'string') {
             const pairLine = `"${k}": "${v.replace(/[\r\n]/g, ' ')}"`;
             if (SECRET.test(pairLine) || SECRET.test(v)) { blocked = 'possible-embedded-secret'; return; }
-            if (PRIVATE_PATH.test(v)) { blocked = 'embedded-private-absolute-path'; return; }
+            if (PRIVATE_PATH.test(v) || detectEmbeddedLocalPath(v)) { blocked = 'embedded-private-absolute-path'; return; }
           } else {
             walkPrivacy(v);
           }
@@ -333,7 +334,12 @@ function findSources(root, opts = {}) {
         const content = raw.toString('utf8');
         if (SECRET.test(content)) { exclude(rel, 'possible-embedded-secret'); continue; }
         if (PRIVATE_PATH.test(content)) { exclude(rel, 'embedded-private-absolute-path'); continue; }
-        if (!ROOT_LOCK.test(rel) && !/^(?:package-lock\.json|pnpm-lock\.ya?ml)$/i.test(rel)) textCandidates.set(rel, content);
+        // 代码和 JSON 由 scanRefs 解码后检查。字幕、表格、标记文本及锁文件也会随包交付。
+        if (!/^(?:[cm]?[jt]sx?|json|geojson|gltf)$/.test(suffix) && detectEmbeddedLocalPath(content)) {
+          exclude(rel, 'embedded-private-absolute-path');
+          continue;
+        }
+        if (!ROOT_LOCK.test(rel) && !/^pnpm-lock\.ya?ml$/i.test(rel)) textCandidates.set(rel, content);
       } else if (suffix === 'obj') {
         if (st.size > 32 * 1024 * 1024) { exclude(rel, 'text-too-large-to-check'); continue; }
         const mtlLines = [];
@@ -346,7 +352,7 @@ function findSources(root, opts = {}) {
         const scanObjLine = (rawLine) => {
           const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
           if (SECRET.test(line)) { objBlocked = 'possible-embedded-secret'; return false; }
-          if (PRIVATE_PATH.test(line)) { objBlocked = 'embedded-private-absolute-path'; return false; }
+          if (PRIVATE_PATH.test(line) || detectEmbeddedLocalPath(line)) { objBlocked = 'embedded-private-absolute-path'; return false; }
           if (/^\s*mtllib\s+/i.test(line)) mtlLines.push({ line: lineNo, raw: line });
           lineNo++;
           return true;
@@ -525,6 +531,12 @@ function stripCommentsPreserveLines(content, suffix) {
   }
   return out.join('');
 }
+function readCodePointEscape(src, start) {
+  const escape = /^\\(?:x([0-9a-f]{2})|u([0-9a-f]{4})|u\{([0-9a-f]{1,6})\})/i.exec(src.slice(start, start + 10));
+  if (!escape) return null;
+  const value = parseInt(escape[1] ?? escape[2] ?? escape[3], 16);
+  return value <= 0x10ffff ? { value: String.fromCodePoint(value), end: start + escape[0].length } : null;
+}
 function readQuotedString(src, start) {
   const quote = src[start];
   let out = '';
@@ -534,6 +546,8 @@ function readQuotedString(src, start) {
     if (ch === '\\') {
       if (i + 1 >= src.length) { i++; break; }
       const esc = src[i + 1];
+      const decoded = (esc === 'u' || esc === 'x') && readCodePointEscape(src, i);
+      if (decoded) { out += decoded.value; i = decoded.end; continue; }
       if (esc === '\r') { i += src[i + 2] === '\n' ? 3 : 2; continue; }
       if (esc === '\n') { i += 2; continue; }
       if (esc === 'n') out += '\n';
@@ -559,6 +573,8 @@ function readTemplateSegment(src, start) {
     if (ch === '\\') {
       if (i + 1 >= src.length) { i++; break; }
       const esc = src[i + 1];
+      const decoded = (esc === 'u' || esc === 'x') && readCodePointEscape(src, i);
+      if (decoded) { out += decoded.value; i = decoded.end; continue; }
       if (esc === 'n') out += '\n';
       else if (esc === 'r') out += '\r';
       else if (esc === 't') out += '\t';
@@ -578,6 +594,7 @@ function tokenizeAndAnalyzeJs(content, suffix) {
   const fullJsxMode = /^(?:jsx|tsx|js|mjs|cjs)$/.test(suffix);
   const tokens = [];
   const jsxAttrs = [];
+  const extraStrings = [];
   let pos = 0;
 
   const skipWsAndComments = (p) => {
@@ -585,13 +602,17 @@ function tokenizeAndAnalyzeJs(content, suffix) {
       const ch = content[p];
       if (/\s/.test(ch)) { p++; continue; }
       if (ch === '/' && content[p + 1] === '/') {
+        const start = p;
         p += 2;
         while (p < len && content[p] !== '\n') p++;
+        extraStrings.push({ value: content.slice(start + 2, p), index: start });
         continue;
       }
       if (ch === '/' && content[p + 1] === '*') {
+        const start = p;
         p += 2;
         while (p < len && !(content[p] === '*' && content[p + 1] === '/')) p++;
+        extraStrings.push({ value: content.slice(start + 2, p), index: start });
         p = Math.min(len, p + 2);
         continue;
       }
@@ -654,6 +675,7 @@ function tokenizeAndAnalyzeJs(content, suffix) {
 
     const tokCheckpoint = tokens.length;
     const attrCheckpoint = jsxAttrs.length;
+    const extraStrCheckpoint = extraStrings.length;
     let sawJsxAttr = false;
     let selfClosing = false;
     let closedTag = false;
@@ -691,9 +713,14 @@ function tokenizeAndAnalyzeJs(content, suffix) {
           q = skipWsAndComments(q + 1);
           if (content[q] === "'" || content[q] === '"') {
             const str = readQuotedString(content, q);
+            // JSX 直接书写的属性值中的反斜杠是原文，不是 JS 字符串转义。
+            const raw = content.slice(q + 1, str.end - 1);
+            if (raw !== str.value) extraStrings.push({ value: raw, index: q });
             sawJsxAttr = true;
             if (JSX_MEDIA_ATTRS.has(attrName)) {
               jsxAttrs.push({ type: 'static', value: str.value, index: attrStart });
+            } else {
+              extraStrings.push({ value: str.value, index: attrStart });
             }
             q = str.end;
           } else if (content[q] === '{') {
@@ -725,6 +752,7 @@ function tokenizeAndAnalyzeJs(content, suffix) {
           } else {
             tokens.length = tokCheckpoint;
             jsxAttrs.length = attrCheckpoint;
+            extraStrings.length = extraStrCheckpoint;
             return -1;
           }
         }
@@ -732,12 +760,14 @@ function tokenizeAndAnalyzeJs(content, suffix) {
       }
       tokens.length = tokCheckpoint;
       jsxAttrs.length = attrCheckpoint;
+      extraStrings.length = extraStrCheckpoint;
       return -1;
     }
 
     if (!closedTag || (!fullJsxMode && !selfClosing && !sawJsxAttr)) {
       tokens.length = tokCheckpoint;
       jsxAttrs.length = attrCheckpoint;
+      extraStrings.length = extraStrCheckpoint;
       return -1;
     }
     if (selfClosing) return q;
@@ -762,7 +792,9 @@ function tokenizeAndAnalyzeJs(content, suffix) {
         const nestedEnd = tryScanJsxElement(p);
         if (nestedEnd > p) { p = nestedEnd; continue; }
       }
-      p++;
+      const textStart = p++;
+      while (p < len && content[p] !== '<' && content[p] !== '{') p++;
+      extraStrings.push({ value: content.slice(textStart, p), index: textStart });
     }
     return p;
   };
@@ -775,15 +807,8 @@ function tokenizeAndAnalyzeJs(content, suffix) {
       const ch = content[i];
       const next = content[i + 1];
       if (/\s/.test(ch)) { i++; continue; }
-      if (ch === '/' && next === '/') {
-        i += 2;
-        while (i < len && content[i] !== '\n') i++;
-        continue;
-      }
-      if (ch === '/' && next === '*') {
-        i += 2;
-        while (i < len && !(content[i] === '*' && content[i + 1] === '/')) i++;
-        i = Math.min(len, i + 2);
+      if (ch === '/' && (next === '/' || next === '*')) {
+        i = skipWsAndComments(i);
         continue;
       }
       if (ch === "'" || ch === '"') {
@@ -798,6 +823,7 @@ function tokenizeAndAnalyzeJs(content, suffix) {
           tokens.push({ type: 'string', value: seg.text, quote: '`', hasInterpolation: false, index: i });
           i = seg.end;
         } else {
+          if (seg.text) extraStrings.push({ value: seg.text, index: i });
           tokens.push({ type: 'template_open', index: i });
           tplStack.push({ braceDepth: 1 });
           i = seg.end;
@@ -816,6 +842,7 @@ function tokenizeAndAnalyzeJs(content, suffix) {
           top.braceDepth--;
           if (top.braceDepth === 0) {
             const seg = readTemplateSegment(content, i + 1);
+            if (seg.text) extraStrings.push({ value: seg.text, index: i + 1 });
             if (seg.hasInterp) {
               top.braceDepth = 1;
               i = seg.end;
@@ -885,7 +912,7 @@ function tokenizeAndAnalyzeJs(content, suffix) {
 
   pos = scanJsRange(0);
   void pos;
-  return { tokens, jsxAttrs };
+  return { tokens, jsxAttrs, extraStrings };
 }
 function scanCssForRefs(source) {
   const refs = [];
@@ -979,11 +1006,45 @@ function extractMtlTexturePath(rawArgs) {
   if (!rest || rest.startsWith('-')) return { kind: 'optioned', value: rawArgs };
   return { kind: 'path', value: rest };
 }
+function isPlaceholderPathHit(fullStr, matchStart, hit) {
+  // 路径匹配止于 “<”。仅豁免独立的示例目录段，不能把文件名后的 HTML 标签当成占位符。
+  return /[\\/]$/.test(hit) &&
+    /^<(?:user(?:name)?|dir|project|root|folder|path|workspace)>(?=[\\/]|\s|$)/i.test(fullStr.slice(matchStart + hit.length));
+}
+
+function detectEmbeddedLocalPath(rawStr) {
+  if (typeof rawStr !== 'string') return null;
+  // 仅跳过链接本身，继续检查同一段说明文字中的其他路径。
+  const s = rawStr.replace(/\b(?:https?:\/\/|blob:|mailto:|tel:|data:[^,\s"'`<>\\:]*,)[^\s"'`<>\\,;，。；：、！？“”‘’（）【】]+/gi, ' ').trim();
+  if (!s) return null;
+  // 1) file:// 本地文件 URI（须后接真实路径，排除空协议前缀模板 "file:///" 与自身含占位符的示例）
+  for (const m of s.matchAll(/\bfile:\/\/(?:\/[A-Za-z]:[\\/][^\s"'`<>|*?]+|[A-Za-z]:[\\/][^\s"'`<>|*?]+|\/[^/\s"'`<>|*?][^\s"'`<>|*?]*|[A-Za-z0-9._-]{2,}\/[^\s"'`<>|*?]+)/gi)) {
+    const hit = m[0];
+    if (!isPlaceholderPathHit(s, m.index ?? 0, hit)) return 'embedded-local-absolute-path';
+  }
+  // 2) 排除标识符、网址路径内部的盘符形状，保留中英文标点和标签后的路径。
+  for (const m of s.matchAll(/(?<![\w./\\-])([A-Za-z]:[\\/][^\s"'`<>|*?]+)/g)) {
+    const hit = m[1];
+    if (!/^[A-Za-z]:\/\//i.test(hit) && !isPlaceholderPathHit(s, m.index, hit)) {
+      return 'embedded-local-absolute-path';
+    }
+  }
+  // 3) UNC 网络共享路径（如 \\fileserver\share\clip.mp4，排除纯正则转义如 \\s \\d \\w）
+  for (const m of s.matchAll(/(?<![\w./\\-])\\\\[\p{L}\p{N}._-]{2,}\\[^\s"'`<>|*?\\]+/gu)) {
+    if (!isPlaceholderPathHit(s, m.index, m[0])) return 'embedded-unc-share-path';
+  }
+  // 4) 不可移植的本机挂载绝对路径（如 /Volumes/...、/mnt/c/...）
+  for (const m of s.matchAll(/(?<![\w./\\-])\/(?:(?:Volumes|Users|home)\/[^/\s"'`<>]+|mnt\/[a-zA-Z]\/[^\s"'`<>]+)/g)) {
+    if (!isPlaceholderPathHit(s, m.index, m[0])) return 'embedded-local-absolute-path';
+  }
+  return null;
+}
+
 function scanRefs(root, packed) {
   const unresolved = new Map();
   const notes = new Map();
   const converted = (value) => value.replace(/\\/g, '/');
-  const assetLiteral = /\.(?:png|jpe?g|webp|avif|gif|svg|mp[34]|mov|webm|wav|m4a|flac|ogg|opus|woff2?|ttf|otf|glb|gltf|obj|mtl|bin|json|css|[cm]?[jt]sx?)(?:[?#]|$)/i;
+  const assetLiteral = /\.(?:png|jpe?g|webp|avif|gif|svg|mp[34]|mov|webm|wav|m4a|flac|ogg|opus|woff2?|ttf|otf|glb|gltf|obj|mtl|bin|geojson|json|css|[cm]?[jt]sx?)(?:[?#]|$)/i;
   const publicBased = /^(?:\/|(?:audio|assets|media|fonts|images|video|videos|sounds)\/)/i;
   function location(file, content, at) { return { file, line: content.slice(0, at).split('\n').length }; }
   function note(where, reason) { notes.set(where.file + ':' + where.line + ':' + reason, { ...where, reason }); }
@@ -1063,14 +1124,21 @@ function scanRefs(root, packed) {
   ]);
   for (const [file, content] of packed.textCandidates) {
     if (bundledTools.has(file)) continue; // Embedded self-test fixtures are not project media references.
-    if (file === 'package.json' || file.endsWith('/package.json')) {
+    const isRootLock = /^package-lock\.json$/i.test(file);
+    if (isRootLock || file === 'package.json' || file.endsWith('/package.json')) {
       let pkg;
+      let pathKind = null;
       try {
-        pkg = JSON.parse(content.replace(/^\uFEFF/, ''));
+        pkg = JSON.parse(content.replace(/^\uFEFF/, ''), (key, value) => {
+          pathKind ??= detectEmbeddedLocalPath(key) || detectEmbeddedLocalPath(value);
+          return value;
+        });
       } catch {
         problem({ file, line: 1 }, file, 'invalid-json');
         continue;
       }
+      if (pathKind) problem({ file, line: 1 }, '[absolute path omitted]', pathKind);
+      if (isRootLock) continue; // 锁文件需检查本地路径，但依赖元数据不作为工程素材引用。
       const pkgDirRel = path.posix.dirname(file);
       const searchCursor = new Map();
       const locForValue = (val) => {
@@ -1119,16 +1187,26 @@ function scanRefs(root, packed) {
       continue;
     }
     const suffix = ext(file);
-    if (!/^(?:js|jsx|mjs|cjs|ts|tsx|mts|cts|css|scss|sass|less|html|htm|svg|gltf|json|jsonc|mtl)$/.test(suffix)) continue;
+    if (!/^(?:js|jsx|mjs|cjs|ts|tsx|mts|cts|css|scss|sass|less|html|htm|svg|gltf|geojson|json|jsonc|mtl)$/.test(suffix)) continue;
     const isJsLike = /^(?:js|jsx|mjs|cjs|ts|tsx|mts|cts)$/.test(suffix);
     const isCssLike = /^(?:css|scss|sass|less)$/.test(suffix);
     const isMarkupLike = /^(?:html|htm|svg)$/.test(suffix);
-    const isJsonLike = /^(?:gltf|json|jsonc)$/.test(suffix);
+    const isJsonLike = /^(?:gltf|geojson|json|jsonc)$/.test(suffix);
     if (isJsLike) {
-      const { tokens, jsxAttrs } = tokenizeAndAnalyzeJs(content, suffix);
+      const { tokens, jsxAttrs, extraStrings } = tokenizeAndAnalyzeJs(content, suffix);
       const locAt = (idx) => location(file, content, idx);
+      for (const extra of extraStrings) {
+        const extraKind = detectEmbeddedLocalPath(extra.value);
+        if (extraKind) problem(locAt(extra.index), '[absolute path omitted]', extraKind);
+      }
       for (let i = 0; i < tokens.length; i++) {
         const tok = tokens[i];
+        if (tok.type === 'string' && !tok.hasInterpolation) {
+          const pathKind = detectEmbeddedLocalPath(tok.value);
+          if (pathKind) {
+            problem(locAt(tok.index), '[absolute path omitted]', pathKind);
+          }
+        }
         const prevIsDot = i > 0 && tokens[i - 1].type === 'punct' && tokens[i - 1].value === '.';
         const prevIsDecl = i > 0 && tokens[i - 1].type === 'word' && (tokens[i - 1].value === 'function' || tokens[i - 1].value === 'class');
         if (tok.type === 'word' && tok.value === 'import' && !prevIsDot) {
@@ -1298,9 +1376,36 @@ function scanRefs(root, packed) {
       if (parsedOk) {
         const jsonCursor = new Map();
         const walkJson = (node) => {
+          if (typeof node === 'string') {
+            const localPathKind = detectEmbeddedLocalPath(node);
+            if (localPathKind) {
+              const needle = JSON.stringify(node);
+              const startAt = jsonCursor.get(needle) ?? 0;
+              const found = source.indexOf(needle, startAt);
+              if (found >= 0) jsonCursor.set(needle, found + needle.length);
+              problem(location(file, source, Math.max(0, found)), '[absolute path omitted]', localPathKind);
+            }
+            return;
+          }
           if (Array.isArray(node)) { for (const item of node) walkJson(item); return; }
           if (!node || typeof node !== 'object') return;
           for (const [k, v] of Object.entries(node)) {
+            const keyKind = detectEmbeddedLocalPath(k);
+            if (keyKind) {
+              const at = Math.max(0, source.indexOf(JSON.stringify(k)));
+              problem(location(file, source, at), '[absolute path omitted]', keyKind);
+            }
+            if (typeof v === 'string') {
+              const localPathKind = detectEmbeddedLocalPath(v);
+              if (localPathKind) {
+                const needle = JSON.stringify(v);
+                const startAt = jsonCursor.get(needle) ?? 0;
+                const found = source.indexOf(needle, startAt);
+                if (found >= 0) jsonCursor.set(needle, found + needle.length);
+                problem(location(file, source, Math.max(0, found)), '[absolute path omitted]', localPathKind);
+                continue;
+              }
+            }
             if (typeof v === 'string' && MEDIA_JSON_KEYS.has(k)) {
               const trimmedVal = v.trim();
               const isGltf = suffix === 'gltf';
@@ -1323,6 +1428,14 @@ function scanRefs(root, packed) {
         };
         walkJson(parsedJson);
       } else {
+        for (const match of source.matchAll(/"((?:\\.|[^"\\\r\n])*)"/g)) {
+          let decoded = match[1];
+          try { decoded = JSON.parse('"' + match[1] + '"'); } catch { /* keep raw */ }
+          const localPathKind = detectEmbeddedLocalPath(decoded);
+          if (localPathKind) {
+            problem(location(file, source, match.index), '[absolute path omitted]', localPathKind);
+          }
+        }
         for (const match of source.matchAll(/"(?:uri|src|poster|file|asset|fontPath|audioPath|videoPath)"\s*:\s*"([^"\r\n]+)"/g)) {
           const value = match[1];
           if (!value) continue;
@@ -1372,6 +1485,7 @@ function checkVerificationRoot(dir) {
 }
 function verify(dir, opts = {}) {
   const allowInstalled = Boolean(opts['--allow-installed']);
+  const requireComplete = Boolean(opts['--require-complete']);
   const root = checkVerificationRoot(dir);
   const mf = path.join(root, MANIFEST);
   const mfStat = stat(mf);
@@ -1379,7 +1493,8 @@ function verify(dir, opts = {}) {
     throw new Error('Missing project package manifest.');
   }
   const manifest = JSON.parse(fs.readFileSync(mf, 'utf8').replace(/^\uFEFF/, ''));
-  if (manifest.schemaVersion !== 1 || !Array.isArray(manifest.files) || !Array.isArray(manifest.unresolved)) throw new Error('Invalid project package manifest.');
+  if (manifest?.schemaVersion !== 1 || !['no-known-blockers', 'partial'].includes(manifest.status) ||
+      !Array.isArray(manifest.files) || !Array.isArray(manifest.unresolved)) throw new Error('Invalid project package manifest.');
   if (manifest.files.length === 0) throw new Error('Project package manifest contains no files.');
   const errors = [];
   const visited = new Set();
@@ -1453,8 +1568,24 @@ function verify(dir, opts = {}) {
     for (const name of unexpected) console.error('[FAIL] unexpected entry not in manifest: ' + name);
     return 1;
   }
-  console.log('PROJECT_PACK_VERIFY_OK=1 files=' + visited.size + ' unresolved=' + manifest.unresolved.length + ' mode=' + (allowInstalled ? 'allow-installed' : 'strict'));
-  if (!allowInstalled) {
+  const isPartial = manifest.status === 'partial' || manifest.unresolved.length > 0;
+  const packageStatus = isPartial ? 'partial' : 'complete';
+  if (!isPartial || !requireComplete) {
+    console.log('PROJECT_PACK_VERIFY_OK=1 files=' + visited.size + ' unresolved=' + manifest.unresolved.length + ' mode=' + (allowInstalled ? 'allow-installed' : 'strict') + ' packageStatus=' + packageStatus);
+  }
+  if (isPartial) {
+    console.warn('[WARN] Package files match manifest hashes, but this is a PARTIAL package (status=' + packageStatus + ', unresolved=' + manifest.unresolved.length + '). Resolve missing/blocked items before installing dependencies:');
+    for (const item of manifest.unresolved.slice(0, 12)) {
+      console.warn('  - ' + (item?.file || '?') + ':' + (item?.line || '?') + ' (' + (item?.reason || 'unresolved') + ')');
+    }
+    if (manifest.unresolved.length > 12) {
+      console.warn('  ... and ' + (manifest.unresolved.length - 12) + ' more unresolved item(s) in ' + MANIFEST);
+    }
+    if (requireComplete) {
+      console.error('[FAIL] Package is partial (unresolved=' + manifest.unresolved.length + '); rejected by --require-complete.');
+      return 1;
+    }
+  } else if (!allowInstalled) {
     console.log('Strict pre-install verification passed. Install dependencies now; to re-verify after install, pass --allow-installed.');
   } else if (skippedInstalled.length) {
     console.log('Post-install verification skipped generated dependency entries: ' + skippedInstalled.join(', '));
@@ -1489,11 +1620,36 @@ function pack(opts) {
     throw new Error('Source is not a supported project (requires shareable package.json and source under src/).');
   }
   const { unresolved, uncertain } = scanRefs(root, bundle);
-  const privacyBlocks = ['possible-embedded-secret', 'embedded-private-absolute-path', 'text-too-large-to-check', 'non-text-content', 'invalid-glb'].reduce((n, k) => n + (bundle.counts[k] || 0), 0);
+  const EMBEDDED_PATH_REASONS = new Set(['embedded-local-absolute-path', 'embedded-unc-share-path', 'non-portable-absolute-path']);
+  const withheldPathFiles = new Map();
+  for (const item of unresolved) {
+    if (EMBEDDED_PATH_REASONS.has(item.reason) && item.file && bundle.files.has(item.file)) {
+      if (!withheldPathFiles.has(item.file)) withheldPathFiles.set(item.file, item.reason);
+    }
+  }
+  for (const [relFile, reason] of withheldPathFiles) {
+    bundle.files.delete(relFile);
+    bundle.counts[reason] = (bundle.counts[reason] || 0) + 1;
+    bundle.denied.set(relFile, reason);
+  }
+  const privacyBlocks = [
+    'possible-embedded-secret',
+    'embedded-private-absolute-path',
+    'embedded-local-absolute-path',
+    'embedded-unc-share-path',
+    'non-portable-absolute-path',
+    'text-too-large-to-check',
+    'non-text-content',
+    'invalid-glb',
+  ].reduce((n, k) => n + (bundle.counts[k] || 0), 0);
   for (const item of unresolved) console.error('[UNRESOLVED] ' + item.file + ':' + item.line + ' ' + item.reference + ' (' + item.reason + ')');
   if (privacyBlocks) console.error('[UNRESOLVED] ' + privacyBlocks + ' source or config file(s) withheld by the portability/privacy checks; names and content omitted.');
   if ((unresolved.length || privacyBlocks) && !opts['--allow-missing']) {
     console.error('[FAIL] No package created. Resolve the issues first, or use --allow-missing for an explicitly partial package.');
+    return 1;
+  }
+  if (!bundle.files.has('package.json') || ![...bundle.files.keys()].some((f) => /^src\//i.test(f) && /\.[cm]?[jt]sx?$/i.test(f))) {
+    console.error('[FAIL] No package created. After withholding private/non-portable files, package lacks required package.json or src/* source file.');
     return 1;
   }
   const manifest = {

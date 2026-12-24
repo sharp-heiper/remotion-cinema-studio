@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 纯码影业 · 跨平台一键 Remotion 新项目起盘脚手架（init-project.mjs v3.29.0）
+ * 纯码影业 · 跨平台一键 Remotion 新项目起盘脚手架（init-project.mjs v3.29.1）
  * 零外部 npm 依赖，适用于 Windows / macOS / Linux：
  * - 双模板起盘：'--template general' | '--template red-microcourse'，原子暂存 + `--force` 类型冲突预检与备份回滚；
  * - 依赖/浏览器/FFmpeg 零重复下载复用：生成 pnpm-workspace.yaml（兼容 pnpm v10/v11 自动放行 esbuild 硬链接秒装）、remotion.config.ts 自动检测并复用本机 Chrome/Edge（chrome-for-testing 模式跳过 ~130 MB 无头浏览器重复下载），支持 `--install` 与 `--pm auto|pnpm|npm`；
@@ -1661,16 +1661,16 @@ function scaffoldProject(targetDir, opts) {
       'voice:bailian': 'node scripts/cinema-voice.mjs',
     },
     dependencies: {
-      '@remotion/cli': '^4.0.424',
-      react: '^19.0.0',
-      'react-dom': '^19.0.0',
-      remotion: '^4.0.424',
-      ...(includeThree ? { three: '^0.187.0' } : {}),
+      '@remotion/cli': '^4.0.551',
+      react: '^19.3.1',
+      'react-dom': '^19.3.1',
+      remotion: '^4.0.551',
+      ...(includeThree ? { three: '^0.188.0' } : {}),
     },
     devDependencies: {
-      '@types/react': '^19.0.0',
-      ...(includeThree ? { '@types/three': '^0.187.0' } : {}),
-      typescript: '^5.7.0',
+      '@types/react': '^19.3.4',
+      ...(includeThree ? { '@types/three': '^0.188.0' } : {}),
+      typescript: '^5.9.3',
     },
   };
 

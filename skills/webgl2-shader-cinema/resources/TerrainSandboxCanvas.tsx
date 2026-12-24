@@ -150,7 +150,7 @@ const TERRAIN_THEMES: Record<TerrainThemePreset, TerrainPalette> = {
 export interface TerrainSandboxCanvasProps {
   /** 高程峰数组（地理山体或 3D 数据热力峰，最多 8 个） */
   peaks: readonly TerrainPeak[];
-  /** 可选贴地动态演进路径（最多 4 条） */
+  /** 可选贴地动态演进路径（共用 16 段预算，每个多边形轮廓至少占 3 段） */
   routes?: readonly TerrainRoute[];
   /** 可选 3D 亚像素同步标牌 */
   pins?: readonly TerrainPin[];
@@ -176,7 +176,10 @@ export interface TerrainSandboxCanvasProps {
 }
 
 const MAX_PEAKS = 8;
-const MAX_ROUTES = 4;
+const MAX_ROUTES = 16;
+
+export const MAX_TERRAIN_PEAKS = MAX_PEAKS;
+export const MAX_TERRAIN_ROUTES = MAX_ROUTES;
 
 function fract(x: number): number {
   return x - Math.floor(x);
@@ -245,7 +248,7 @@ const FRAG_SRC = `#version 300 es
 precision highp float;
 #define ZERO (min(int(u_time), 0))
 #define MAX_PEAKS 8
-#define MAX_ROUTES 4
+#define MAX_ROUTES 16
 
 in vec2 v_uv;
 out vec4 fragColor;

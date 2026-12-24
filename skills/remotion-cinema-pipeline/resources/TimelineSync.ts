@@ -1449,6 +1449,40 @@ export interface DataSeriesValidationReport {
   max: number;
 }
 
+/** 解析含可选标准英式千分位（如 "1,000" / "12,345.67 万元"）的数字与单位；拒收歧义逗号分组与非法数字尾串 */
+function parseNumericWithUnit(rawVal: string): { value: number; unit: string; error?: string } {
+  const s = rawVal.trim();
+  if (!s) return { value: NaN, unit: '', error: 'empty numeric string' };
+
+  // 先匹配标准英式千分位格式（如 1,000 / -12,345.67），避免被拆成 "1" + ",000"
+  const groupedMatch = s.match(/^([-+]?\d{1,3}(?:,\d{3})+(?:\.\d+)?)(\s*)(.*)$/);
+  if (groupedMatch) {
+    const numStr = groupedMatch[1];
+    const ws = groupedMatch[2] ?? '';
+    const tail = (groupedMatch[3] ?? '').trim();
+    if (tail && (/^[,.\d+-]/.test(tail) || (!ws && /^[eE][-+]?\d/.test(tail)))) {
+      return { value: NaN, unit: '', error: `ambiguous/invalid numeric grouping or trailing token in '${rawVal}'` };
+    }
+    const n = Number(numStr.replace(/,/g, ''));
+    if (!Number.isFinite(n)) return { value: NaN, unit: '', error: `non-finite numeric '${rawVal}'` };
+    return { value: n, unit: tail };
+  }
+
+  // 若含逗号但未匹配标准千分位分组（如 "1,25" / "1,00" / "1,0000" / "1,000e2"），直接拒收防失真
+  const normalMatch = s.match(/^([-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?)(?:\s*(.*))?$/);
+  if (normalMatch) {
+    const numStr = normalMatch[1];
+    const tail = (normalMatch[2] ?? '').trim();
+    if (tail && /^[,.\d+-]/.test(tail)) {
+      return { value: NaN, unit: '', error: `ambiguous/invalid numeric grouping or trailing token in '${rawVal}'` };
+    }
+    const n = Number(numStr);
+    if (!Number.isFinite(n)) return { value: NaN, unit: '', error: `non-finite numeric '${rawVal}'` };
+    return { value: n, unit: tail };
+  }
+  return { value: NaN, unit: '', error: `invalid numeric '${rawVal}'` };
+}
+
 /** 校验真实表格/JSON 序列的单位一致性、有限数值范围与单调时间递增，供图表、计数器与沙盘共源消费 */
 export function validateDataSeries(
   rows: readonly Record<string, unknown>[],
@@ -1466,11 +1500,13 @@ export function validateDataSeries(
     let numVal = typeof rawVal === 'number' ? rawVal : NaN;
     let parsedUnit = '';
     if (typeof rawVal === 'string') {
-      const m = rawVal.trim().match(/^([-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?)\s*(.*)$/);
-      if (m) {
-        numVal = Number(m[1]);
-        parsedUnit = m[2].trim();
+      const parsed = parseNumericWithUnit(rawVal);
+      if (parsed.error) {
+        errors.push(`Row #${idx + 1}: ${parsed.error} for '${spec.valueField}'`);
+        return;
       }
+      numVal = parsed.value;
+      parsedUnit = parsed.unit;
     }
     if (!Number.isFinite(numVal)) {
       errors.push(`Row #${idx + 1}: invalid numeric '${spec.valueField}' = '${String(rawVal ?? '')}'`);
@@ -1544,11 +1580,17 @@ export interface DataSandboxPin {
   appearSec?: number;
 }
 
+export const MAX_SANDBOX_PEAKS = 8;
+export const MAX_SANDBOX_ROUTES = 16;
+
 export interface GeoJsonSandboxResult {
   peaks: DataSandboxPeak[];
   routes: DataSandboxRoute[];
   pins: DataSandboxPin[];
   bbox: [number, number, number, number];
+  simplifiedRouteCount?: number;
+  droppedRouteCount?: number;
+  warnings?: string[];
 }
 
 /** 将标准 GeoJSON (FeatureCollection/Point/MultiPoint/LineString/MultiLineString/Polygon/MultiPolygon/GeometryCollection) 经纬度等比映射为 3D 沙盘峰、路线与标牌（自动处理跨 ±180° 经线与真实数值高度归一化） */
@@ -1568,9 +1610,20 @@ export function parseGeoJsonToSandbox(
     worldSpanZ = 1.6,
     valueProperty = 'value',
     labelProperty = 'name',
-    maxRoutes = 16,
-    maxPeaks = 8,
+    maxRoutes = MAX_SANDBOX_ROUTES,
+    maxPeaks = MAX_SANDBOX_PEAKS,
   } = options;
+  const warnings: string[] = [];
+  const requestedRoutes = Number.isFinite(maxRoutes) ? Math.floor(maxRoutes) : MAX_SANDBOX_ROUTES;
+  const effectiveMaxRoutes = Math.max(1, Math.min(requestedRoutes, MAX_SANDBOX_ROUTES));
+  if (requestedRoutes > MAX_SANDBOX_ROUTES) {
+    warnings.push(`maxRoutes=${requestedRoutes} exceeds TerrainSandboxCanvas limit (${MAX_SANDBOX_ROUTES}); clamped to ${MAX_SANDBOX_ROUTES}.`);
+  }
+  const requestedPeaks = Number.isFinite(maxPeaks) ? Math.floor(maxPeaks) : MAX_SANDBOX_PEAKS;
+  const effectiveMaxPeaks = Math.max(1, Math.min(requestedPeaks, MAX_SANDBOX_PEAKS));
+  if (requestedPeaks > MAX_SANDBOX_PEAKS) {
+    warnings.push(`maxPeaks=${requestedPeaks} exceeds TerrainSandboxCanvas limit (${MAX_SANDBOX_PEAKS}); clamped to ${MAX_SANDBOX_PEAKS}.`);
+  }
   const doc = (typeof geojson === 'string' ? JSON.parse(geojson) : geojson) as Record<string, unknown>;
   const features: Record<string, unknown>[] =
     doc.type === 'FeatureCollection' && Array.isArray(doc.features)
@@ -1689,7 +1742,7 @@ export function parseGeoJsonToSandbox(
   const pins: DataSandboxPin[] = [];
 
   const addPoint = (coord: unknown, props: Record<string, unknown>) => {
-    if (peaks.length >= maxPeaks || !Array.isArray(coord) || coord.length < 2) return;
+    if (peaks.length >= effectiveMaxPeaks || !Array.isArray(coord) || coord.length < 2) return;
     if (
       typeof coord[0] !== 'number' ||
       typeof coord[1] !== 'number' ||
@@ -1704,7 +1757,59 @@ export function parseGeoJsonToSandbox(
     pins.push({ x, z, label, sublabel: Number.isFinite(rawVal) ? String(rawVal) : undefined, appearSec: pins.length * 0.3 });
   };
 
-  const addLine = (coords: unknown) => {
+  let simplifiedRouteCount = 0;
+  let droppedRouteCount = 0;
+  const rawLines: Array<{ pts: [number, number][]; minSegments: number; isRing: boolean }> = [];
+  const samePoint = (a: [number, number], b: [number, number]) => a[0] === b[0] && a[1] === b[1];
+
+  const hasRingArea = (pts: [number, number][]) => {
+    let twiceArea = 0;
+    for (let i = 1; i < pts.length; i++) {
+      twiceArea += pts[i - 1][0] * pts[i][1] - pts[i - 1][1] * pts[i][0];
+    }
+    return Math.abs(twiceArea) > Number.EPSILON;
+  };
+
+  // 均匀按下标抽样可能只选中同一条密集边。先选最远点，再按原顺序补入偏离弦最远的顶点。
+  const simplifyRing = (pts: [number, number][], limit: number) => {
+    const keep = [0, pts.length - 1];
+    while (keep.length <= limit) {
+      let best = 0, selected = -1, insertAt = 0;
+      for (let i = 1; i < keep.length; i++) {
+        const [x, z] = pts[keep[i - 1]];
+        const dx = pts[keep[i]][0] - x, dz = pts[keep[i]][1] - z;
+        const length = Math.hypot(dx, dz);
+        for (let j = keep[i - 1] + 1; j < keep[i]; j++) {
+          const px = pts[j][0] - x, pz = pts[j][1] - z;
+          const distance = length ? Math.abs(px * dz - pz * dx) / length : Math.hypot(px, pz);
+          if (distance > best) {
+            best = distance;
+            selected = j;
+            insertAt = i;
+          }
+        }
+      }
+      if (selected < 0) break;
+      keep.splice(insertAt, 0, selected);
+    }
+    return keep.map((i) => pts[i]);
+  };
+
+  const simplifyPolylineKeepEndpoints = (pts: [number, number][], maxSegments: number): [number, number][] => {
+    const targetCount = Math.max(2, maxSegments + 1);
+    if (pts.length <= targetCount) return pts;
+    const sampled: [number, number][] = [pts[0]];
+    const lastIdx = pts.length - 1;
+    for (let k = 1; k < targetCount - 1; k++) {
+      const idx = Math.round((k * lastIdx) / (targetCount - 1));
+      const clampedIdx = Math.max(1, Math.min(lastIdx - 1, idx));
+      sampled.push(pts[clampedIdx]);
+    }
+    sampled.push(pts[lastIdx]);
+    return sampled;
+  };
+
+  const addLine = (coords: unknown, isRing = false) => {
     if (!Array.isArray(coords) || coords.length < 2) return;
     const valid = coords.filter(
       (c): c is [number, number] =>
@@ -1716,17 +1821,14 @@ export function parseGeoJsonToSandbox(
         Number.isFinite(c[1])
     );
     if (valid.length < 2) return;
-    const pts = valid.map(toXZ);
-    for (let i = 0; i < pts.length - 1 && routes.length < maxRoutes; i++) {
-      const a = pts[i];
-      const b = pts[i + 1];
-      routes.push({
-        from: a,
-        control: [Number(((a[0] + b[0]) * 0.5).toFixed(4)), Number(((a[1] + b[1]) * 0.5).toFixed(4))],
-        to: b,
-        progress: 1,
-      });
+    // 投影取整可能合并相邻点。闭合折线也要预留返回起点的预算。
+    const pts = valid.map(toXZ).filter((pt, i, all) => !i || !samePoint(pt, all[i - 1]));
+    if (pts.length < 2 || (isRing && (pts.length < 4 || !hasRingArea(pts)))) {
+      droppedRouteCount++;
+      return;
     }
+    const closed = samePoint(pts[0], pts[pts.length - 1]);
+    rawLines.push({ pts, minSegments: closed ? Math.min(3, pts.length - 1) : 1, isRing });
   };
 
   const addPolygon = (rings: unknown, props: Record<string, unknown>) => {
@@ -1764,21 +1866,10 @@ export function parseGeoJsonToSandbox(
         addPoint([cLon, sumLat / openRing.length], props);
       }
 
-      const budget = Math.max(0, maxRoutes - routes.length);
-      if (budget >= 3) {
-        const ringCap = Math.min(budget, 8);
-        let sampled: [number, number][];
-        if (openRing.length <= ringCap) {
-          sampled = [...openRing, openRing[0]];
-        } else {
-          sampled = [];
-          for (let k = 0; k < ringCap; k++) {
-            sampled.push(openRing[Math.floor((k * openRing.length) / ringCap)]);
-          }
-          sampled.push(sampled[0]);
-        }
-        addLine(sampled);
-      }
+      // 预算不足 3 段时也交给统一分配逻辑，计入丢弃数。
+      addLine([...openRing, openRing[0]], true);
+    } else {
+      droppedRouteCount++;
     }
   };
 
@@ -1811,7 +1902,93 @@ export function parseGeoJsonToSandbox(
     const geom = f.geometry as Record<string, unknown> | undefined;
     processGeometry(geom, props);
   }
-  return { peaks, routes, pins, bbox: [minLonRaw, minLat, maxLonRaw, maxLat] };
+
+  // 两遍法公平分配路线段数预算，避免首条长折线吞噬后续路线
+  if (rawLines.length > 0) {
+    const activeLines: typeof rawLines = [];
+    let remaining = effectiveMaxRoutes;
+    for (const line of rawLines) {
+      // 整环放不下时跳过该环，后面的短线仍可使用余额。
+      if (line.minSegments > remaining) {
+        droppedRouteCount++;
+        continue;
+      }
+      activeLines.push(line);
+      remaining -= line.minSegments;
+    }
+    const desired = activeLines.map((l) => l.isRing ? Math.min(8, l.pts.length - 1) : l.pts.length - 1);
+    const totalDesired = desired.reduce((a, b) => a + b, 0);
+    let quotas: number[];
+    if (totalDesired <= effectiveMaxRoutes) {
+      quotas = desired;
+    } else {
+      quotas = activeLines.map((line) => line.minSegments);
+      if (remaining > 0) {
+        const excess = desired.map((d, i) => Math.max(0, d - quotas[i]));
+        const totalExcess = excess.reduce((a, b) => a + b, 0);
+        if (totalExcess > 0) {
+          const shares = excess.map((ex, i) => {
+            const rawShare = (ex * remaining) / totalExcess;
+            return { i, floor: Math.floor(rawShare), frac: rawShare - Math.floor(rawShare), desired: desired[i] };
+          });
+          let assigned = 0;
+          for (const sh of shares) {
+            const add = Math.min(sh.floor, excess[sh.i]);
+            quotas[sh.i] += add;
+            assigned += add;
+          }
+          let left = remaining - assigned;
+          shares.sort((a, b) => (b.frac - a.frac) || (b.desired - a.desired) || (a.i - b.i));
+          for (let pass = 0; left > 0 && pass < 2; pass++) {
+            for (const sh of shares) {
+              if (left <= 0) break;
+              if (quotas[sh.i] < desired[sh.i]) {
+                quotas[sh.i] += 1;
+                left -= 1;
+              }
+            }
+          }
+        }
+      }
+    }
+    for (let i = 0; i < activeLines.length; i++) {
+      const line = activeLines[i];
+      const quota = quotas[i];
+      let pts = line.pts;
+      if (pts.length - 1 > quota) {
+        pts = line.isRing ? simplifyRing(pts, quota)
+          : simplifyPolylineKeepEndpoints(pts, quota).filter((pt, j, all) => !j || !samePoint(pt, all[j - 1]));
+        if (pts.length - 1 < line.minSegments || (line.isRing && !hasRingArea(pts))) {
+          droppedRouteCount++;
+          continue;
+        }
+        simplifiedRouteCount += 1;
+      }
+      for (let j = 0; j < pts.length - 1 && routes.length < effectiveMaxRoutes; j++) {
+        const a = pts[j];
+        const b = pts[j + 1];
+        routes.push({
+          from: a,
+          control: [Number(((a[0] + b[0]) * 0.5).toFixed(4)), Number(((a[1] + b[1]) * 0.5).toFixed(4))],
+          to: b,
+          progress: 1,
+        });
+      }
+    }
+  }
+
+  if (droppedRouteCount > 0) {
+    warnings.push(`GeoJSON dropped ${droppedRouteCount} line(s)/ring(s) due to insufficient segment budget (maxRoutes=${effectiveMaxRoutes}) or collapsed coordinates.`);
+  }
+  return {
+    peaks,
+    routes,
+    pins,
+    bbox: [minLonRaw, minLat, maxLonRaw, maxLat],
+    ...(simplifiedRouteCount > 0 ? { simplifiedRouteCount } : {}),
+    ...(droppedRouteCount > 0 ? { droppedRouteCount } : {}),
+    ...(warnings.length > 0 ? { warnings } : {}),
+  };
 }
 
 /** 根据已校验数据点序列自动生成与动画同步的时间码字幕（支持一源多用驱动数值展示） */

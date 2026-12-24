@@ -1,4 +1,4 @@
-# 纯码影业 · 五道质检门禁、导演分级路由与快修闭环（v3.29.0）
+# 纯码影业 · 五道质检门禁、导演分级路由与快修闭环（v3.29.1）
 
 > **铁律**：全量渲染启动前，**必须依次通过 Gate 0 → Gate 1 → Gate 2 → Gate 3（有音轨时）**；成片落地后必须完成 **Gate 4** 才允许交付，且全程预览、分镜导出与验收均以 `qa-gate-runner.mjs manifest` 唯一清单为事实源。具体核查深度由 AI 按下方**导演分级路由**弹性适配片长与题材，杜绝“轻量片拖沓”或“大制作漏检”。
 
@@ -99,8 +99,8 @@ node qa-gate-runner.mjs export-nle --project <PROJECT_DIR> --out-dir out/deliver
 > 提示：`export-nle` 检测到独立音频分轨时默认静音主视频内嵌音轨（`<adjust-volume amount="-96dB"/>`）防同源响度叠加；确需保留原内嵌音轨时传 `--keep-video-audio`。
 核验通过标志（每项均独立打印 `[PASS]` / `[FAIL]` / `[UNVERIFIED]`，任一项失败或无法核验均返回 `GATE4_DELIVERY_PASS=0` 阻断交付）：
 1. 分辨率、帧率、有限码率（`N/A`/`NaN` 直接拦断）与精确总帧数匹配 `resolveRenderManifest()`（如 `8s @ 60fps` 关署名为 `480` 帧 / `lastFrame=479`，开启独立尾屏则叠加对应秒数）；
-2. 音频采样率 `≥ 44100 Hz`，强制执行 **`loudnorm=print_format=json` 优先的 True-Peak (`dBTP`) 审计**（`max_true_peak > -1.0 dBTP` 直接拒收，不被 `volumedetect` 的采样峰值误放行，同时保留 `volumedetect` 双路核验与 `--report` 机器可读归档；缺工具或无法解析一律标 `[UNVERIFIED]` 阻断；无声片须显式传 `--allow-silent`）；
-3. **单分片入缓存前与全片双段白闪/WebGL 瞬黑审计（`Frame Glitch Audit`）**：`render-segments` 每段渲染完写入缓存前即先跑单分片亮度扫描（未通过则直接丢弃临时文件、**绝不污染 `segments_state.json`**，并自动降并发重渲）；`Gate 4` 终验再对最终成片跑一遍 `scale=160:90,signalstats` 逐帧亮度分析，拦截孤立纯白帧（`YAVG >= 220`）与骤降黑帧（邻帧差 `>= 14`），平滑淡暗过渡零误报（确实需要刻意纯白/频闪特效时显式传 `--allow-flash-frames`）；
+2. **全部交付音轨**采样率均 `≥ 44100 Hz`，逐轨强制执行 **`loudnorm=print_format=json` 优先的 True-Peak (`dBTP`) 审计**（`max_true_peak > -1.0 dBTP` 直接拒收，不被 `volumedetect` 的采样峰值误放行，同时保留 `volumedetect` 双路核验与 `--report` 逐轨 `audio.tracks` 机器可读归档；缺工具或无法解析一律标 `[UNVERIFIED]` 阻断；无声片须显式传 `--allow-silent`）；
+3. **单分片入缓存前、旧缓存复用补扫与全片白闪/WebGL 瞬黑审计（`Frame Glitch Audit`）**：`render-segments` 每段渲染/切片写入缓存前即先跑单分片亮度扫描（未通过则直接丢弃临时文件、**绝不污染 `segments_state.json`**，并自动降并发重渲）；严格模式复用未按当前策略扫描过的缓存分片前会强制补扫；`Gate 4` 终验按视频色彩范围（有限范围 TV / 全范围 PC）统一亮度尺度并覆盖首尾边界帧，拦截孤立纯白闪（双侧均回落，放行暗切白底硬切）与骤降黑帧（含 TV 黑位 16，放行平滑淡暗过渡；确实需要刻意纯白/频闪特效时显式传 `--allow-flash-frames`）；
 4. 支持 `render-segments` 分段断点恢复（自动基于 `os.freemem()` 估算安全并发；**空闲内存 `< 4.8 GB` 自动锁单路 `1×≤2` 页**防重负载 GPU 崩溃、跳过占用端口并在 WebGL2/GPU/OOM/闪帧故障时保留首部错误摘要并执行 `4→2→1` / `3→2→1` 阶梯自动降档重试），`gate4 --report` 仅输出相对 POSIX 路径杜绝本机绝对路径泄漏，可编辑交付物齐备（4 轨 SRT：`bilingual` / `primary` / `secondary` / `sdh` 含 `speaker`/`soundCue`、`shot_sheet.json/.csv`、`FCPXML v1.9` `.fcpxml`、`CMX3600 EDL` `.edl` 及同构分轨 WAV）；**注意收尾清理必须直接删除空的 `scratch/` 目录本身**（仅清空内部文件但留空壳仍会被 `SCRATCH_EXISTS=true` 拒收），并复核用户原有文件与历史交付物完好无损。
 
 ---

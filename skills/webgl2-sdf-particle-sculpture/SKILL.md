@@ -3,7 +3,7 @@ name: webgl2-sdf-particle-sculpture
 description: 通用 WebGL2 与按需 Three.js 真 3D 光影造物及微米星尘雕塑规范（不限题材）：坚持纯代码与真 3D 网格优先（严禁默认推荐静态底图），涵盖 ThreeCinemaStage 混合舞台、bake-mesh-to-stardust 真 3D 点云烘焙、StardustSculptureCanvas 实体核心星尘、VolumetricBokehCanvas 景深柔环、VideoStardustCanvas 视频转星尘、纯净细星尘默认与真 6-DOF 运镜。
 ---
 
-# 通用 WebGL2 / Three.js 真 3D 粒子雕塑、混合舞台与真 3D 电影运镜规范（v3.29.0）
+# 通用 WebGL2 / Three.js 真 3D 粒子雕塑、混合舞台与真 3D 电影运镜规范（v3.29.1）
 
 > 全局跨题材创作与工程底线见 [rules/AGENTS.md](../../rules/AGENTS.md)。
 

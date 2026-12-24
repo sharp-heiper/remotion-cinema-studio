@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-纯码影业 · 真 3D 网格（.glb / .obj）与 4 视图全分辨率双线性高清体素雕刻星尘烘焙工具（v3.29.0）
+纯码影业 · 真 3D 网格（.glb / .obj）与 4 视图全分辨率双线性高清体素雕刻星尘烘焙工具（v3.29.1）
 
 彻底突破单图 2.5D 浮雕偏航扭曲限制，输出可直接被 StardustSculptureCanvas 360° 零扭曲大环绕运镜渲染的
 标准 8-float 交错微米星尘二进制点云（[x, y, z, size, lum, edge, seed, auraFlag]）：
@@ -61,10 +61,119 @@ def _bilinear_sample(img_2d: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.nda
     return (c00 * (1.0 - wx) + c10 * wx) * (1.0 - wy) + (c01 * (1.0 - wx) + c11 * wx) * wy
 
 
+def _point_in_triangle_2d(p, a, b, c, eps: float = 1e-11) -> bool:
+    """判断 2D 点 p 是否落在逆时针三角形 (a, b, c) 内或边上。"""
+    c1 = (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+    c2 = (c[0] - b[0]) * (p[1] - b[1]) - (c[1] - b[1]) * (p[0] - b[0])
+    c3 = (a[0] - c[0]) * (p[1] - c[1]) - (a[1] - c[1]) * (p[0] - c[0])
+    return c1 >= -eps and c2 >= -eps and c3 >= -eps
+
+
+def _triangulate_polygon_3d(v_arr: np.ndarray, poly: list[int], path: str) -> list[tuple[int, int, int]]:
+    """
+    使用 Newell 平面投影 + 耳切法将简单多边形（含凹多边形）三角剖分；
+    若遇到自交或无法剖分的非简单多边形，显式报错提示先三角化。
+    """
+    ring: list[int] = []
+    for idx in poly:
+        if not ring or ring[-1] != idx:
+            ring.append(idx)
+    while len(ring) >= 2 and ring[0] == ring[-1]:
+        ring.pop()
+    if len(ring) < 3:
+        return []
+    if len(ring) == 3:
+        return [(ring[0], ring[1], ring[2])]
+
+    pts3 = v_arr[ring].astype(np.float64)
+    # Newell 法计算平面法向量，挑选投影面积最大的坐标平面
+    nxt3 = np.roll(pts3, -1, axis=0)
+    nx = float(np.sum((pts3[:, 1] - nxt3[:, 1]) * (pts3[:, 2] + nxt3[:, 2])))
+    ny = float(np.sum((pts3[:, 2] - nxt3[:, 2]) * (pts3[:, 0] + nxt3[:, 0])))
+    nz = float(np.sum((pts3[:, 0] - nxt3[:, 0]) * (pts3[:, 1] + nxt3[:, 1])))
+    ax = int(np.argmax([abs(nx), abs(ny), abs(nz)]))
+    if ax == 0:
+        pts2 = pts3[:, [1, 2]]
+    elif ax == 1:
+        pts2 = pts3[:, [2, 0]]
+    else:
+        pts2 = pts3[:, [0, 1]]
+
+    # 统一为 2D CCW 方向做耳切，并记录是否翻转以恢复原面绕序
+    signed_area2 = float(np.sum(pts2[:, 0] * np.roll(pts2[:, 1], -1) - np.roll(pts2[:, 0], -1) * pts2[:, 1]))
+    flipped = signed_area2 < 0.0
+    if flipped:
+        ring = list(reversed(ring))
+        pts2 = pts2[::-1]
+
+    work_idx = list(range(len(ring)))
+    tris: list[tuple[int, int, int]] = []
+    bbox_span = float(max(np.ptp(pts2[:, 0]), np.ptp(pts2[:, 1]), 1.0))
+    eps_area = 1e-12 * bbox_span * bbox_span
+    eps_pt = 1e-10 * bbox_span
+
+    guard = len(work_idx) * len(work_idx) + 16
+    iters = 0
+    while len(work_idx) > 3:
+        iters += 1
+        if iters > guard:
+            raise ValueError(
+                f'OBJ contains self-intersecting or non-triangulable polygon in {path}; please triangulate the mesh before baking'
+            )
+        m = len(work_idx)
+        ear_found = False
+        # 先剪除退化共线耳尖，避免凹点共线阻塞耳切
+        for k in range(m):
+            i_prev = work_idx[(k - 1) % m]
+            i_curr = work_idx[k]
+            i_next = work_idx[(k + 1) % m]
+            a, b, c = pts2[i_prev], pts2[i_curr], pts2[i_next]
+            cross = float((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]))
+            if abs(cross) <= eps_area:
+                work_idx.pop(k)
+                ear_found = True
+                break
+        if ear_found:
+            continue
+
+        for k in range(m):
+            i_prev = work_idx[(k - 1) % m]
+            i_curr = work_idx[k]
+            i_next = work_idx[(k + 1) % m]
+            a, b, c = pts2[i_prev], pts2[i_curr], pts2[i_next]
+            cross = float((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]))
+            if cross <= eps_area:
+                continue
+            blocked = False
+            for j in range(m):
+                i_test = work_idx[j]
+                if i_test in (i_prev, i_curr, i_next):
+                    continue
+                if _point_in_triangle_2d(pts2[i_test], a, b, c, eps=eps_pt):
+                    blocked = True
+                    break
+            if not blocked:
+                tri = (ring[i_prev], ring[i_curr], ring[i_next])
+                tris.append((tri[0], tri[2], tri[1]) if flipped else tri)
+                work_idx.pop(k)
+                ear_found = True
+                break
+        if not ear_found:
+            raise ValueError(
+                f'OBJ contains self-intersecting or non-triangulable polygon in {path}; please triangulate the mesh before baking'
+            )
+
+    if len(work_idx) == 3:
+        i0, i1, i2 = work_idx
+        tri = (ring[i0], ring[i1], ring[i2])
+        tris.append((tri[0], tri[2], tri[1]) if flipped else tri)
+    return tris
+
+
 def _load_obj(path: str):
     verts = []
     faces = []
-    raw_face_tokens = []
+    raw_polygons = []
     with open(path, 'r', encoding='utf-8', errors='ignore') as f:
         for raw in f:
             line = raw.split('#', 1)[0].strip()
@@ -90,21 +199,22 @@ def _load_obj(path: str):
                         idxs.append((v_idx, True))
                     else:
                         idxs.append((v_idx - 1, False))
-                for k in range(1, len(idxs) - 1):
-                    raw_face_tokens.append((idxs[0], idxs[k], idxs[k + 1]))
-    n_verts = len(verts)
-    for tri in raw_face_tokens:
-        resolved = []
-        for idx, resolved_flag in tri:
-            if not resolved_flag and (idx < 0 or idx >= n_verts):
-                raise ValueError(f'OBJ face vertex index {idx + 1} out of range (num_verts={n_verts}): {path}')
-            resolved.append(idx)
-        faces.append(tuple(resolved))
-    if not verts or not faces:
+                raw_polygons.append(idxs)
+    if not verts or not raw_polygons:
         raise ValueError(f'OBJ mesh contains no triangles: {path}')
     v_arr = np.asarray(verts, dtype=np.float32)
     if not np.all(np.isfinite(v_arr)):
         raise ValueError(f'OBJ contains non-finite vertex coordinates (NaN/Inf): {path}')
+    n_verts = len(verts)
+    for poly_tokens in raw_polygons:
+        resolved = []
+        for idx, resolved_flag in poly_tokens:
+            if not resolved_flag and (idx < 0 or idx >= n_verts):
+                raise ValueError(f'OBJ face vertex index {idx + 1} out of range (num_verts={n_verts}): {path}')
+            resolved.append(idx)
+        faces.extend(_triangulate_polygon_3d(v_arr, resolved, path))
+    if not faces:
+        raise ValueError(f'OBJ mesh contains no triangles: {path}')
     return v_arr, np.asarray(faces, dtype=np.int32)
 
 
@@ -960,6 +1070,7 @@ def bake_mesh_to_stardust(
     yaw_deg: float = 0.0,
     mirror_x: bool = False,
     scene_index: int | None = None,
+    diag_turntable: str | None = None,
     seed: int = 20260319,
 ):
     if not isinstance(count, (int, np.integer)) or isinstance(count, bool) or int(count) <= 0:
@@ -974,7 +1085,7 @@ def bake_mesh_to_stardust(
         raise ValueError(f'seed (--seed) must be a non-negative integer, got {seed!r}')
     if scene_index is not None and (isinstance(scene_index, bool) or not isinstance(scene_index, (int, np.integer)) or int(scene_index) < 0):
         raise ValueError(f'scene_index (--scene) must be a non-negative integer, got {scene_index!r}')
-    _assert_safe_distinct_outputs([mesh_path], [('out_path', out_path)])
+    _assert_safe_distinct_outputs([mesh_path], [('out_path', out_path), ('diag_turntable', diag_turntable)])
     count = int(count)
     seed = int(seed)
     ext = os.path.splitext(mesh_path)[1].lower()
@@ -1102,12 +1213,15 @@ def bake_mesh_to_stardust(
     if buf.size == 0 or not np.all(np.isfinite(buf)):
         raise ValueError(f'Refusing to write non-finite or empty stardust buffer to {out_path}')
     _atomic_write_buffer(buf, out_path)
+    if diag_turntable:
+        _save_turntable_diag(pts, lum, diag_turntable)
     return {
         'count': count,
         'bytes': int(buf.nbytes),
         'xRange': (float(pts[:, 0].min()), float(pts[:, 0].max())),
         'yRange': (float(pts[:, 1].min()), float(pts[:, 1].max())),
         'zRange': (float(pts[:, 2].min()), float(pts[:, 2].max())),
+        **({'diagTurntable': diag_turntable} if diag_turntable else {}),
     }
 
 
@@ -1323,8 +1437,20 @@ def _save_turntable_diag(pts: np.ndarray, lum: np.ndarray, diag_path: str):
         canvas[yi[order], xi[order], 1] = np.clip(lv[order] * 222.0, 0, 255)
         canvas[yi[order], xi[order], 2] = np.clip(lv[order] * 145.0 * 0.92, 0, 255)
         strip.paste(Image.fromarray(canvas.astype(np.uint8)), (idx * pw, 0))
-    os.makedirs(os.path.dirname(os.path.abspath(diag_path)), exist_ok=True)
-    strip.save(diag_path)
+    diag_abs = os.path.abspath(diag_path)
+    os.makedirs(os.path.dirname(diag_abs), exist_ok=True)
+    tmp_diag = f'{diag_abs}.{os.getpid()}.tmp.png'
+    try:
+        strip.save(tmp_diag, format='PNG')
+        with Image.open(tmp_diag) as check_im:
+            check_im.verify()
+        os.replace(tmp_diag, diag_abs)
+    finally:
+        if os.path.exists(tmp_diag):
+            try:
+                os.remove(tmp_diag)
+            except OSError:
+                pass
 
 
 def _bake_views_hd_3d(
@@ -1346,7 +1472,7 @@ def _bake_views_hd_3d(
     seed: int = 20260319,
 ):
     """
-    True 3D Multi-View HD Bilinear Visual Hull (v3.29.0):
+    True 3D Multi-View HD Bilinear Visual Hull (v3.29.1):
     1. Carves a high-resolution 3D occupancy volume across Front (+Z), Right (+X), Back (-Z), Left (-X) views;
     2. Optionally disambiguates striding legs so 2x2 silhouette intersection never spawns phantom legs;
     3. Keeps strictly the single largest 3D connected component (zero floating shards);
@@ -2978,12 +3104,44 @@ def run_self_test(require_full: bool = False) -> int:
                 b_rej = True
             _self_check(b_rej, f'GLB {b_tag} must raise ValueError')
 
+        # M8: concave U-shaped OBJ polygon must ear-clip accurately (area=7.0, zero samples in cutout x in (1,2), y in (1,3))
+        concave_obj = os.path.join(td, 'concave_u.obj')
+        concave_bin = os.path.join(td, 'concave_u.bin')
+        with open(concave_obj, 'w', encoding='utf-8') as cf:
+            cf.write(
+                'v 0 0 0\nv 3 0 0\nv 3 3 0\nv 2 3 0\n'
+                'v 2 1 0\nv 1 1 0\nv 1 3 0\nv 0 3 0\n'
+                'f 1 2 3 4 5 6 7 8\n'
+            )
+        cv, cf_arr = _load_obj(concave_obj)
+        c_areas = 0.5 * np.linalg.norm(np.cross(cv[cf_arr[:, 1]] - cv[cf_arr[:, 0]], cv[cf_arr[:, 2]] - cv[cf_arr[:, 0]]), axis=1)
+        _self_check(abs(float(np.sum(c_areas)) - 7.0) < 1e-5, f'Concave U-polygon area must be 7.0, got {float(np.sum(c_areas))}')
+        bake_mesh_to_stardust(concave_obj, concave_bin, count=10000, target_height=3.0, foot_y=0.0, seed=42)
+        c_pts = np.fromfile(concave_bin, dtype='<f4').reshape(-1, 8)[:, 0:3]
+        in_cutout = int(np.sum((c_pts[:, 0] > -0.49) & (c_pts[:, 0] < 0.49) & (c_pts[:, 1] > 1.01)))
+        _self_check(in_cutout == 0, f'Concave U-polygon cutout must have 0 samples, got {in_cutout}')
+
+        # M7: mesh mode must honor --diag-turntable and reject colliding diagnostic output path
+        if _has_pil:
+            m7_diag = os.path.join(td, 'mesh_diag_turntable.png')
+            bake_mesh_to_stardust(concave_obj, concave_bin, count=2048, target_height=3.0, foot_y=0.0, diag_turntable=m7_diag, seed=7)
+            _self_check(os.path.isfile(m7_diag), 'Mesh mode --diag-turntable must write PNG')
+            from PIL import Image as _PILCheck
+            with _PILCheck.open(m7_diag) as _im:
+                _im.verify()
+            m7_collide = False
+            try:
+                bake_mesh_to_stardust(concave_obj, concave_bin, count=512, diag_turntable=concave_bin)
+            except ValueError:
+                m7_collide = True
+            _self_check(m7_collide, 'Mesh mode --diag-turntable must refuse colliding with out_path')
+
     print(f'BAKE_MESH_SELF_TEST_OK=1 (mesh=pass, multiview={multiview_status}, ccFilter={cc_filter_status})')
     return 0
 
 
 def main():
-    p = argparse.ArgumentParser(description='True 3D Mesh (.glb/.obj) & 4-View HD Bilinear Stardust Baker (v3.29.0)')
+    p = argparse.ArgumentParser(description='True 3D Mesh (.glb/.obj) & 4-View HD Bilinear Stardust Baker (v3.29.1)')
     p.add_argument('--self-test', action='store_true', help='Run built-in OBJ, GLB, multiview & sheet4 self-test')
     p.add_argument('--require-full', action='store_true', help='Fail --self-test instead of skipping when Pillow or SciPy is unavailable')
     p.add_argument('--mesh', type=str, help='Path to true 3D .glb or .obj mesh file')
@@ -3038,6 +3196,7 @@ def main():
             yaw_deg=args.yaw_deg,
             mirror_x=args.mirror_x,
             scene_index=args.scene,
+            diag_turntable=args.diag_turntable,
             seed=args.seed,
         )
         print(f'BAKE_MESH_OK=1 count={info["count"]} bytes={info["bytes"]} zRange={info["zRange"]}')

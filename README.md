@@ -1,6 +1,14 @@
-# 纯码影业（remotion-cinema-studio）v3.29.0
+# 纯码影业（remotion-cinema-studio）v3.29.1
 
 纯代码 Remotion 程序化视频创作、WebGL2 / Three.js 视听引擎与自动化工程质检插件。
+
+## v3.29.1 更新说明
+
+- 导出清单、字幕、静帧和剪辑交接文件前检查路径冲突，避免覆盖输入。分段缓存清理会保护本次使用的参数和补片源。
+- 工程打包补查字幕、表格、源码注释、JSX、锁文件与模型元数据中的本机路径。严格验包拒绝状态缺失、未知或不完整的清单。
+- 改进分段渲染的异常帧检查、音频质检和剪映分轨交接说明。修复地图轮廓在顶点分布不均时可能退化成直线的问题。
+- 新建工程更新 Remotion、React、Three.js 和 TypeScript 依赖。已有工程请先备份自定义修改，再对照新生成的工程同步脚本、资源和依赖，重新安装并运行类型检查。
+- 局部重渲时请将 `--patch-from` 与 `--out` 指向不同文件，参数文件放在工作线程和打包缓存目录之外。
 
 ## 核心能力与工程架构
 
@@ -26,7 +34,7 @@
    - **全景、交接、宫格与 2× 审片**（[qa-stills-template.mjs](./skills/remotion-cinema-pipeline/scripts/qa-stills-template.mjs)）：
      - 支持 `--frames` / `--grid-out` 免改代码快捷抓帧拼图、暗底自适应局部过曝预警（`clipWhite > 1.8%`）、`--cut-pairs` / `--transition-mids` 镜头交接与转场中点抽检、`--only-range` 核对画幅/源码/媒体/输入与 PNG 内容的增量缓存（覆盖单图/拼接带/`--cut-pairs` 并输出 `qa_stills_cache.json` 与 `qa_stills_report.json`）、先查死黑过曝再贴 HUD 的精确检测、同持久页面 `--check-order` 帧序污染拦截，以及 `--stamp-hud`（`S# MM:SS.d R#`）。
    - **一键起盘脚手架**（[init-project.mjs](./skills/remotion-cinema-pipeline/scripts/init-project.mjs)）：
-     - 离线内置 6 款 SIL OFL 1.1 免费可商用开源中文艺术字体；同时提供根目录 `plugin.json` 与 `.zcode-plugin/plugin.json` 双宿主清单兼容读取；支持按需传入 `--engines three` / `--with-three`（自动齐备 2D/3D 引擎）一键装配原生轻量 `three` 与 `ThreeCinemaStage.tsx`；自动生成 `pnpm-workspace.yaml`（兼容 `pnpm v10/v11` 全局硬链接秒装）与 `remotion.config.ts`（自动复用本机 Chrome/Edge 的 `chrome-for-testing` 模式）；支持 `--duration >= 1` 动态 `N` 幕模板（0/3/5+ 幕通用）、`__global` 与 `secondaryColor` 混搭覆写、极短镜头 `interpolate()` 防倒置、`cameraPace` / `elementPace` / `durationScale` 与 `subtitleBottomPx`；`--force` 先做类型冲突预检并事务性提交回滚。
+     - 离线内置 6 款 SIL OFL 1.1 免费可商用开源中文艺术字体；通过根目录 `plugin.json` 提供插件清单；支持按需传入 `--engines three` / `--with-three`（自动齐备 2D/3D 引擎）一键装配原生轻量 `three` 与 `ThreeCinemaStage.tsx`；自动生成 `pnpm-workspace.yaml`（兼容 `pnpm v10/v11` 全局硬链接秒装）与 `remotion.config.ts`（自动复用本机 Chrome/Edge 的 `chrome-for-testing` 模式）；支持 `--duration >= 1` 动态 `N` 幕模板（0/3/5+ 幕通用）、`__global` 与 `secondaryColor` 混搭覆写、极短镜头 `interpolate()` 防倒置、`cameraPace` / `elementPace` / `durationScale` 与 `subtitleBottomPx`；`--force` 先做类型冲突预检并事务性提交回滚。
 
 3. **按需 Three.js 统一真 3D 混合舞台、真 3D 网格星尘引擎、视频转微米星尘与 3D 视听组件**
    - **Three.js 统一真 3D 舞台与自定义 GLSL 后期引擎（v3.23 新增，按需 `--engines three` / `--with-three` 启用）**：[ThreeCinemaStage.tsx](./skills/webgl2-sdf-particle-sculpture/resources/ThreeCinemaStage.tsx) 零 `@react-three/fiber`/`@remotion/three` 锁版耦合（仅依赖官方 `three` + `@types/three`，保持纯 2D/纯着色器项目零额外体积），与 `CinemaCameraRig` 亚像素（`<0.01px`）透视矩阵严格对齐；支持 `.glb`/`.gltf` 序号锁定 `delayRender` 加载、6 套雕塑 PBR 材质覆写、无状态骨骼动画采样、程序化山洞/碑台、摇曳篝火 `PCFShadowMap` 软阴影、同深度缓冲 3D 火星/星尘遮挡，以及 `'aces-bloom'` / `'stardust-relief'`（青铜鎏金脊线星尘） / `'eastern-ink'`（国风三维水墨留白）三套 HDR+深度纹理后期。

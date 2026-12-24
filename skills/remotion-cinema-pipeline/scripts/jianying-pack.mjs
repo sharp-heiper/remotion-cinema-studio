@@ -678,7 +678,21 @@ function prepare(root, flags) {
       item: { role, file: 'stems/' + pad(i + 1) + '-' + safeName(role) + '.wav', gainDb: stem.gainDb, ...metadata },
     });
   }
-  return { out, videoFile, video, subtitle, shots, stems, videoName: flags.mode === 'publish' ? 'publish.mp4' : 'master.mp4' };
+  const effectiveVideoHasAudio = Boolean(video.hasAudio);
+  const effectiveVideoAudioMuted = effectiveVideoHasAudio
+    ? (typeof nle?.data?.videoAudioMuted === 'boolean' ? nle.data.videoAudioMuted : null)
+    : null;
+  return {
+    out,
+    videoFile,
+    video,
+    subtitle,
+    shots,
+    stems,
+    videoHasAudio: effectiveVideoHasAudio,
+    videoAudioMuted: effectiveVideoAudioMuted,
+    videoName: flags.mode === 'publish' ? 'publish.mp4' : 'master.mp4',
+  };
 }
 
 function instructions(mode, prepared) {
@@ -697,7 +711,15 @@ function instructions(mode, prepared) {
       '2. 在剪映字幕导入功能中选择 captions.srt；若当前版本没有该入口，保留 SRT 并手工处理字幕。',
     );
     if (prepared.stems.length) {
-      lines.push('3. 将 stems/ 中的独立 WAV 从 00:00 对齐；启用分轨时将母片音轨静音，避免声音叠加。');
+      if (!prepared.video.hasAudio || prepared.videoHasAudio === false) {
+        lines.push('3. 将 stems/ 中的独立 WAV 从 00:00 对齐；所选 master.mp4 本身无音轨，无需静音母片，直接使用分轨音频即可。');
+      } else if (prepared.videoAudioMuted === true) {
+        lines.push('3. 将 stems/ 中的独立 WAV 从 00:00 对齐；原导出已将母片音轨静音，请在剪映中将 master.mp4 音轨静音，避免声音叠加。');
+      } else if (prepared.videoAudioMuted === false) {
+        lines.push('3. 将 stems/ 中的独立 WAV 从 00:00 对齐；原导出已指定保留母片音轨（--keep-video-audio），请保留 master.mp4 音轨与分轨混音（勿静音母片），导出前试听确认响度平衡。');
+      } else {
+        lines.push('3. 将 stems/ 中的独立 WAV 从 00:00 对齐；未提供 NLE 静音策略标记（或为旧版清单），请人工确认 master.mp4 音轨是否需要静音以避免声音叠加。');
+      }
       lines.push('   分轨增益调整（按以下精确 dB 值设置各分轨音量，0 dB 表示保持原音量，确保重混后与母片响度一致）：');
       for (const s of prepared.stems) {
         const g = s.item.gainDb;
@@ -716,13 +738,15 @@ function instructions(mode, prepared) {
 }
 
 function writePackage(mode, prepared) {
-  const { out, videoFile, videoName, video, subtitle, stems, shots } = prepared;
+  const { out, videoFile, videoName, video, subtitle, stems, shots, videoHasAudio, videoAudioMuted } = prepared;
   const parent = path.dirname(out);
   fs.mkdirSync(parent, { recursive: true });
   const stage = fs.mkdtempSync(path.join(parent, '.jianying-pack-'));
   const manifest = {
     schemaVersion: 1, mode, nativeJianyingDraft: false, video: { file: videoName, ...video },
     subtitles: subtitle ? { file: 'captions.srt', cueCount: subtitle.cueCount, lastEndSeconds: subtitle.lastEndSeconds } : null,
+    videoHasAudio,
+    videoAudioMuted,
     stems: stems.map((entry) => entry.item), shots: shots.map((entry) => entry.item),
     burnedSubtitlesChecked: false,
   };

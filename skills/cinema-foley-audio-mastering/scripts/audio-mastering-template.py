@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-纯码影业 · 离线 48kHz 电影音频母带混音、SRT 避让同步、去抽吸稳平、节拍包络提取、可编辑分轨与 Gate 3 自动质检引擎（v3.29.0）
+纯码影业 · 离线 48kHz 电影音频母带混音、SRT 避让同步、去抽吸稳平、节拍包络提取、可编辑分轨与 Gate 3 自动质检引擎（v3.29.1）
 
 核心能力（仅依赖 numpy + 标准库，scipy 可选增强）：
 1. 纯二进制 RIFF/WAVE 解析与高兼容读取（支持 PCM 8/16/24/32-bit、IEEE Float 32/64-bit、WAVE_FORMAT_EXTENSIBLE、
@@ -23,12 +23,14 @@ import json
 import math
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+import uuid
 import wave
-from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -184,24 +186,27 @@ def _resample_audio(audio: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarr
         out = sp_signal.resample_poly(audio, target_sr // g, orig_sr // g, axis=0)
         return out.astype(np.float64, copy=False)
 
-    # 纯 NumPy 多相带限 Sinc 重采样回退
+    # 纯 NumPy 多相带限 Sinc 重采样回退（按输出分块计算，避免长音频一次性分配巨大 2D 窗口矩阵）
     new_len = max(1, int(round(len(audio) * target_sr / float(orig_sr))))
     ratio = orig_sr / float(target_sr)
     half_taps = 12
     cutoff = min(1.0, target_sr / float(orig_sr)) * 0.92
-    x_new = np.arange(new_len, dtype=np.float64) * ratio
-    center = np.floor(x_new).astype(np.int64)
     offsets = np.arange(-half_taps + 1, half_taps + 1, dtype=np.int64)
-    idx = np.clip(center[:, None] + offsets[None, :], 0, len(audio) - 1)
-    dt = (x_new[:, None] - (center[:, None] + offsets[None, :])).astype(np.float64)
-    sinc_arg = dt * cutoff
     win = np.blackman(2 * half_taps)[None, :]
-    w = np.sinc(sinc_arg) * cutoff * win
-    w_sum = np.sum(w, axis=1, keepdims=True)
-    w = w / np.where(np.abs(w_sum) > 1e-12, w_sum, 1.0)
+    chunk_size = 65536
     out = np.zeros((new_len, audio.shape[1]), dtype=np.float64)
-    for c in range(audio.shape[1]):
-        out[:, c] = np.sum(audio[idx, c] * w, axis=1)
+    max_src_idx = len(audio) - 1
+    for start in range(0, new_len, chunk_size):
+        end = min(new_len, start + chunk_size)
+        x_chunk = np.arange(start, end, dtype=np.float64) * ratio
+        center = np.floor(x_chunk).astype(np.int64)
+        idx = np.clip(center[:, None] + offsets[None, :], 0, max_src_idx)
+        dt = (x_chunk[:, None] - (center[:, None] + offsets[None, :])).astype(np.float64)
+        w = np.sinc(dt * cutoff) * cutoff * win
+        w_sum = np.sum(w, axis=1, keepdims=True)
+        w = w / np.where(np.abs(w_sum) > 1e-12, w_sum, 1.0)
+        for c in range(audio.shape[1]):
+            out[start:end, c] = np.sum(audio[idx, c] * w, axis=1)
     return out
 
 
@@ -2169,23 +2174,36 @@ def _sanitize_stem_name(raw_name: str) -> str:
 
 
 def export_audio_stems(
-    stem_dir: str,
+    stem_dir: Union[str, os.PathLike[str]],
     stems: Mapping[str, np.ndarray],
     sr: int = SAMPLE_RATE,
     silent_windows: Sequence[Tuple[float, float]] = (),
     ceiling_db: float = -1.0,
     knee_ratio: float = 0.75,
+    protected_input_paths: Sequence[Union[str, os.PathLike[str]]] = (),
 ) -> Dict[str, object]:
     """
     导出可继续编辑的独立分轨 WAV（如 dialogue / music / foley / ambience 或 Unicode 分轨名）与混音总轨：
+    - 先校验所有输出与过期清理候选是否与受保护输入文件碰撞（防同名/硬链接/符号链接覆盖源 WAV）；
     - 先清洗静默窗得到纯净分轨并累加总轨，再基于总轨计算共享立体声联动母带动态包络 g[n]；
-    - 同步将该共享包络（必要时含防反相单轨削波保护常数余量）乘到每条分轨，使磁盘分轨叠加后严格重建 master_mix.wav。
+    - 同步将该共享包络（必要时含防反相单轨削波保护常数余量）乘到每条分轨，先写入独立暂存目录并完成回读校验后再原子提交。
     """
     ceiling_db = _validate_ceiling_db(ceiling_db)
-    os.makedirs(stem_dir, exist_ok=True)
+    stem_dir_str = os.fspath(stem_dir)
+    if not isinstance(stem_dir_str, str) or not stem_dir_str.strip():
+        raise ValueError(f"stem_dir must be a non-empty path, got {stem_dir!r}")
     if not stems:
         raise ValueError("stems dict cannot be empty")
-    manifest_path = os.path.join(stem_dir, "stems_manifest.json")
+    protected_inputs: List[str] = []
+    for raw_inp in protected_input_paths:
+        if raw_inp is None:
+            continue
+        inp_str = os.fspath(raw_inp)
+        if isinstance(inp_str, str) and inp_str.strip():
+            protected_inputs.append(inp_str)
+
+    stem_dir_abs = os.path.abspath(stem_dir_str)
+    manifest_path = os.path.join(stem_dir_abs, "stems_manifest.json")
     prev_stem_files: List[str] = []
     if os.path.isfile(manifest_path):
         try:
@@ -2206,6 +2224,8 @@ def export_audio_stems(
     used_lower: set[str] = set()
     used_counts: Dict[str, int] = {}
 
+    # 预先分配全部输出文件名与校验输入碰撞，避免写出或清理时破坏原素材
+    planned_names: List[Tuple[str, str, np.ndarray]] = []
     for raw_name, arr in stems.items():
         base_name = _sanitize_stem_name(raw_name)
         base_lower = base_name.lower()
@@ -2216,7 +2236,41 @@ def export_audio_stems(
             candidate = f"{base_name}_{suffix_idx}"
         used_counts[base_lower] = suffix_idx
         used_lower.add(candidate.lower())
-        safe_name = candidate
+        planned_names.append((raw_name, candidate, arr))
+
+    new_norm_files = {os.path.normcase(f"{safe_name}.wav") for _, safe_name, _ in planned_names}
+    planned_outputs: List[Tuple[str, str]] = [
+        ("master_mix.wav", os.path.join(stem_dir_abs, "master_mix.wav")),
+        ("stems_manifest.json", manifest_path),
+    ]
+    for _, safe_name, _ in planned_names:
+        planned_outputs.append((f"{safe_name}.wav", os.path.join(stem_dir_abs, f"{safe_name}.wav")))
+
+    stale_cleanup_paths: List[str] = []
+    for old_file in prev_stem_files:
+        old_base = os.path.basename(old_file)
+        if not old_base.lower().endswith(".wav") or old_base.lower() == "master_mix.wav":
+            continue
+        if os.path.normcase(old_base) in new_norm_files:
+            continue
+        old_path = os.path.abspath(os.path.join(stem_dir_abs, old_base))
+        if os.path.dirname(old_path) == stem_dir_abs and os.path.isfile(old_path):
+            stale_cleanup_paths.append(old_path)
+
+    for label, out_cand in planned_outputs:
+        for inp in protected_inputs:
+            if _paths_refer_to_same_file(out_cand, inp):
+                raise ValueError(
+                    f"Refusing to overwrite protected input file ({inp!r}) with stem output {label} ({out_cand!r})"
+                )
+    for stale_cand in stale_cleanup_paths:
+        for inp in protected_inputs:
+            if _paths_refer_to_same_file(stale_cand, inp):
+                raise ValueError(
+                    f"Refusing to remove protected input file ({inp!r}) during stale stem cleanup ({stale_cand!r})"
+                )
+
+    for raw_name, safe_name, arr in planned_names:
 
         raw_arr = np.asarray(arr)
         if raw_arr.dtype == np.bool_ or not np.issubdtype(raw_arr.dtype, np.number) or np.issubdtype(raw_arr.dtype, np.complexfloating):
@@ -2268,81 +2322,95 @@ def export_audio_stems(
         cleaned_stems[safe_name] = cleaned
         master_sum += cleaned
 
-    bus_gain = compute_master_limiter_gain(master_sum, ceiling_db=ceiling_db, knee_ratio=knee_ratio, oversample=8)
-    master_limited = np.clip(master_sum * bus_gain[:, None], -ceiling, ceiling)
-    master_path = os.path.join(stem_dir, "master_mix.wav")
-    write_wav_16bit(master_path, master_limited, sr=sr)
+    os.makedirs(stem_dir_abs, exist_ok=True)
+    stage_dir = os.path.join(stem_dir_abs, f".stems_stage_{os.getpid()}_{uuid.uuid4().hex[:8]}")
+    os.makedirs(stage_dir, exist_ok=False)
+    try:
+        bus_gain = compute_master_limiter_gain(master_sum, ceiling_db=ceiling_db, knee_ratio=knee_ratio, oversample=8)
+        master_limited = np.clip(master_sum * bus_gain[:, None], -ceiling, ceiling)
+        stage_master_path = os.path.join(stage_dir, "master_mix.wav")
+        write_wav_16bit(stage_master_path, master_limited, sr=sr)
 
-    post_stems: Dict[str, np.ndarray] = {}
-    max_stem_tp = 0.0
-    for safe_name, cleaned in cleaned_stems.items():
-        post = cleaned * bus_gain[:, None]
-        post_stems[safe_name] = post
-        if len(post) > 0:
-            max_stem_tp = max(max_stem_tp, estimate_true_peak_linear(post, oversample=8))
+        post_stems: Dict[str, np.ndarray] = {}
+        max_stem_tp = 0.0
+        for safe_name, cleaned in cleaned_stems.items():
+            post = cleaned * bus_gain[:, None]
+            post_stems[safe_name] = post
+            if len(post) > 0:
+                max_stem_tp = max(max_stem_tp, estimate_true_peak_linear(post, oversample=8))
 
-    headroom_scale = 1.0
-    if max_stem_tp > ceiling * 1.0002:
-        headroom_scale = (ceiling * 0.992) / max_stem_tp
-    remix_linear_gain = 1.0 / max(headroom_scale, 1e-9)
+        headroom_scale = 1.0
+        if max_stem_tp > ceiling * 1.0002:
+            headroom_scale = (ceiling * 0.992) / max_stem_tp
+        remix_linear_gain = 1.0 / max(headroom_scale, 1e-9)
 
-    stem_reports: Dict[str, Dict[str, object]] = {}
-    disk_sum = np.zeros((max_len, 2), dtype=np.float64)
-    for safe_name, post in post_stems.items():
-        scaled_stem = np.clip(post * headroom_scale, -ceiling, ceiling)
-        out_path = os.path.join(stem_dir, f"{safe_name}.wav")
-        write_wav_16bit(out_path, scaled_stem, sr=sr)
-        disk_buf = load_wav_stereo(out_path, target_sr=sr)
-        disk_sum += disk_buf
-        tp_db = lin_to_db(estimate_true_peak_linear(disk_buf, oversample=8))
-        rms_db = lin_to_db(float(np.sqrt(np.mean(disk_buf ** 2)))) if len(disk_buf) > 0 else -120.0
-        stem_reports[safe_name] = {
-            "file": f"{safe_name}.wav",
-            "gainDb": 0.0,
-            "truePeakDbtp": round(tp_db, 3),
-            "rmsDbfs": round(rms_db, 3),
+        stem_reports: Dict[str, Dict[str, object]] = {}
+        disk_sum = np.zeros((max_len, 2), dtype=np.float64)
+        staged_files: List[Tuple[str, str]] = [(stage_master_path, os.path.join(stem_dir_abs, "master_mix.wav"))]
+        for safe_name, post in post_stems.items():
+            scaled_stem = np.clip(post * headroom_scale, -ceiling, ceiling)
+            stage_out_path = os.path.join(stage_dir, f"{safe_name}.wav")
+            write_wav_16bit(stage_out_path, scaled_stem, sr=sr)
+            disk_buf = load_wav_stereo(stage_out_path, target_sr=sr)
+            disk_sum += disk_buf
+            tp_db = lin_to_db(estimate_true_peak_linear(disk_buf, oversample=8))
+            rms_db = lin_to_db(float(np.sqrt(np.mean(disk_buf ** 2)))) if len(disk_buf) > 0 else -120.0
+            stem_reports[safe_name] = {
+                "file": f"{safe_name}.wav",
+                "gainDb": 0.0,
+                "truePeakDbtp": round(tp_db, 3),
+                "rmsDbfs": round(rms_db, 3),
+            }
+            staged_files.append((stage_out_path, os.path.join(stem_dir_abs, f"{safe_name}.wav")))
+
+        master_disk = load_wav_stereo(stage_master_path, target_sr=sr)
+        direct_sum_diff = float(np.max(np.abs(disk_sum - master_disk))) if max_len > 0 else 0.0
+        reconstructed = np.clip(disk_sum * remix_linear_gain, -1.0, 1.0)
+        reconstructed_diff = float(np.max(np.abs(reconstructed - master_disk))) if max_len > 0 else 0.0
+        manifest: Dict[str, object] = {
+            "sampleRate": sr,
+            "durationSec": round(max_len / float(sr), 4),
+            "ceilingDb": ceiling_db,
+            "kneeRatio": knee_ratio,
+            "sharedMasterGainApplied": True,
+            "stemHeadroomScale": round(headroom_scale, 6),
+            "remixLinearGain": round(remix_linear_gain, 6),
+            "remixGainDb": round(lin_to_db(remix_linear_gain), 3),
+            "maxDirectSumDiff": round(direct_sum_diff, 6),
+            "maxReconstructedDiff": round(reconstructed_diff, 6),
+            "parityPass": reconstructed_diff <= 1e-3,
+            "stems": stem_reports,
+            "master": {
+                "file": "master_mix.wav",
+                "truePeakDbtp": round(lin_to_db(estimate_true_peak_linear(master_disk, oversample=8)), 3),
+            },
         }
+        stage_manifest_path = os.path.join(stage_dir, "stems_manifest.json")
+        with open(stage_manifest_path, "w", encoding="utf-8", newline="\n") as mf:
+            json.dump(manifest, mf, ensure_ascii=False, indent=2)
+            mf.write("\n")
+        staged_files.append((stage_manifest_path, manifest_path))
 
-    master_disk = load_wav_stereo(master_path, target_sr=sr)
-    direct_sum_diff = float(np.max(np.abs(disk_sum - master_disk))) if max_len > 0 else 0.0
-    reconstructed = np.clip(disk_sum * remix_linear_gain, -1.0, 1.0)
-    reconstructed_diff = float(np.max(np.abs(reconstructed - master_disk))) if max_len > 0 else 0.0
-    manifest: Dict[str, object] = {
-        "sampleRate": sr,
-        "durationSec": round(max_len / float(sr), 4),
-        "ceilingDb": ceiling_db,
-        "kneeRatio": knee_ratio,
-        "sharedMasterGainApplied": True,
-        "stemHeadroomScale": round(headroom_scale, 6),
-        "remixLinearGain": round(remix_linear_gain, 6),
-        "remixGainDb": round(lin_to_db(remix_linear_gain), 3),
-        "maxDirectSumDiff": round(direct_sum_diff, 6),
-        "maxReconstructedDiff": round(reconstructed_diff, 6),
-        "parityPass": reconstructed_diff <= 1e-3,
-        "stems": stem_reports,
-        "master": {
-            "file": "master_mix.wav",
-            "truePeakDbtp": round(lin_to_db(estimate_true_peak_linear(master_disk, oversample=8)), 3),
-        },
-    }
-    manifest_path = os.path.join(stem_dir, "stems_manifest.json")
-    with open(manifest_path, "w", encoding="utf-8", newline="\n") as mf:
-        json.dump(manifest, mf, ensure_ascii=False, indent=2)
-        mf.write("\n")
+        # 提交前二次校验，防止并发新建符号链接/文件导致输入被覆盖
+        for stage_p, final_p in staged_files:
+            for inp in protected_inputs:
+                if _paths_refer_to_same_file(final_p, inp):
+                    raise ValueError(
+                        f"Refusing to overwrite protected input file ({inp!r}) with stem output ({final_p!r})"
+                    )
+        for stage_p, final_p in staged_files:
+            os.replace(stage_p, final_p)
 
-    new_norm_files = {os.path.normcase(f"{name}.wav") for name in cleaned_stems}
-    stem_dir_abs = os.path.abspath(stem_dir)
-    for old_file in prev_stem_files:
-        old_base = os.path.basename(old_file)
-        if not old_base.lower().endswith(".wav") or old_base.lower() == "master_mix.wav":
-            continue
-        if os.path.normcase(old_base) in new_norm_files:
-            continue
-        old_path = os.path.abspath(os.path.join(stem_dir_abs, old_base))
-        if os.path.dirname(old_path) == stem_dir_abs and os.path.isfile(old_path):
-            os.remove(old_path)
+        for old_path in stale_cleanup_paths:
+            if any(_paths_refer_to_same_file(old_path, inp) for inp in protected_inputs):
+                continue
+            if os.path.dirname(old_path) == stem_dir_abs and os.path.isfile(old_path):
+                os.remove(old_path)
 
-    return manifest
+        return manifest
+    finally:
+        if os.path.isdir(stage_dir):
+            shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def reconstruct_master_from_stems(stem_dir: str) -> Tuple[np.ndarray, int, float]:
@@ -2453,11 +2521,16 @@ def reconstruct_master_from_stems(stem_dir: str) -> Tuple[np.ndarray, int, float
     return reconstructed, sr, max_diff
 
 
-def _sanitize_report_wav_path(wav_path: Optional[str], report_path: str) -> Optional[str]:
+def _sanitize_report_wav_path(
+    wav_path: Optional[Union[str, os.PathLike[str]]],
+    report_path: Union[str, os.PathLike[str]],
+) -> Optional[str]:
     if wav_path is None:
         return None
-    rep_dir = os.path.dirname(os.path.abspath(report_path))
-    abs_wav = os.path.abspath(wav_path)
+    wav_str = os.fspath(wav_path)
+    rep_str = os.fspath(report_path)
+    rep_dir = os.path.dirname(os.path.abspath(rep_str))
+    abs_wav = os.path.abspath(wav_str)
     try:
         rel = os.path.relpath(abs_wav, rep_dir)
     except ValueError:
@@ -2468,9 +2541,12 @@ def _sanitize_report_wav_path(wav_path: Optional[str], report_path: str) -> Opti
     return posix_rel
 
 
-def _paths_refer_to_same_file(path_a: str, path_b: str) -> bool:
-    abs_a = os.path.abspath(path_a)
-    abs_b = os.path.abspath(path_b)
+def _paths_refer_to_same_file(
+    path_a: Union[str, os.PathLike[str]],
+    path_b: Union[str, os.PathLike[str]],
+) -> bool:
+    abs_a = os.path.abspath(os.fspath(path_a))
+    abs_b = os.path.abspath(os.fspath(path_b))
     if os.path.normcase(abs_a) == os.path.normcase(abs_b):
         return True
     real_a = os.path.normcase(os.path.realpath(abs_a))
@@ -2503,19 +2579,20 @@ def run_gate3_audit(
     scene_markers: Sequence[Tuple[str, float, float]] = (),
     max_peak_db: float = -1.0,
     max_silent_rms_db: float = -80.0,
-    wav_path: Optional[str] = None,
+    wav_path: Optional[Union[str, os.PathLike[str]]] = None,
     expected_sr: int = SAMPLE_RATE,
     expected_channels: int = 2,
     expected_bits: int = 16,
     min_duration_sec: Optional[float] = None,
     oversample: int = 8,
-    report_path: Optional[str] = None,
+    report_path: Optional[Union[str, os.PathLike[str]]] = None,
     allow_unspecified_valid_bits: bool = False,
 ) -> bool:
     """
     Gate 3 音频母带硬门禁核验（零误放行）：
+    - 统一归一化 Path / str 并前置报告防覆盖保护与辅助函数绑定，保证所有失败路径都能覆写失败报告；
     - 校验原始 WAV 头参数（采样率/声道/位深/截断），并强制加载磁盘 WAV 实测波形（禁止内存数组覆盖磁盘超峰 WAV）；
-    - 同时传入 wav_path 与 stereo 时校验长度与波形一致性，任一超限均阻断；
+    - 同时传入 wav_path 与 stereo 时校验长度与波形一致性，并对两路峰值与静默窗同时取最响值；
     - 拦截 NaN/Inf、过短时长或未覆盖到的 scene_markers / silent_windows，并支持导出可复验 JSON 审计报告。
     """
     ok = True
@@ -2523,8 +2600,28 @@ def run_gate3_audit(
     in_memory_consistent: Optional[bool] = None
     hdr: Optional[Dict[str, object]] = None
     actual_channels: Optional[int] = None
+
     def _is_real_numeric_array(arr: np.ndarray) -> bool:
         return arr.dtype != np.bool_ and np.issubdtype(arr.dtype, np.number) and not np.issubdtype(arr.dtype, np.complexfloating)
+
+    def _is_finite_real(val: object) -> bool:
+        return not isinstance(val, bool) and isinstance(val, (int, float, np.number)) and math.isfinite(float(val))
+
+    def _is_pos_int(val: object) -> bool:
+        return not isinstance(val, bool) and isinstance(val, (int, np.integer)) and int(val) > 0
+
+    def _coerce_path_arg(val: object) -> Tuple[Optional[str], Optional[str]]:
+        if val is None:
+            return None, None
+        if isinstance(val, (str, os.PathLike)):
+            try:
+                coerced = os.fspath(val)
+            except TypeError as exc:
+                return None, f"invalid path object: {exc}"
+            if isinstance(coerced, str) and coerced.strip():
+                return coerced, None
+            return None, f"expected non-empty str or PathLike, got {val!r}"
+        return None, f"expected str or PathLike, got {type(val).__name__}"
 
     def _safe_rms_db(buf: np.ndarray) -> float:
         if buf.size == 0:
@@ -2549,36 +2646,20 @@ def run_gate3_audit(
             return max(_safe_rms_db(f64[:, c]) for c in range(f64.shape[1]))
         return _safe_rms_db(f64)
 
-    if stereo is not None:
-        raw_mem = np.asarray(stereo)
-        if not _is_real_numeric_array(raw_mem):
-            err_msg = f"Invalid in-memory audio dtype={raw_mem.dtype!r} (expected real numeric array)."
-            print(f"  [FAIL] {err_msg}", file=sys.stderr)
-            _write_early_fail_report(err_msg, sr if _is_pos_int(sr) else expected_sr, wav_sha256)
-            print("GATE3_AUDIO_PASS=0")
-            return False
-        mem_arr = raw_mem.astype(np.float64, copy=False)
-    else:
-        mem_arr = None
-    audit_buf = mem_arr
-
-    def _is_finite_real(val: object) -> bool:
-        return not isinstance(val, bool) and isinstance(val, (int, float, np.number)) and math.isfinite(float(val))
-
-    def _is_pos_int(val: object) -> bool:
-        return not isinstance(val, bool) and isinstance(val, (int, np.integer)) and int(val) > 0
+    wav_path_str, wav_path_err = _coerce_path_arg(wav_path)
+    report_path_str, report_path_err = _coerce_path_arg(report_path)
 
     if report_path is not None:
-        if not isinstance(report_path, str) or not report_path.strip():
-            print(f"  [FAIL] Invalid Gate 3 report_path={report_path!r}!", file=sys.stderr)
+        if report_path_err is not None or report_path_str is None:
+            print(f"  [FAIL] Invalid Gate 3 report_path={report_path!r} ({report_path_err})!", file=sys.stderr)
             print("GATE3_AUDIO_PASS=0")
             return False
-        rep_abs_guard = os.path.abspath(report_path)
+        rep_abs_guard = os.path.abspath(report_path_str)
         if os.path.isdir(rep_abs_guard):
             print(f"  [FAIL] Gate 3 report_path points to a directory: {report_path!r}!", file=sys.stderr)
             print("GATE3_AUDIO_PASS=0")
             return False
-        if wav_path is not None and isinstance(wav_path, str) and wav_path.strip() and _paths_refer_to_same_file(wav_path, report_path):
+        if wav_path_str is not None and _paths_refer_to_same_file(wav_path_str, report_path_str):
             print(
                 f"  [FAIL] Gate 3 report_path ({report_path!r}) resolves to input wav_path ({wav_path!r}); refusing to overwrite source WAV!",
                 file=sys.stderr,
@@ -2587,15 +2668,15 @@ def run_gate3_audit(
             return False
 
     def _write_audit_report(payload: Dict[str, object]) -> None:
-        if report_path is None:
+        if report_path_str is None:
             return
-        rep_abs = os.path.abspath(report_path)
-        if wav_path is not None and isinstance(wav_path, str) and wav_path.strip() and _paths_refer_to_same_file(wav_path, rep_abs):
+        rep_abs = os.path.abspath(report_path_str)
+        if wav_path_str is not None and _paths_refer_to_same_file(wav_path_str, rep_abs):
             raise ValueError(f"Refusing to overwrite input wav_path with audit report: {report_path!r}")
         rep_dir = os.path.dirname(rep_abs)
         os.makedirs(rep_dir, exist_ok=True)
         tmp_rep = f"{rep_abs}.{os.getpid()}.tmp"
-        if wav_path is not None and isinstance(wav_path, str) and wav_path.strip() and _paths_refer_to_same_file(wav_path, tmp_rep):
+        if wav_path_str is not None and _paths_refer_to_same_file(wav_path_str, tmp_rep):
             raise ValueError(f"Temp audit report path collides with input wav_path: {tmp_rep!r}")
         try:
             with open(tmp_rep, "w", encoding="utf-8", newline="\n") as rf:
@@ -2610,15 +2691,15 @@ def run_gate3_audit(
                     pass
 
     def _write_early_fail_report(error_msg: str, fail_sr: int, fail_sha: Optional[str]) -> None:
-        if report_path is None:
+        if report_path_str is None:
             return
         rep_ch = int(hdr["channels"]) if hdr is not None else (actual_channels if actual_channels is not None else 0)
         rep_bits = int(hdr["bitsPerSample"]) if hdr is not None else (None if wav_path is not None else (int(expected_bits) if _is_pos_int(expected_bits) else None))
         rep_valid_bits = int(hdr.get("validBitsPerSample", rep_bits)) if hdr is not None else (None if wav_path is not None else rep_bits)
         rep_valid_declared = bool(hdr.get("validBitsDeclared", (rep_valid_bits or 0) > 0)) if hdr is not None else (False if wav_path is not None else True)
         _write_audit_report({
-            "version": "3.29.0",
-            "wavPath": _sanitize_report_wav_path(wav_path, report_path),
+            "version": "3.29.1",
+            "wavPath": _sanitize_report_wav_path(wav_path_str, report_path_str),
             "wavSha256": fail_sha,
             "sampleRate": int(fail_sr) if _is_pos_int(fail_sr) else None,
             "channels": rep_ch,
@@ -2635,6 +2716,26 @@ def run_gate3_audit(
             "pass": False,
         })
 
+    if wav_path is not None and (wav_path_err is not None or wav_path_str is None):
+        err_msg = f"Invalid Gate 3 wav_path={wav_path!r} ({wav_path_err})."
+        print(f"  [FAIL] {err_msg}", file=sys.stderr)
+        _write_early_fail_report(err_msg, sr if _is_pos_int(sr) else expected_sr, wav_sha256)
+        print("GATE3_AUDIO_PASS=0")
+        return False
+
+    if stereo is not None:
+        raw_mem = np.asarray(stereo)
+        if not _is_real_numeric_array(raw_mem):
+            err_msg = f"Invalid in-memory audio dtype={raw_mem.dtype!r} (expected real numeric array)."
+            print(f"  [FAIL] {err_msg}", file=sys.stderr)
+            _write_early_fail_report(err_msg, sr if _is_pos_int(sr) else expected_sr, wav_sha256)
+            print("GATE3_AUDIO_PASS=0")
+            return False
+        mem_arr = raw_mem.astype(np.float64, copy=False)
+    else:
+        mem_arr = None
+    audit_buf = mem_arr
+
     param_errors: List[str] = []
     if not _is_pos_int(expected_sr):
         param_errors.append(f"Invalid expected_sr={expected_sr!r} (expected positive int)")
@@ -2644,14 +2745,14 @@ def run_gate3_audit(
         param_errors.append(f"Invalid expected_bits={expected_bits!r} (expected positive int)")
     if not _is_pos_int(oversample):
         param_errors.append(f"Invalid oversample={oversample!r} (expected positive int)")
-    if wav_path is None and not _is_pos_int(sr):
+    if wav_path_str is None and not _is_pos_int(sr):
         param_errors.append(f"Invalid sampleRate sr={sr!r} (expected positive int)")
     if param_errors:
         for perr in param_errors:
             print(f"  [FAIL] {perr}!", file=sys.stderr)
-        if wav_path is not None and isinstance(wav_path, str) and os.path.isfile(wav_path):
+        if wav_path_str is not None and os.path.isfile(wav_path_str):
             try:
-                wav_sha256 = _sha256_file(wav_path)
+                wav_sha256 = _sha256_file(wav_path_str)
             except OSError:
                 wav_sha256 = None
         _write_early_fail_report("; ".join(param_errors), sr if _is_pos_int(sr) else 0, wav_sha256)
@@ -2660,10 +2761,10 @@ def run_gate3_audit(
 
     disk_raw: Optional[np.ndarray] = None
     mem_cmp: Optional[np.ndarray] = None
-    if wav_path is not None:
+    if wav_path_str is not None:
         try:
-            hdr = inspect_wav_file(wav_path)
-            wav_sha256 = _sha256_file(wav_path)
+            hdr = inspect_wav_file(wav_path_str)
+            wav_sha256 = _sha256_file(wav_path_str)
             raw_ch = int(hdr["channels"])
             actual_channels = raw_ch
             raw_sr = int(hdr["sampleRate"])
@@ -2692,14 +2793,14 @@ def run_gate3_audit(
                     file=sys.stderr,
                 )
                 ok = False
-            disk_raw = _decode_wav_raw_frames(hdr, wav_path)
-            disk_stereo = load_wav_stereo(wav_path, target_sr=raw_sr)
+            disk_raw = _decode_wav_raw_frames(hdr, wav_path_str)
+            disk_stereo = load_wav_stereo(wav_path_str, target_sr=raw_sr)
         except Exception as exc:
             err_msg = f"Failed to inspect/load WAV header: {exc}"
             print(f"  [FAIL] {err_msg}", file=sys.stderr)
-            if wav_sha256 is None and os.path.isfile(wav_path):
+            if wav_sha256 is None and os.path.isfile(wav_path_str):
                 try:
-                    wav_sha256 = _sha256_file(wav_path)
+                    wav_sha256 = _sha256_file(wav_path_str)
                 except OSError:
                     wav_sha256 = None
             _write_early_fail_report(err_msg, int(hdr["sampleRate"]) if hdr is not None else sr, wav_sha256)
@@ -2744,7 +2845,7 @@ def run_gate3_audit(
         print("GATE3_AUDIO_PASS=0")
         return False
 
-    if wav_path is None:
+    if wav_path_str is None:
         if audit_buf.ndim == 1:
             actual_channels = 1
             audit_buf = audit_buf[:, None]
@@ -2793,7 +2894,7 @@ def run_gate3_audit(
     sample_peak_lin = float(np.max(np.abs(audit_buf)))
     true_peak_lin = estimate_true_peak_linear(audit_buf, oversample=oversample)
     if (
-        wav_path is not None
+        wav_path_str is not None
         and mem_cmp is not None
         and mem_cmp.ndim == 2
         and len(mem_cmp) == len(audit_buf)
@@ -2864,6 +2965,15 @@ def run_gate3_audit(
         print(f"  [FAIL] Invalid max_silent_rms_db={max_silent_rms_db!r}!", file=sys.stderr)
         ok = False
 
+    silent_window_reports: List[Dict[str, object]] = []
+    has_comparable_mem = (
+        wav_path_str is not None
+        and mem_cmp is not None
+        and mem_cmp.ndim == 2
+        and len(mem_cmp) == len(audit_buf)
+        and len(mem_cmp) > 0
+        and np.all(np.isfinite(mem_cmp))
+    )
     for idx, (s_sec, e_sec) in enumerate(silent_windows):
         if not (_is_finite_real(s_sec) and _is_finite_real(e_sec)):
             print(
@@ -2888,19 +2998,40 @@ def run_gate3_audit(
             ok = False
             continue
         seg = audit_buf[s0:e0]
-        s_rms = _safe_max_ch_rms_db(seg)
-        status = "PASS" if (silent_thresh_ok and s_rms <= float(max_silent_rms_db)) else "FAIL"
-        print(f"  Silent Window #{idx+1} ({s_sec:.2f}s-{e_sec:.2f}s): RMS={s_rms:.2f} dBFS [{status}]")
-        if not silent_thresh_ok or s_rms > float(max_silent_rms_db):
+        disk_rms = _safe_max_ch_rms_db(seg)
+        s_rms = disk_rms
+        rms_source = "disk" if wav_path_str is not None else "memory"
+        mem_rms: Optional[float] = None
+        if has_comparable_mem and mem_cmp is not None:
+            mem_rms = _safe_max_ch_rms_db(mem_cmp[s0:e0])
+            if mem_rms > disk_rms + 1e-6:
+                s_rms = mem_rms
+                rms_source = "memory"
+            elif abs(mem_rms - disk_rms) <= 1e-6:
+                rms_source = "both"
+        win_pass = bool(silent_thresh_ok and s_rms <= float(max_silent_rms_db))
+        status = "PASS" if win_pass else "FAIL"
+        print(f"  Silent Window #{idx+1} ({s_sec:.2f}s-{e_sec:.2f}s): RMS={s_rms:.2f} dBFS (source={rms_source}) [{status}]")
+        silent_window_reports.append({
+            "index": idx + 1,
+            "startSec": round(s_sec, 4),
+            "endSec": round(e_sec, 4),
+            "rmsDbfs": round(s_rms, 3),
+            "diskRmsDbfs": round(disk_rms, 3) if wav_path_str is not None else None,
+            "memoryRmsDbfs": round(mem_rms, 3) if mem_rms is not None else (round(disk_rms, 3) if wav_path_str is None else None),
+            "source": rms_source,
+            "pass": win_pass,
+        })
+        if not win_pass:
             ok = False
 
-    if report_path is not None:
-        rep_bits = int(hdr["bitsPerSample"]) if hdr is not None else (None if wav_path is not None else (int(expected_bits) if _is_pos_int(expected_bits) else None))
-        rep_valid_bits = int(hdr.get("validBitsPerSample", rep_bits)) if hdr is not None else (None if wav_path is not None else rep_bits)
-        rep_valid_declared = bool(hdr.get("validBitsDeclared", (rep_valid_bits or 0) > 0)) if hdr is not None else (False if wav_path is not None else True)
+    if report_path_str is not None:
+        rep_bits = int(hdr["bitsPerSample"]) if hdr is not None else (None if wav_path_str is not None else (int(expected_bits) if _is_pos_int(expected_bits) else None))
+        rep_valid_bits = int(hdr.get("validBitsPerSample", rep_bits)) if hdr is not None else (None if wav_path_str is not None else rep_bits)
+        rep_valid_declared = bool(hdr.get("validBitsDeclared", (rep_valid_bits or 0) > 0)) if hdr is not None else (False if wav_path_str is not None else True)
         _write_audit_report({
-            "version": "3.29.0",
-            "wavPath": _sanitize_report_wav_path(wav_path, report_path),
+            "version": "3.29.1",
+            "wavPath": _sanitize_report_wav_path(wav_path_str, report_path_str),
             "wavSha256": wav_sha256,
             "sampleRate": sr,
             "channels": int(hdr["channels"]) if hdr is not None else (actual_channels if actual_channels is not None else expected_channels),
@@ -2913,6 +3044,7 @@ def run_gate3_audit(
             "truePeakDbtp": round(total_tp, 3),
             "oversample": oversample,
             "inMemoryConsistent": in_memory_consistent,
+            "silentWindows": silent_window_reports,
             "pass": ok,
         })
 
@@ -4047,6 +4179,83 @@ def run_self_test() -> int:
         except ValueError:
             conflict_gain_rejected = True
 
+        # H1: --export-stems must refuse to overwrite any source WAV input (direct name or alias)
+        h1_dir = os.path.join(td, "h1_stems")
+        os.makedirs(h1_dir, exist_ok=True)
+        h1_src = os.path.join(h1_dir, "music.wav")
+        t_h1 = np.arange(SAMPLE_RATE // 5, dtype=np.float64) / SAMPLE_RATE
+        write_wav_16bit(h1_src, np.column_stack([0.95 * np.sin(2 * math.pi * 440.0 * t_h1)] * 2), SAMPLE_RATE)
+        h1_orig_sha = _sha256_file(h1_src)
+        h1_proc = subprocess.run(
+            [sys.executable, os.path.abspath(__file__), "--export-stems", h1_dir, "--music", h1_src],
+            capture_output=True,
+            text=True,
+        )
+        h1_ok = (h1_proc.returncode != 0) and (_sha256_file(h1_src) == h1_orig_sha)
+
+        # H2: run_gate3_audit Path/str mixed combinations must refuse same-file overwrite and keep RIFF header
+        from pathlib import Path as _Path
+        h2_wav = os.path.join(td, "h2_src.wav")
+        write_wav_16bit(h2_wav, np.zeros((4800, 2), dtype=np.float64), SAMPLE_RATE)
+        h2_orig = open(h2_wav, "rb").read()
+        h2_ok = True
+        for wp_arg, rp_arg in (
+            (_Path(h2_wav), h2_wav),
+            (h2_wav, _Path(h2_wav)),
+            (_Path(h2_wav), _Path(h2_wav)),
+            (h2_wav, h2_wav),
+        ):
+            r_h2 = run_gate3_audit(wav_path=wp_arg, report_path=rp_arg)
+            if r_h2 is not False or open(h2_wav, "rb").read() != h2_orig:
+                h2_ok = False
+
+        # M3: boolean in-memory audio must not throw UnboundLocalError and must overwrite stale pass:true report
+        m3_rep = os.path.join(td, "m3_report.json")
+        m3_first = run_gate3_audit(np.zeros((4800, 2), dtype=np.float64), sr=SAMPLE_RATE, report_path=m3_rep)
+        m3_second = run_gate3_audit(np.zeros((4800, 2), dtype=np.bool_), sr=SAMPLE_RATE, report_path=m3_rep)
+        m3_doc = json.load(open(m3_rep, "r", encoding="utf-8"))
+        m3_ok = (m3_first is True) and (m3_second is False) and (m3_doc.get("pass") is False)
+
+        # M4: dual disk+memory audit must catch silent window violations present in memory waveform
+        m4_wav = os.path.join(td, "m4_disk_silent.wav")
+        write_wav_16bit(m4_wav, np.zeros((9600, 2), dtype=np.float64), SAMPLE_RATE)
+        m4_mem = np.full((9600, 2), 0.004, dtype=np.float64)
+        m4_rep = os.path.join(td, "m4_report.json")
+        m4_mem_only = run_gate3_audit(m4_mem, sr=SAMPLE_RATE, silent_windows=[(0.0, 0.1)], max_silent_rms_db=-80.0)
+        m4_both = run_gate3_audit(m4_mem, sr=SAMPLE_RATE, wav_path=m4_wav, silent_windows=[(0.0, 0.1)], max_silent_rms_db=-80.0, report_path=m4_rep)
+        m4_doc = json.load(open(m4_rep, "r", encoding="utf-8"))
+        m4_ok = (
+            (m4_mem_only is False)
+            and (m4_both is False)
+            and (m4_doc.get("pass") is False)
+            and bool(m4_doc.get("silentWindows"))
+            and m4_doc["silentWindows"][0].get("source") == "memory"
+            and m4_doc["silentWindows"][0].get("pass") is False
+        )
+
+        # R1: chunked pure-NumPy resampler must match monolithic Sinc reference within 1e-12 across chunk boundary
+        global sp_signal
+        _saved_sp = sp_signal
+        try:
+            sp_signal = None
+            r1_in = np.column_stack([
+                np.sin(2 * math.pi * 220.0 * np.arange(40000, dtype=np.float64) / 24000.0),
+                np.cos(2 * math.pi * 330.0 * np.arange(40000, dtype=np.float64) / 24000.0),
+            ])
+            r1_chunked = _resample_audio(r1_in, 24000, 48000)
+            ratio_r1 = 24000.0 / 48000.0
+            x_ref = np.arange(len(r1_chunked), dtype=np.float64) * ratio_r1
+            ctr_ref = np.floor(x_ref).astype(np.int64)
+            off_ref = np.arange(-11, 13, dtype=np.int64)
+            idx_ref = np.clip(ctr_ref[:, None] + off_ref[None, :], 0, len(r1_in) - 1)
+            dt_ref = x_ref[:, None] - (ctr_ref[:, None] + off_ref[None, :])
+            w_ref = np.sinc(dt_ref * 0.92) * 0.92 * np.blackman(24)[None, :]
+            w_ref = w_ref / np.where(np.abs(np.sum(w_ref, axis=1, keepdims=True)) > 1e-12, np.sum(w_ref, axis=1, keepdims=True), 1.0)
+            r1_ref = np.column_stack([np.sum(r1_in[idx_ref, c] * w_ref, axis=1) for c in range(2)])
+            r1_ok = (r1_chunked.shape == r1_ref.shape) and (float(np.max(np.abs(r1_chunked - r1_ref))) < 1e-12)
+        finally:
+            sp_signal = _saved_sp
+
         audio_v3281_ok = (
             norm_silence_safe_ok and tail_hiss_ok and oob_nan_ok and amb_edge_ok and chunk_tp_ok
             and fail_report_overwrite_ok and ext4_mask_ok and edge_cos_ok and trailing_id3_ok
@@ -4058,10 +4267,11 @@ def run_self_test() -> int:
             and lfe_clip_blocked and lfe_silent_blocked and nan_write_rejected and bool_thresh_blocked and recon_hardened_ok
             and report_collision_guarded_ok and wav16_shape_ok and param_type_diag_ok
             and stems_mc_ok and wav_hard_ok and upfront_params_ok and beats_coll_ok and overflow_g3_ok and conflict_gain_rejected
+            and h1_ok and h2_ok and m3_ok and m4_ok and r1_ok
         )
         print(
             f"AUDIO_V3281_EDGE_GUARDS_PASS={1 if audio_v3281_ok else 0} "
-            f"(normSafe={norm_silence_safe_ok}, tailBow={tail_bow_db:.2f}dB, oobNan={oob_nan_ok}, ambEdge={amb_edge_ok}, chunkTp={chunked_tp_db:.2f}dBTP, failRep={fail_report_overwrite_ok}, mask0x107={ext4_mask_ok}, edgeCos={edge_cos_ok}, id3={trailing_id3_ok}, badBa={bad_blockalign_rejected}, nanRep={nan_marker_report_ok}, emptyLim={empty_lim_ok}, shortSolo={short_solo_ok}, overlapWin={overlap_win_ok}, mc={stems_mc_ok}, wavH={wav_hard_ok}, upf={upfront_params_ok}, beatC={beats_coll_ok}, ovf={overflow_g3_ok}, confG={conflict_gain_rejected})"
+            f"(normSafe={norm_silence_safe_ok}, tailBow={tail_bow_db:.2f}dB, oobNan={oob_nan_ok}, ambEdge={amb_edge_ok}, chunkTp={chunked_tp_db:.2f}dBTP, failRep={fail_report_overwrite_ok}, mask0x107={ext4_mask_ok}, edgeCos={edge_cos_ok}, id3={trailing_id3_ok}, badBa={bad_blockalign_rejected}, nanRep={nan_marker_report_ok}, emptyLim={empty_lim_ok}, shortSolo={short_solo_ok}, overlapWin={overlap_win_ok}, mc={stems_mc_ok}, wavH={wav_hard_ok}, upf={upfront_params_ok}, beatC={beats_coll_ok}, ovf={overflow_g3_ok}, confG={conflict_gain_rejected}, h1={h1_ok}, h2={h2_ok}, m3={m3_ok}, m4={m4_ok}, r1={r1_ok})"
         )
 
         all_ok = (
@@ -4097,7 +4307,7 @@ def run_self_test() -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="纯码影业离线 48kHz 音频母带、SRT 同步、节拍提取与分轨导出引擎 (v3.29.0)")
+    parser = argparse.ArgumentParser(description="纯码影业离线 48kHz 音频母带、SRT 同步、节拍提取与分轨导出引擎 (v3.29.1)")
     parser.add_argument("--self-test", action="store_true", help="运行端到端混音、真峰值、多声道、负例与分轨自测")
     parser.add_argument("--extract-beats", type=str, help="输入 WAV 路径，离线提取逐帧双声道功率包络与重拍 JSON")
     parser.add_argument("--out", type=str, default="beats.json", help="节拍 JSON 输出路径（配合 --extract-beats）")
@@ -4153,18 +4363,29 @@ def main() -> int:
     if args.export_stems:
         if not math.isfinite(args.ceiling_db) or args.ceiling_db < -60.0 or args.ceiling_db > 0.0:
             parser.error("--ceiling-db must be a finite number in [-60.0, 0.0]")
-        stems: Dict[str, np.ndarray] = {}
-        for name, wav_p in [("dialogue", args.dialogue), ("music", args.music), ("foley", args.foley), ("ambience", args.ambience)]:
-            if wav_p:
-                stems[name] = load_wav_stereo(wav_p)
-        if not stems:
+        raw_stem_inputs = [("dialogue", args.dialogue), ("music", args.music), ("foley", args.foley), ("ambience", args.ambience)]
+        protected_inputs = [wav_p for _, wav_p in raw_stem_inputs if wav_p]
+        if not protected_inputs:
             print("[FAIL] --export-stems requires at least one stem input (--dialogue / --music / --foley / --ambience).", file=sys.stderr)
             return 1
-        manifest = export_audio_stems(args.export_stems, stems, ceiling_db=args.ceiling_db)
+        stems: Dict[str, np.ndarray] = {}
+        for name, wav_p in raw_stem_inputs:
+            if wav_p:
+                stems[name] = load_wav_stereo(wav_p)
+        try:
+            manifest = export_audio_stems(
+                args.export_stems,
+                stems,
+                ceiling_db=args.ceiling_db,
+                protected_input_paths=protected_inputs,
+            )
+        except ValueError as exc:
+            print(f"[FAIL] {exc}", file=sys.stderr)
+            return 1
         print(f"STEMS_EXPORTED={args.export_stems} ({len(stems)} stems, masterTP={manifest['master']['truePeakDbtp']} dBTP)")
         return 0
 
-    print("纯码影业离线 48kHz 音频母带与节拍提取引擎 (v3.29.0)")
+    print("纯码影业离线 48kHz 音频母带与节拍提取引擎 (v3.29.1)")
     print("  自测环境与全链路：python audio-mastering-template.py --self-test")
     print("  提取音频节拍包络：python audio-mastering-template.py --extract-beats score.wav --out src/beats.json --fps 30")
     print("  导出可编辑音频分轨：python audio-mastering-template.py --export-stems out/stems --dialogue voice.wav --music score.wav --foley sfx.wav")

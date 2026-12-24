@@ -423,15 +423,24 @@ function fullRows(dir, manifest) {
     return row;
   });
 }
+function redactSecretText(text, key = '') {
+  let out = String(text ?? '');
+  if (key) out = out.split(key).join('[REDACTED_KEY]');
+  return out.replace(credentialPattern, '[REDACTED_SECRET]');
+}
+function assertNoCredential(value, label, key = '') {
+  if (typeof value !== 'string') return;
+  if ((key && value.includes(key)) || credentialPattern.test(value)) {
+    fail(label + '包含疑似 API 密钥，已拒绝处理。');
+  }
+}
 function validCastLabel(value, label, key = '') {
   if (typeof value !== 'string') fail(label + '必须是非空单行文字。');
   const trimmed = value.trim();
   if (!trimmed || Array.from(trimmed).length > 40 || /[\p{Cc}\p{Cs}\p{Zl}\p{Zp}]/u.test(trimmed)) {
     fail(label + '必须是 1–40 字的非空单行文字。');
   }
-  if ((key && trimmed.includes(key)) || credentialPattern.test(trimmed)) {
-    fail(label + '包含疑似 API 密钥，已拒绝处理。');
-  }
+  assertNoCredential(trimmed, label, key);
   return trimmed;
 }
 function validCastSummary(cast) {
@@ -468,7 +477,10 @@ export function readVoiceBatchResult(outDir) {
       manifest.syntheticAudio !== true || !Array.isArray(manifest.chapters) || manifest.chapters.length < 1 ||
       manifest.chapters.length > VOICE_LIMITS.chapters || manifest.total !== manifest.chapters.length ||
       (manifest.recordsFile !== undefined && manifest.recordsFile !== recordsName) ||
-      (manifest.oneToOneStrict !== undefined && typeof manifest.oneToOneStrict !== 'boolean')) fail('本地配音批次清单字段无效。');
+      (manifest.oneToOneStrict !== undefined && typeof manifest.oneToOneStrict !== 'boolean') ||
+      (manifest.castMode !== undefined && manifest.castMode !== 'single-voice' && manifest.castMode !== 'multi-role') ||
+      (manifest.noSharedVoice !== undefined && manifest.noSharedVoice !== null && typeof manifest.noSharedVoice !== 'boolean') ||
+      (manifest.castMetadataComplete !== undefined && typeof manifest.castMetadataComplete !== 'boolean')) fail('本地配音批次清单字段无效。');
   const chapters = fullRows(dir, manifest);
   const cast = validCastSummary(manifest.cast);
   const completed = chapters.filter(({ status }) => status === 'complete').length;
@@ -482,6 +494,11 @@ export function readVoiceBatchResult(outDir) {
     total: chapters.length, completed, failed, syntheticAudio: true, manifestFile: manifestName,
     recordsFile: manifest.recordsFile ?? null,
     oneToOneStrict: manifest.oneToOneStrict ?? null,
+    ...(manifest.castMode === undefined ? {} : { castMode: manifest.castMode }),
+    ...(manifest.noSharedVoice === undefined ? {} : { noSharedVoice: manifest.noSharedVoice }),
+    ...(manifest.castMetadataComplete === undefined ? {} : { castMetadataComplete: manifest.castMetadataComplete }),
+    ...(manifest.verifiedBindingFields === undefined ? {} : { verifiedBindingFields: manifest.verifiedBindingFields }),
+    ...(manifest.missingBindingFields === undefined ? {} : { missingBindingFields: manifest.missingBindingFields }),
     cast,
     chapters };
 }
@@ -531,11 +548,13 @@ function analyzeBatch({ voiceId, model, roles, chapters, allowSharedVoice = fals
     const usedSampleHashes = new Map();
     for (const [id, record] of Object.entries(roles)) {
       if (!portableName(id) || aliases.has(id.toLowerCase())) fail('角色 ID 无效或重复。');
+      assertNoCredential(id, '角色 ID', key);
       aliases.add(id.toLowerCase());
       ownFields(record, ['voiceId', 'model', 'authorized', 'roleName', 'memberId', 'memberName', 'sampleSha256'], '角色音色');
       if (record.authorized !== true) fail('所有角色都必须明确确认已获授权。');
       const roleModel = validModel(record.model);
       const roleVoiceId = validVoice(record.voiceId, roleModel);
+      assertNoCredential(roleVoiceId, '音色 ID', key);
       const roleName = record.roleName === undefined ? null : validCastLabel(record.roleName, '角色名', key);
       if (roleName !== null) {
         const nameKey = roleName.normalize('NFC').toLowerCase();
@@ -546,6 +565,7 @@ function analyzeBatch({ voiceId, model, roles, chapters, allowSharedVoice = fals
       }
       let memberId = null;
       if (record.memberId !== undefined) {
+        assertNoCredential(String(record.memberId), `角色 '${id}' 的小组成员编号`, key);
         if (!portableName(record.memberId)) fail(`角色 '${id}' 的小组成员编号无效。`);
         memberId = record.memberId;
       }
@@ -602,6 +622,7 @@ function analyzeBatch({ voiceId, model, roles, chapters, allowSharedVoice = fals
   const entries = chapters.map((item) => {
     ownFields(item, ['id', 'text', 'role', 'language', 'instruction'], '章节条目');
     if (!portableName(item.id) || ids.has(item.id.toLowerCase())) fail('章节 ID 无效或重复。');
+    assertNoCredential(item.id, '章节 ID', key);
     ids.add(item.id.toLowerCase());
     validText(item.text, VOICE_LIMITS.chapterChars);
     validLanguage(item.language);
@@ -630,7 +651,36 @@ function analyzeBatch({ voiceId, model, roles, chapters, allowSharedVoice = fals
     lineCount: chapterIdMap.get(meta.role).length,
     chapterIds: chapterIdMap.get(meta.role),
   }));
-  return { entries, cast };
+  const castMode = roles !== undefined ? 'multi-role' : 'single-voice';
+  const noSharedVoice = roles !== undefined ? !allowSharedVoice : null;
+  const missingBindingFields = [];
+  if (roles !== undefined) {
+    for (const meta of cast) {
+      const missing = [];
+      if (meta.memberId === null || meta.memberId === undefined) missing.push('memberId');
+      if (meta.sampleSha256 === undefined || meta.sampleSha256 === null) missing.push('sampleSha256');
+      if (missing.length > 0) missingBindingFields.push({ role: meta.role, fields: missing });
+    }
+  } else {
+    missingBindingFields.push({ role: 'default', fields: ['roles', 'memberId', 'sampleSha256'] });
+  }
+  const castMetadataComplete = roles !== undefined ? missingBindingFields.length === 0 : false;
+  const verifiedBindingFields = roles === undefined
+    ? ['voiceId']
+    : ['voiceId', ...(cast.every((m) => m.memberId !== null) ? ['memberId'] : []),
+      ...(cast.every((m) => m.memberName !== null) ? ['memberName'] : []),
+      ...(cast.every((m) => m.sampleSha256 !== undefined) ? ['sampleSha256'] : [])];
+  const oneToOneStrict = roles !== undefined ? (noSharedVoice === true && castMetadataComplete) : false;
+  return {
+    entries,
+    cast,
+    castMode,
+    noSharedVoice,
+    castMetadataComplete,
+    verifiedBindingFields,
+    missingBindingFields,
+    oneToOneStrict,
+  };
 }
 function validateBatch(opts) {
   return analyzeBatch(opts).entries;
@@ -641,19 +691,35 @@ export function inspectVoiceCast({ voiceId, model = VOICE_MODELS[0], roles, chap
   const rawKey = process.env.DASHSCOPE_API_KEY;
   const safeKey = typeof rawKey === 'string' && rawKey.length >= 8 ? rawKey : '';
   const rules = pronunciationEntries(pronunciation, safeKey);
-  const { entries, cast } = analyzeBatch({ voiceId, model, roles, chapters, allowSharedVoice, allowUnusedRoles, key: safeKey });
+  const {
+    entries,
+    cast,
+    castMode,
+    noSharedVoice,
+    castMetadataComplete,
+    verifiedBindingFields,
+    missingBindingFields,
+    oneToOneStrict,
+  } = analyzeBatch({ voiceId, model, roles, chapters, allowSharedVoice, allowUnusedRoles, key: safeKey });
   protectVoiceRecord(draftLineRecords(entries), safeKey);
   const spokenChars = entries.reduce((total, entry) =>
     total + Array.from(applyPronunciation(entry.text, rules, safeKey, VOICE_LIMITS.chapterChars)).length, 0);
   if (spokenChars > VOICE_LIMITS.batchChars) fail('应用发音词典后的总文本超过本地批次上限。');
-  return {
+  const report = {
     ok: true,
-    oneToOneStrict: roles !== undefined ? !allowSharedVoice : true,
+    castMode,
+    oneToOneStrict,
+    noSharedVoice,
+    castMetadataComplete,
+    verifiedBindingFields,
+    missingBindingFields,
     allowUnusedRoles: Boolean(allowUnusedRoles),
     totalRoles: roles !== undefined ? cast.length : 1,
     totalChapters: entries.length,
     cast,
   };
+  protectVoiceRecord(report, safeKey);
+  return report;
 }
 
 export function createVoiceClient({ region, workspace, model = VOICE_MODELS[0], confirmCloud = false, authorizedVoice = false,
@@ -745,7 +811,16 @@ export function createVoiceClient({ region, workspace, model = VOICE_MODELS[0], 
     async batch({ voiceId, roles, chapters, outDir, pronunciation, allowSharedVoice = false, allowUnusedRoles = false, onProgress = () => {} }) {
       const key = ensureCloud(true);
       const rules = pronunciationEntries(pronunciation, key);
-      const { entries: validated, cast } = analyzeBatch({ voiceId, model, roles, chapters, allowSharedVoice, allowUnusedRoles, key });
+      const {
+        entries: validated,
+        cast,
+        castMode,
+        noSharedVoice,
+        castMetadataComplete,
+        verifiedBindingFields,
+        missingBindingFields,
+        oneToOneStrict,
+      } = analyzeBatch({ voiceId, model, roles, chapters, allowSharedVoice, allowUnusedRoles, key });
       const entries = validated.map((entry) => ({
         ...entry, spoken: applyPronunciation(entry.text, rules, key, VOICE_LIMITS.chapterChars),
       }));
@@ -757,7 +832,12 @@ export function createVoiceClient({ region, workspace, model = VOICE_MODELS[0], 
         schemaVersion: 1, provider: 'alibaba-bailian', region, status: 'running', total: entries.length,
         recordsFile: recordsName, completed: 0, failed: 0, syntheticAudio: true,
         ...(roles === undefined ? {} : {
-          oneToOneStrict: !allowSharedVoice,
+          castMode,
+          oneToOneStrict,
+          noSharedVoice,
+          castMetadataComplete,
+          verifiedBindingFields,
+          missingBindingFields,
           cast: cast.map(({ chapterIds, ...meta }) => meta),
         }),
         chapters: entries.map((v) => ({
@@ -1055,6 +1135,44 @@ async function selfTest() {
     });
     assert.equal(castCheck.ok, true);
     assert.equal(castCheck.oneToOneStrict, true);
+    assert.equal(castCheck.noSharedVoice, true);
+    assert.equal(castCheck.castMetadataComplete, true);
+    // M14: omitting memberId/sampleSha256 keeps simplified mode allowed, but marks castMetadataComplete/oneToOneStrict false
+    const minimalCastCheck = inspectVoiceCast({
+      roles: {
+        narrator: { voiceId, model, authorized: true },
+        student: { voiceId: altVoiceId, model: alternate, authorized: true },
+      },
+      chapters: [{ id: 'first', role: 'narrator', text: '开场' }, { id: 'second', role: 'student', text: '提问' }],
+    });
+    assert.equal(minimalCastCheck.ok, true);
+    assert.equal(minimalCastCheck.noSharedVoice, true);
+    assert.equal(minimalCastCheck.castMetadataComplete, false);
+    assert.equal(minimalCastCheck.oneToOneStrict, false);
+    assert.equal(minimalCastCheck.missingBindingFields.length, 2);
+    // M14 single-voice default check: omitting roles must report single-voice & not claim strict 1-to-1
+    const singleVoiceCheck = inspectVoiceCast({
+      voiceId,
+      model,
+      chapters: [{ id: 'solo', text: '单音色旁白。' }],
+    });
+    assert.equal(singleVoiceCheck.ok, true);
+    assert.equal(singleVoiceCheck.castMode, 'single-voice');
+    assert.equal(singleVoiceCheck.noSharedVoice, null);
+    assert.equal(singleVoiceCheck.castMetadataComplete, false);
+    assert.equal(singleVoiceCheck.oneToOneStrict, false);
+    // R3: credential-like memberId must be rejected without echoing the secret
+    const fakeSecretMemberId = 'sk' + '-1234567890abcdef1234567890';
+    let r3Err = '';
+    try {
+      inspectVoiceCast({
+        roles: { narrator: { voiceId, model, authorized: true, memberId: fakeSecretMemberId } },
+        chapters: [{ id: 'first', role: 'narrator', text: '测试' }],
+      });
+    } catch (e) {
+      r3Err = String(e?.message || e);
+    }
+    assert.ok(r3Err.includes('API 密钥') && !r3Err.includes(fakeSecretMemberId), 'R3: memberId secret must be blocked without echo');
     assert.deepEqual(castCheck.cast.map((c) => [c.role, c.memberName, c.lineCount]), [['narrator', '张三', 1], ['student', '李四', 1]]);
     assert.equal(inspectVoiceCast({ roles, chapters: [{ id: 'only-one', role: 'narrator', text: '样本' }], allowUnusedRoles: true }).cast[1].lineCount, 0);
     // check-cast accepts uppercase SHA-256 (PowerShell Get-FileHash) normalized to lowercase and catches case-variant duplicate + hardcoded secrets
@@ -1242,8 +1360,12 @@ async function selfTest() {
 
 if (process.argv[1] && path.relative(path.resolve(process.argv[1]), fileURLToPath(import.meta.url)) === '') {
   main().catch((error) => {
-    console.error('[FAIL] ' + (error instanceof Error && !/^(?:ENOENT|EEXIST|EACCES|EPERM|EINVAL|EBUSY):/u.test(error.message)
-      ? error.message : '无法读取或保存本地语音文件。'));
+    const rawKey = process.env.DASHSCOPE_API_KEY;
+    const safeKey = typeof rawKey === 'string' && rawKey.length >= 8 ? rawKey : '';
+    const msg = error instanceof Error && !/^(?:ENOENT|EEXIST|EACCES|EPERM|EINVAL|EBUSY):/u.test(error.message)
+      ? redactSecretText(error.message, safeKey)
+      : '无法读取或保存本地语音文件。';
+    console.error('[FAIL] ' + msg);
     process.exitCode = 1;
   });
 }

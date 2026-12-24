@@ -35,8 +35,8 @@ npm run pack:project -- --out ../movie-relocation.zip
 ```
 
 - `--out` 可指向工程目录外的新文件夹或 `.zip` 文件，打包后自动生成 `project-pack-manifest.json`。
-- 工具仅收录工程允许列表中的源码、媒体与配置，自动排除 `node_modules`、`out/`、`scratch/`、临时缓存、`public/audio/voice-samples/`（小组成员复刻参考干声，防外泄声纹隐私；确需随包带走时追加 `--include-voice-samples`）、私钥/证书名文件及疑似密钥或本机绝对路径；并对源码（含 `.mtl` 贴图与 `.obj` `mtllib`）内的 `staticFile`、相对导入、媒体引用与本地依赖做静态可移植性扫描（发现缺失或越界链接默认拒签，传入 `--allow-missing` 才生成明确标为 `partial` 的部分包）。
-- 拷贝或解压到新目录/新机器后，**先在安装依赖前**执行 `node scripts/project-pack.mjs --verify <解包目录>` 做严格全目录校验（逐文件核对 SHA-256 与字节数，并确认目录中无清单外夹带文件）；校验通过后再安装工程依赖并运行渲染。若需在安装依赖后复验原始源码清单，可追加 `--allow-installed` 跳过 `node_modules/` 及未随原包附带、由包管理器新生成的根目录锁文件（原包自带的锁文件仍严格校验 SHA-256，且其他清单外文件仍会被拦截；切勿为通过普通校验盲目删除锁文件）。若需临时使用官方 npm 源，可在新工程目录执行 `npm install --registry=https://registry.npmjs.org`，无需更改全局镜像配置。
+- 工具仅收录工程允许列表中的源码、媒体与配置（含 `.geojson` 地图数据），自动排除 `node_modules`、`out/`、`scratch/`、临时缓存、`public/audio/voice-samples/`（小组成员复刻参考干声，防外泄声纹隐私；确需随包带走时追加 `--include-voice-samples`）、私钥/证书名文件及疑似密钥或本机绝对路径；并对源码（含 JS/TS 解码后字符串字面量、JSON/JSONC/GeoJSON 全部字符串值、`.mtl` 贴图与 `.obj` `mtllib`）内的 `staticFile`、相对导入、媒体引用、本地盘符/UNC 路径与本地依赖做静态可移植性扫描（发现缺失、本机绝对路径或越界链接默认拒签，传入 `--allow-missing` 才生成明确标为 `partial` 的部分包）。
+- 拷贝或解压到新目录/新机器后，**先在安装依赖前**执行 `node scripts/project-pack.mjs --verify <解包目录>` 做严格全目录校验（逐文件核对 SHA-256 与字节数，并确认目录中无清单外夹带文件；输出 `packageStatus=complete|partial`，若为 `partial` 部分包会列出未解决项而不会提示直接安装，自动化交接可追加 `--require-complete` 强制拦截任何缺项包）；确认 `packageStatus=complete` 后再安装工程依赖并运行渲染。若需在安装依赖后复验原始源码清单，可追加 `--allow-installed` 跳过 `node_modules/` 及未随原包附带、由包管理器新生成的根目录锁文件（原包自带的锁文件仍严格校验 SHA-256，且其他清单外文件仍会被拦截；切勿为通过普通校验盲目删除锁文件）。若需临时使用官方 npm 源，可在新工程目录执行 `npm install --registry=https://registry.npmjs.org`，无需更改全局镜像配置。
 
 ## 3. 剪映交付包（`jianying-pack.mjs`）
 
@@ -60,7 +60,7 @@ npm run pack:jianying -- --mode edit --video out/output.mp4 --srt out/deliverabl
 - **常用子命令与推荐「角色 ↔ 小组成员严格一对一匹配」流程**（已有文件/目录绝不覆盖）：
   1. **按成员唯一前缀登记音色**：每位小组成员使用唯一 `1–10` 位纯英文字母或数字编号作 `--prefix`（不含 `_` / `-`，如 `zhangsan`、`lisi`），`enroll` 会同时返回 `voiceId` 与干声样本 `sampleSha256`；
   2. **编写单一事实源选角映射表（`voice-plan.json`）**：在 `roles` 中为每个角色完整绑定 `roleName`、`memberId`、`memberName`、`sampleSha256`、`voiceId`、`model` 与 `authorized: true`；
-  3. **先跑离线选角预检 `check-cast`（不耗额度、不联网）**：默认强制校验角色 ↔ 小组成员 ↔ `voiceId` ↔ 干声样本 1 对 1 唯一性，并确保所有声明角色都在 `chapters` 有台词、无错拼漏配（确需一人分饰多角或仅跑部分场次时，显式追加 `--allow-shared-voice` / `--allow-unused-roles`）；
+  3. **先跑离线选角预检 `check-cast`（不耗额度、不联网）**：多角色模式下默认禁止共享音色/成员/样本（`noSharedVoice: true`），并单独报告绑定元数据完整性 `castMetadataComplete` 与 `verifiedBindingFields`——仅当同时满足禁止共享**且**所有角色均填写 `memberId` 与 `sampleSha256` 时 `oneToOneStrict` 才为 `true`；仅用已有 `voiceId` 的简化多角色方案或省略 `roles` 的单默认 `--voice-id` 方案（`castMode: "single-voice"`、`noSharedVoice: null`、`castMetadataComplete: false`、`oneToOneStrict: false`）仍可通过，但会明示缺失字段（确需一人分饰多角或仅跑部分场次时，显式追加 `--allow-shared-voice` / `--allow-unused-roles`）；
   4. **逐人一句试听后再批量合成**：先让每位成员用 `preview` 试听一句“自报家门/代表台词”确认本人声线无误，再运行 `batch`（产出 `cinema-voice-manifest.json` 自带 `cast` 选角台账）。
 
 ```sh

@@ -655,7 +655,57 @@ function runWorkflowToolsRegression() {
     const castOkJson = JSON.parse(castOkRes.stdout);
     assert.equal(castOkJson.ok, true);
     assert.equal(castOkJson.oneToOneStrict, true);
+    assert.equal(castOkJson.noSharedVoice, true);
+    assert.equal(castOkJson.castMetadataComplete, true);
     assert.equal(castOkJson.cast.length, 2);
+
+    // M14: minimal role cast without memberId/sampleSha256 remains allowed, but oneToOneStrict must be false
+    const minimalCastPlan = writeCastPlan('minimal-cast.json', {
+      version: 1,
+      roles: {
+        narrator: { voiceId: voiceA, model: modelPlus, authorized: true },
+        student: { voiceId: voiceB, model: modelFlash, authorized: true },
+      },
+      chapters: [
+        { id: 'c1', role: 'narrator', text: '大家好。' },
+        { id: 'c2', role: 'student', text: '请问这步怎么做？' },
+      ],
+    });
+    const minimalCastJson = JSON.parse(
+      runNode([voiceScript, 'check-cast', '--plan', minimalCastPlan], 'cinema-voice check-cast minimal metadata', { env: offlineEnv }).stdout
+    );
+    assert.equal(minimalCastJson.ok, true);
+    assert.equal(minimalCastJson.noSharedVoice, true);
+    assert.equal(minimalCastJson.castMetadataComplete, false);
+    assert.equal(minimalCastJson.oneToOneStrict, false);
+
+    // R3: credential-like memberId must fail without echoing the secret
+    const fakeSecretId = 'sk' + '-1234567890abcdef1234567890';
+    const secretMemberPlan = writeCastPlan('secret-member.json', {
+      version: 1,
+      roles: { narrator: { voiceId: voiceA, model: modelPlus, authorized: true, memberId: fakeSecretId } },
+      chapters: [{ id: 'c1', role: 'narrator', text: '测试。' }],
+    });
+    const secretMemberRes = runNode([voiceScript, 'check-cast', '--plan', secretMemberPlan], 'cinema-voice reject secret-like memberId', {
+      env: offlineEnv,
+      allowFailure: true,
+    });
+    assert.notEqual(secretMemberRes.status, 0);
+    assert.ok(!secretMemberRes.stdout.includes(fakeSecretId) && !secretMemberRes.stderr.includes(fakeSecretId));
+
+    // M14 single-voice default check-cast: omitting roles must report single-voice & oneToOneStrict=false
+    const soloCastPlan = writeCastPlan('solo-cast.json', {
+      version: 1,
+      chapters: [{ id: 'c1', text: '单默认音色测试。' }],
+    });
+    const soloCastJson = JSON.parse(
+      runNode([voiceScript, 'check-cast', '--voice-id', voiceA, '--model', modelPlus, '--plan', soloCastPlan], 'cinema-voice check-cast single default voice', { env: offlineEnv }).stdout
+    );
+    assert.equal(soloCastJson.ok, true);
+    assert.equal(soloCastJson.castMode, 'single-voice');
+    assert.equal(soloCastJson.noSharedVoice, null);
+    assert.equal(soloCastJson.castMetadataComplete, false);
+    assert.equal(soloCastJson.oneToOneStrict, false);
 
     const sharedVoicePlan = writeCastPlan('shared-voice.json', {
       version: 1,
@@ -801,6 +851,16 @@ function runWorkflowToolsRegression() {
     fs.renameSync(packed1, relocated1);
     fs.renameSync(proj1, path.join(area1, 'original not available'));
     const verifyOk = runNode([packScript, '--verify', relocated1], 'project-pack verify relocated');
+    const relocatedManifest = path.join(relocated1, 'project-pack-manifest.json');
+    const validManifestBytes = fs.readFileSync(relocatedManifest);
+    for (const status of [undefined, 'unknown']) {
+      fs.writeFileSync(relocatedManifest, JSON.stringify({ ...manifest1, status }));
+      const invalid = runNode([packScript, '--verify', relocated1, '--require-complete'], 'invalid package status', { allowFailure: true });
+      assert.equal(invalid.status, 1);
+      assert.match(invalid.stderr, /Invalid project package manifest/);
+      assert.doesNotMatch(invalid.stdout, /PROJECT_PACK_VERIFY_OK=1|packageStatus=complete/);
+    }
+    fs.writeFileSync(relocatedManifest, validManifestBytes);
     assert.ok(verifyOk.stdout.includes('PROJECT_PACK_VERIFY_OK=1'));
     fs.writeFileSync(path.join(relocated1, 'public/media/image.svg'), '<svg changed="1"/>');
     const verifyTampered = runNode([packScript, '--verify', relocated1], 'project-pack detect tampering', { allowFailure: true });
@@ -858,6 +918,222 @@ function runWorkflowToolsRegression() {
     assert.equal(mf2.excludedCounts['embedded-private-absolute-path'], 1);
     assert.ok(mf2.unresolved.some(({ reason }) => reason === 'link'));
     assert.ok(mf2.unresolved.some(({ reason }) => reason === 'outside-project'));
+
+    // M13: --verify on partial package must report packageStatus=partial and avoid "Install dependencies now", and fail with --require-complete
+    const partialVerify = runNode([packScript, '--verify', blockedOut2], 'project-pack verify partial warning');
+    assert.ok(partialVerify.stdout.includes('packageStatus=partial'));
+    assert.ok(!partialVerify.stdout.includes('Install dependencies now'));
+    const partialRequireComplete = runNode([packScript, '--verify', blockedOut2, '--require-complete'], 'project-pack verify partial rejected with --require-complete', { allowFailure: true });
+    assert.notEqual(partialRequireComplete.status, 0);
+    assert.doesNotMatch(partialRequireComplete.stdout, /PROJECT_PACK_VERIFY_OK=1/);
+
+    // M10 & L1: plain TS/JSON drive/UNC paths must be blocked, and public/map.geojson must be bundled cleanly
+    const geoAndPathProj = path.join(packBase, 'case_geo_and_paths');
+    const writeGeoPath = (rel, data) => {
+      const dest = path.join(geoAndPathProj, rel);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.writeFileSync(dest, data);
+    };
+    writeGeoPath('package.json', JSON.stringify({ name: 'geo-path-test', private: true }));
+    writeGeoPath('public/map.geojson', JSON.stringify({ type: 'FeatureCollection', features: [] }));
+    writeGeoPath('src/index.ts', "export const mapUrl = staticFile('map.geojson');\n");
+    const geoOut = path.join(packBase, 'case_geo_out');
+    runNode([packScript, '--project', geoAndPathProj, '--out', geoOut], 'project-pack bundles .geojson cleanly');
+    assert.ok(fs.existsSync(path.join(geoOut, 'public', 'map.geojson')));
+    const geoVerify = runNode([packScript, '--verify', geoOut, '--require-complete'], 'project-pack verify complete geojson pack');
+    assert.ok(geoVerify.stdout.includes('packageStatus=complete'));
+    writeGeoPath('src/paths.tsx', 'export const dir = "D:\\\\Client-Example\\\\shoot-01";\nexport const jsxNode = <div data-dir="D:\\\\Client\\\\b" />;\n');
+    writeGeoPath('src/meta.json', JSON.stringify({ origin: 'E:/Archive/raw.mp4', machine: '\\\\fileserver\\share\\clip.mp4', list: ['F:\\\\Clip\\\\a.mp4'] }));
+    const leakOut = path.join(packBase, 'case_leak_out');
+    const leakRes = runNode([packScript, '--project', geoAndPathProj, '--out', leakOut], 'project-pack blocks plain TS/JSON/JSX/array drive & UNC paths', { allowFailure: true });
+    assert.equal(leakRes.status, 1);
+    assert.ok(!fs.existsSync(leakOut));
+    assert.match(leakRes.stderr, /embedded-local-absolute-path/);
+    assert.match(leakRes.stderr, /embedded-unc-share-path/);
+    assert.ok(leakRes.stderr.includes('src/meta.json') && leakRes.stderr.includes('src/paths.tsx'));
+
+    // M10 extra: --allow-missing must STILL withhold files containing local drive/UNC paths
+    const leakPartialOut = path.join(packBase, 'case_leak_partial');
+    const leakPartialRes = runNode([packScript, '--project', geoAndPathProj, '--out', leakPartialOut, '--allow-missing'], 'project-pack --allow-missing still withholds local-path files');
+    assert.ok(leakPartialRes.stdout.includes('status=partial'));
+    const leakPartialMf = JSON.parse(fs.readFileSync(path.join(leakPartialOut, 'project-pack-manifest.json'), 'utf8'));
+    assert.equal(leakPartialMf.files.some((f) => f.path === 'src/paths.tsx' || f.path === 'src/meta.json'), false, 'M10: --allow-missing must not bundle files containing local absolute/UNC paths');
+    assert.equal(fs.existsSync(path.join(leakPartialOut, 'src', 'paths.tsx')), false);
+    assert.equal(fs.existsSync(path.join(leakPartialOut, 'src', 'meta.json')), false);
+
+    // M10 extra: string containing both <title> tag and a drive path must be rejected, while real <user> placeholder remains allowed
+    const tagLeakProj = path.join(packBase, 'case_tag_leak');
+    const writeTagProj = (rel, data) => {
+      const dest = path.join(tagLeakProj, rel);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.writeFileSync(dest, data);
+    };
+    writeTagProj('package.json', JSON.stringify({ name: 'tag-leak-test', private: true }));
+    writeTagProj('src/index.ts', 'export const doc = "C:\\\\' + 'Users' + '\\\\<user>\\\\Desktop";\n');
+    writeTagProj('src/examples.json', JSON.stringify(['https://example.invalid/?file=D:/remote', 'D:\\Demo\\<dir>\\clip.mp4']));
+    const tagCleanOut = path.join(packBase, 'case_tag_clean_out');
+    runNode([packScript, '--project', tagLeakProj, '--out', tagCleanOut], 'project-pack allows real <user> placeholder example');
+    writeTagProj('src/bad.json', JSON.stringify({ html: '<title>D:\\Client\\a.mp4</title>', label: '<title> D:\\Client\\b.mp4' }));
+    const tagBadOut = path.join(packBase, 'case_tag_bad_out');
+    const tagBadRes = runNode([packScript, '--project', tagLeakProj, '--out', tagBadOut], 'project-pack blocks drive path alongside <title> tag', { allowFailure: true });
+    assert.equal(tagBadRes.status, 1);
+    assert.ok(!fs.existsSync(tagBadOut));
+    assert.match(tagBadRes.stderr, /embedded-local-absolute-path/);
+
+    // M10: each string must be blocked independently, including when partial output is requested.
+    const localClip = 'D:\\Client-Example\\clip.mp4';
+    const mixedLabels = [
+      localClip + '<br>尾注', 'https://example.invalid/ demo ' + localClip, '来源：' + localClip,
+      'https://example.invalid/;' + localClip, 'source data:' + localClip,
+      '来源：\\\\fileserver\\share\\clip.mp4', '来源：/Volumes/Media/clip.mp4',
+    ];
+    for (const [i, label] of mixedLabels.entries()) {
+      writeTagProj('src/bad.json', JSON.stringify({ label }));
+      const out = path.join(packBase, 'case_mixed_' + i);
+      const args = [packScript, '--project', tagLeakProj, '--out', out];
+      const denied = runNode(args, 'project-pack mixed path ' + i, { allowFailure: true });
+      assert.equal(denied.status, 1);
+      assert.match(denied.stderr, /embedded-(?:local-absolute|unc-share)-path/);
+      assert.ok(!fs.existsSync(out));
+      runNode([...args, '--allow-missing'], 'project-pack mixed partial ' + i);
+      const mf = JSON.parse(fs.readFileSync(path.join(out, 'project-pack-manifest.json'), 'utf8'));
+      assert.equal(mf.status, 'partial');
+      assert.ok(!mf.files.some((f) => f.path === 'src/bad.json') && !fs.existsSync(path.join(out, 'src', 'bad.json')));
+      assert.ok(fs.existsSync(path.join(out, 'src', 'examples.json')));
+      const strict = runNode([packScript, '--verify', out, '--require-complete'], 'reject mixed partial ' + i, { allowFailure: true });
+      assert.equal(strict.status, 1);
+      assert.match(strict.stderr, /rejected by --require-complete/);
+    }
+
+    // 文件名、容器和转义方式不同，也不能让同一条本机路径随部分包传播。
+    const heterogeneous = {
+      'public/clip.srt': '1\n00:00:00,000 --> 00:00:01,000\n' + localClip,
+      'assets/meta.csv': 'caption\n' + localClip,
+      'assets/note.md': '来源：' + localClip,
+      'package-lock.json': JSON.stringify({ lockfileVersion: 3, packages: { local: { resolved: 'file:' + localClip } } }),
+      'src/note.jsonc': '// ' + localClip + '\n{}',
+      'src/comment.ts': '// ' + localClip + '\nexport {};',
+      'src/block.js': '/* ' + localClip + ' */',
+      'src/title.tsx': 'export const Heading = () => <h1>' + localClip + '</h1>;',
+      'src/title-attr.tsx': 'export const Label = () => <p title="' + localClip + '"/>;',
+      'public/m.obj': '# ' + localClip + '\nv 0 0 0\n',
+      'public/label.svg': '<svg><title>' + localClip + '</title></svg>',
+      'src/file-map.json': JSON.stringify({ [localClip]: 'clip' }),
+      'src/unc.json': JSON.stringify({ source: '\\\\素材库\\项目一\\clip' }),
+      'src/unicode.ts': 'export const file = "\\u0044\\x3a\\\\Media\\\\clip";',
+      'src/template.ts': 'export const file = `\\u{44}\\x3a\\\\Media\\\\clip`;',
+    };
+    for (const [name, value] of Object.entries(heterogeneous)) writeTagProj(name, value);
+    const heldOut = path.join(packBase, 'case_mixed_types');
+    runNode([packScript, '--project', tagLeakProj, '--out', heldOut, '--allow-missing'], 'withhold paths across text formats');
+    const heldManifest = JSON.parse(fs.readFileSync(path.join(heldOut, 'project-pack-manifest.json'), 'utf8'));
+    for (const name of Object.keys(heterogeneous)) {
+      assert.equal(fs.existsSync(path.join(heldOut, name)), false, name);
+      assert.ok(!heldManifest.files.some((record) => record.path === name), name);
+    }
+    writeTagProj('package.json', JSON.stringify({ name: 'demo', description: localClip }));
+    const noPkg = path.join(packBase, 'case_missing_package');
+    const missingPkg = runNode([packScript, '--project', tagLeakProj, '--out', noPkg, '--allow-missing'], 'reject withheld package metadata', { allowFailure: true });
+    assert.equal(missingPkg.status, 1);
+    assert.match(missingPkg.stderr, /lacks required package.json/);
+    assert.ok(!fs.existsSync(noPkg));
+
+    // H6 & M6 permanent regression: TimelineSync thousands-grouping/unit parsing + GeoJSON multi-route fair budget & clamp
+    const tsModuleUrl = new URL('../resources/TimelineSync.ts', import.meta.url).href;
+    const terrainFilePath = path.resolve(SCRIPT_DIR, '..', '..', 'webgl2-shader-cinema', 'resources', 'TerrainSandboxCanvas.tsx');
+    const h6m6Probe = runNode(
+      [
+        '--input-type=module',
+        '-e',
+        [
+          `import fs from 'node:fs';`,
+          `import assert from 'node:assert/strict';`,
+          `import * as ts from ${JSON.stringify(tsModuleUrl)};`,
+          `const rMax = ts.validateDataSeries([{ year: '2023', sales: '1,000' }, { year: '2024', sales: '2,000' }], { valueField: 'sales', timeField: 'year', expectedMax: 100 });`,
+          `assert.equal(rMax.ok, false);`,
+          `const rOk = ts.validateDataSeries([{ year: '2023', sales: '1,000 万元' }, { year: '2024', sales: '2,345.67 万元' }], { valueField: 'sales', timeField: 'year' });`,
+          `assert.equal(rOk.ok, true); assert.equal(rOk.points[0].value, 1000); assert.equal(rOk.points[1].value, 2345.67);`,
+          `for (const bad of ['1,000e3', '1,25', '1,0000', '1.2.3', '1,000,00']) {`,
+          `  const rb = ts.validateDataSeries([{ year: '2023', sales: bad }], { valueField: 'sales', timeField: 'year' });`,
+          `  assert.equal(rb.ok, false, 'Expected reject for ' + bad);`,
+          `}`,
+          `const coords17 = Array.from({ length: 17 }, (_, i) => [100 + i, 20]);`,
+          `const g17 = ts.parseGeoJsonToSandbox({ type: 'LineString', coordinates: coords17 });`,
+          `assert.equal(g17.routes.length, 16); assert.deepEqual(g17.routes.at(-1).to, [1.2, 0]);`,
+          `const coords33 = Array.from({ length: 33 }, (_, i) => [100 + i, 20]);`,
+          `const g33 = ts.parseGeoJsonToSandbox({ type: 'LineString', coordinates: coords33 });`,
+          `assert.equal(g33.routes.length, 16); assert.deepEqual(g33.routes[0].from, [-1.2, 0]); assert.deepEqual(g33.routes.at(-1).to, [1.2, 0]);`,
+          `const multiLine = ts.parseGeoJsonToSandbox({`,
+          `  type: 'MultiLineString',`,
+          `  coordinates: [`,
+          `    Array.from({ length: 17 }, (_, i) => [100 + i, 10]),`,
+          `    Array.from({ length: 17 }, (_, i) => [100 + i, 20]),`,
+          `  ],`,
+          `});`,
+          `assert.equal(multiLine.routes.length, 16);`,
+          `assert.equal(multiLine.droppedRouteCount ?? 0, 0);`,
+          `assert.deepEqual(multiLine.routes[0].from, [-1.2, 0.75]);`,
+          `assert.deepEqual(multiLine.routes[7].to, [1.2, 0.75]);`,
+          `assert.deepEqual(multiLine.routes[8].from, [-1.2, -0.75]);`,
+          `assert.deepEqual(multiLine.routes[15].to, [1.2, -0.75]);`,
+          `const overBudget = ts.parseGeoJsonToSandbox({ type: 'LineString', coordinates: coords33 }, { maxRoutes: 32 });`,
+          `assert.ok(overBudget.routes.length <= 16); assert.ok(Array.isArray(overBudget.warnings) && overBudget.warnings.length > 0);`,
+          `const overCount = ts.parseGeoJsonToSandbox({`,
+          `  type: 'MultiLineString',`,
+          `  coordinates: Array.from({ length: 20 }, (_, k) => [[100, 10 + k], [101, 10 + k]]),`,
+          `});`,
+          `assert.equal(overCount.routes.length, 16); assert.equal(overCount.droppedRouteCount, 4); assert.ok(overCount.warnings.length > 0);`,
+          `const square = x => [[x,0],[x+1,0],[x+1,1],[x,1],[x,0]];`,
+          `for (const n of [3,6,16]) {`,
+          `  const rings = ts.parseGeoJsonToSandbox({ type: 'MultiPolygon', coordinates: Array.from({length:n}, (_,i)=>[square(i*3)]) });`,
+          `  assert.equal(rings.routes.length, Math.min(n*4,16));`,
+          `  assert.equal(rings.droppedRouteCount ?? 0, Math.max(n-5,0));`,
+          `  if (n > 5) assert.ok(rings.warnings?.length);`,
+          `  let start = 0, kept = 0;`,
+          `  for (const [i, edge] of rings.routes.entries()) {`,
+          `    assert.notDeepEqual(edge.from, edge.to);`,
+          `    if (i > start) assert.deepEqual(edge.from, rings.routes[i-1].to);`,
+          `    if (edge.to.every((v,k) => v === rings.routes[start].from[k])) {`,
+          `      assert.ok(i-start >= 2); kept++; start = i+1;`,
+          `    }`,
+          `  }`,
+          `  assert.equal(start,rings.routes.length); assert.equal(kept,Math.min(5,n));`,
+          `}`,
+          `const ring = {type:'Polygon', coordinates:[square(0)]};`,
+          `const dense = [...Array.from({length:40},(_,i)=>[i/10,0]),[4,1],[0,1],[0,0]];`,
+          `for (const maxRoutes of [3,4,8,16]) {`,
+          `  const polygon = ts.parseGeoJsonToSandbox({type:'Polygon',coordinates:[dense]}, {maxRoutes});`,
+          `  const area2 = polygon.routes.reduce((a,{from:[x,y],to:[u,v]})=>a+x*v-y*u,0);`,
+          `  assert.ok(Math.abs(area2)>0.1 && polygon.routes.length <= Math.min(8,maxRoutes));`,
+          `  assert.deepEqual(polygon.routes[0].from,polygon.routes.at(-1).to);`,
+          `}`,
+          `const flat = ts.parseGeoJsonToSandbox({type:'Polygon', coordinates:[[[0,0],[1,0],[2,0],[0,0]]]});`,
+          `assert.equal(flat.routes.length,0); assert.equal(flat.droppedRouteCount,1); assert.ok(flat.warnings?.length);`,
+          `for (const maxRoutes of [1,2]) {`,
+          `  const tiny = ts.parseGeoJsonToSandbox(ring, {maxRoutes});`,
+          `  assert.equal(tiny.routes.length,0); assert.equal(tiny.droppedRouteCount,1); assert.ok(tiny.warnings?.length);`,
+          `}`,
+          `const mixed = ts.parseGeoJsonToSandbox({type:'GeometryCollection', geometries:[ring,`,
+          `  {type:'LineString',coordinates:square(3)}, {type:'LineString',coordinates:[[6,0],[7,1]]}]}, {maxRoutes:4});`,
+          `assert.equal(mixed.droppedRouteCount,1); assert.equal(mixed.routes.length,4);`,
+          `assert.deepEqual(mixed.routes[2].to, mixed.routes[0].from); assert.equal(mixed.routes[3].to[0],1.2);`,
+          `const terrainSrc = fs.readFileSync(${JSON.stringify(terrainFilePath)}, 'utf8');`,
+          `assert.match(terrainSrc, /const MAX_ROUTES = 16;/); assert.match(terrainSrc, /#define MAX_ROUTES 16/);`,
+          `console.log('H6_M6_PERMANENT_OK=1');`,
+        ].join('\n'),
+      ],
+      'TimelineSync H6/M6 permanent regression'
+    );
+    assert.ok(h6m6Probe.stdout.includes('H6_M6_PERMANENT_OK=1'));
+
+    // H3 companion assertion: single-pass render must reject --invalidate-transitions
+    const h3RenderReject = runNode(
+      [path.join(SCRIPT_DIR, 'qa-gate-runner.mjs'), 'render', 'MainComposition', '--project', geoAndPathProj, '--invalidate-transitions', '1'],
+      'qa-gate-runner render rejects --invalidate-transitions',
+      { allowFailure: true }
+    );
+    assert.notEqual(h3RenderReject.status, 0);
+    assert.match(h3RenderReject.stderr, /--invalidate-transitions is only supported by render-segments/);
     assert.ok(!JSON.stringify(mf2).includes(area2));
     assert.deepEqual(
       mf2.files.map(({ path: name }) => name),
@@ -877,6 +1153,26 @@ function runWorkflowToolsRegression() {
     );
 
     const initProj = path.join(packBase, 'scaffolded-red');
+    const protectedProj = path.join(packBase, 'output-alias');
+    const protectedSrc = path.join(protectedProj, 'src');
+    fs.mkdirSync(path.join(protectedSrc, 'data'), { recursive: true });
+    fs.writeFileSync(path.join(protectedSrc, 'index.ts'), 'export const x = 1;');
+    fs.writeFileSync(path.join(protectedSrc, 'data', 'timeline.ts'),
+      "export const FPS=30; export const WIDTH=160; export const HEIGHT=90; export const CONTENT_DURATION_SEC=2; export const SCENES=[{id:'main',startSec:0,endSec:2}];");
+    const originalFile = path.join(protectedSrc, 'original.txt');
+    const linkedFile = path.join(protectedProj, 'output.json');
+    fs.writeFileSync(originalFile, 'original');
+    fs.linkSync(originalFile, linkedFile);
+    const srcAlias = path.join(protectedProj, 'alias');
+    fs.symlinkSync(protectedSrc, srcAlias, process.platform === 'win32' ? 'junction' : 'dir');
+    for (const dest of [linkedFile, path.join(srcAlias, 'new', 'result.json')]) {
+      const blocked = runNode([path.join(SCRIPT_DIR, 'qa-gate-runner.mjs'), 'manifest', 'MainComposition',
+        '--project', protectedProj, '--entry', 'src/index.ts', '--out', dest], 'refuse output aliases', { allowFailure: true });
+      assert.equal(blocked.status, 1);
+      assert.match(blocked.stderr, /Refusing to write/);
+    }
+    assert.equal(fs.readFileSync(originalFile, 'utf8'), 'original');
+    assert.equal(fs.existsSync(path.join(protectedSrc, 'new')), false);
     runNode(
       [path.join(SCRIPT_DIR, 'init-project.mjs'), initProj, '--template', 'red-microcourse', '--aspect', '16:9'],
       'init red-microcourse for project-pack'
@@ -1830,12 +2126,15 @@ function runWorkflowToolsRegression() {
       }),
       'utf8'
     );
+    // M12: pass required --srt so test actually hits the shot-frame-shortage check instead of arg parser
     const jyShortShotsRes = runNode(
-      [path.join(SCRIPT_DIR, 'jianying-pack.mjs'), '--project', mediaProject, '--video', 'media/sync_2s_160x90.mp4', '--mode', 'edit', '--nle-manifest', 'out/nle_short_shots.json', '--out-dir', 'out/jy_short_shots'],
+      [path.join(SCRIPT_DIR, 'jianying-pack.mjs'), '--project', mediaProject, '--video', 'media/sync_2s_160x90.mp4', '--mode', 'edit', '--srt', 'media/captions.srt', '--nle-manifest', 'out/nle_short_shots.json', '--out-dir', 'out/jy_short_shots'],
       'jianying-pack rejects cumulative 2x29=58f shortage vs 60f master',
       { allowFailure: true }
     );
     assert.notEqual(jyShortShotsRes.status, 0, 'Expected jianying-pack to reject 29f shot shortage');
+    assert.match(jyShortShotsRes.stderr, /invalid dimensions, rate or length|does not match master/i);
+    assert.equal(fs.existsSync(path.join(mediaProject, 'out', 'jy_short_shots')), false);
 
     const packAuditProj = path.join(wfTemp, 'pack_audit_v3281');
     fs.mkdirSync(path.join(packAuditProj, 'src'), { recursive: true });
@@ -1868,7 +2167,7 @@ function runWorkflowToolsRegression() {
     fs.unlinkSync(path.join(packAuditOut, '.env'));
     const emptyVerifyDir = path.join(wfTemp, 'pack_empty_verify');
     fs.mkdirSync(emptyVerifyDir, { recursive: true });
-    fs.writeFileSync(path.join(emptyVerifyDir, 'project-pack-manifest.json'), JSON.stringify({ schemaVersion: 1, files: [], unresolved: [] }), 'utf8');
+    fs.writeFileSync(path.join(emptyVerifyDir, 'project-pack-manifest.json'), JSON.stringify({ schemaVersion: 1, status: 'no-known-blockers', files: [], unresolved: [] }), 'utf8');
     assert.notEqual(
       runNode([packScript, '--verify', emptyVerifyDir], 'project-pack --verify rejects empty manifest files[]', { allowFailure: true }).status,
       0,
@@ -1956,6 +2255,11 @@ function runWorkflowToolsRegression() {
     fs.writeFileSync(path.join(glbPackProj, 'package.json'), JSON.stringify({ name: 'glb-audit', private: true }), 'utf8');
     fs.writeFileSync(path.join(glbPackProj, 'src', 'index.tsx'), 'export const m = staticFile("models/hero.glb");\n', 'utf8');
     const glbHeroPath = path.join(glbPackProj, 'public', 'models', 'hero.glb');
+    fs.writeFileSync(glbHeroPath, makeSimpleGlb({ asset: { version: '2.0', extras: { source: localClip } } }));
+    const partialGlb = path.join(wfTemp, 'pack_glb_local');
+    runNode([packScript, '--project', glbPackProj, '--out', partialGlb, '--allow-missing'], 'withhold GLB containing local metadata');
+    assert.ok(!fs.existsSync(path.join(partialGlb, 'public', 'models', 'hero.glb')));
+    assert.equal(JSON.parse(fs.readFileSync(path.join(partialGlb, 'project-pack-manifest.json'), 'utf8')).status, 'partial');
     fs.writeFileSync(glbHeroPath, makeSimpleGlb({ asset: { version: '2.0', extras: { src: 'C:\\' + 'Users\\alice\\hero.blend' } } }));
     assert.notEqual(
       runNode([packScript, '--project', glbPackProj, '--out', path.join(wfTemp, 'pack_glb_priv')], 'project-pack blocks private path inside GLB', { allowFailure: true }).status,
@@ -2013,15 +2317,20 @@ function runWorkflowToolsRegression() {
       }),
       'utf8'
     );
+    // M12: pass required --srt so test actually hits the 59f vs 60f NLE frame mismatch check
     const jy59Res = runNode(
-      [path.join(SCRIPT_DIR, 'jianying-pack.mjs'), '--project', mediaProject, '--video', 'media/master_59f.mp4', '--mode', 'edit', '--nle-manifest', 'out/nle_expect_60.json', '--out-dir', 'out/jy_59f'],
+      [path.join(SCRIPT_DIR, 'jianying-pack.mjs'), '--project', mediaProject, '--video', 'media/master_59f.mp4', '--mode', 'edit', '--srt', 'media/captions.srt', '--nle-manifest', 'out/nle_expect_60.json', '--out-dir', 'out/jy_59f'],
       'jianying-pack rejects 59-frame master vs 60-frame NLE manifest',
       { allowFailure: true }
     );
     assert.notEqual(jy59Res.status, 0, 'Expected jianying-pack to reject 59-frame master against 60-frame NLE manifest');
+    assert.match(jy59Res.stderr, /dimensions, frame rate or timeline length do not match/i);
+    assert.equal(fs.existsSync(path.join(mediaProject, 'out', 'jy_59f')), false);
 
-    // #15: jianying-pack rejects WAV with bad byteRate
-    const badBrWavPath = path.join(src, 'bad_br_jy.wav');
+    // #15 / M12: jianying-pack rejects WAV with bad byteRate via valid --stems-dir + --srt
+    const badBrStemsDir = path.join(mediaProject, 'out', 'bad_br_stems_dir');
+    fs.mkdirSync(badBrStemsDir, { recursive: true });
+    const badBrWavPath = path.join(badBrStemsDir, 'music.wav');
     const pcm2s = Buffer.alloc(48000 * 2 * 4);
     const fmtBadBr = Buffer.alloc(16);
     fmtBadBr.writeUInt16LE(1, 0);
@@ -2043,11 +2352,65 @@ function runWorkflowToolsRegression() {
     jyWavRiff.writeUInt32LE(jyWavBody.length, 4);
     fs.writeFileSync(badBrWavPath, Buffer.concat([jyWavRiff, jyWavBody]));
     const jyBadBrRes = runNode(
-      [...pack, '--mode', 'edit', '--audio', 'media/bad_br_jy.wav', '--out-dir', 'out/jy_bad_br'],
+      [...pack, '--mode', 'edit', '--srt', 'media/captions.srt', '--stems-dir', 'out/bad_br_stems_dir', '--out-dir', 'out/jy_bad_br'],
       'jianying-pack rejects WAV with mismatched byteRate',
       { allowFailure: true }
     );
     assert.notEqual(jyBadBrRes.status, 0, 'Expected jianying-pack to reject WAV with mismatched byteRate');
+    assert.match(jyBadBrRes.stderr, /blockAlign|byteRate/i);
+    assert.equal(fs.existsSync(path.join(mediaProject, 'out', 'jy_bad_br')), false);
+
+    // M5: jianying-pack must propagate videoAudioMuted=true/false from export-nle manifest to manifest.json & guide
+    const nleKeepOut = path.join(regProj, 'out', 'nle_keep_audio_m5');
+    const nleMuteOut = path.join(regProj, 'out', 'nle_mute_audio_m5');
+    runNode(
+      [qaRunnerScript, 'export-nle', 'MainComposition', '--project', regProj, '--master', dblStandaloneVideo, '--stems-dir', dblStemsDir, '--keep-video-audio', '--out-dir', nleKeepOut],
+      'export-nle --keep-video-audio records videoAudioMuted=false'
+    );
+    runNode(
+      [qaRunnerScript, 'export-nle', 'MainComposition', '--project', regProj, '--master', dblStandaloneVideo, '--stems-dir', dblStemsDir, '--out-dir', nleMuteOut],
+      'export-nle default records videoAudioMuted=true'
+    );
+    const jyKeepDir = path.join(regProj, 'out', 'jy_keep_m5');
+    const jyMuteDir = path.join(regProj, 'out', 'jy_mute_m5');
+    const m5Srt = path.join(regProj, 'out', 'm5.srt');
+    fs.writeFileSync(m5Srt, '1\n00:00:00,000 --> 00:00:01,000\nTest\n', 'utf8');
+    runNode(
+      [path.join(SCRIPT_DIR, 'jianying-pack.mjs'), '--project', regProj, '--video', 'out/dbl_space_media/cut  v2.mp4', '--mode', 'edit', '--srt', 'out/m5.srt', '--nle-manifest', 'out/nle_keep_audio_m5/nle_relay_manifest.json', '--out-dir', 'out/jy_keep_m5'],
+      'jianying-pack preserves keep-video-audio decision'
+    );
+    runNode(
+      [path.join(SCRIPT_DIR, 'jianying-pack.mjs'), '--project', regProj, '--video', 'out/dbl_space_media/cut  v2.mp4', '--mode', 'edit', '--srt', 'out/m5.srt', '--nle-manifest', 'out/nle_mute_audio_m5/nle_relay_manifest.json', '--out-dir', 'out/jy_mute_m5'],
+      'jianying-pack preserves mute-video-audio decision'
+    );
+    const jyKeepMf = JSON.parse(fs.readFileSync(path.join(jyKeepDir, 'manifest.json'), 'utf8'));
+    const jyMuteMf = JSON.parse(fs.readFileSync(path.join(jyMuteDir, 'manifest.json'), 'utf8'));
+    const jyKeepGuide = fs.readFileSync(path.join(jyKeepDir, '剪映导入说明.txt'), 'utf8');
+    const jyMuteGuide = fs.readFileSync(path.join(jyMuteDir, '剪映导入说明.txt'), 'utf8');
+    assert.equal(jyKeepMf.videoAudioMuted, false, 'M5: keep-video-audio manifest must preserve videoAudioMuted=false');
+    assert.equal(jyMuteMf.videoAudioMuted, true, 'M5: default manifest must preserve videoAudioMuted=true');
+    assert.ok(jyKeepGuide.includes('勿静音母片'), 'M5: keep-video-audio guide must instruct keeping master audio');
+    assert.ok(jyMuteGuide.includes('将 master.mp4 音轨静音'), 'M5: default guide must instruct muting master audio');
+
+    // M5 extra: silent master (-an) + external WAV stems must NOT tell user to keep master audio
+    const silentMasterM5 = path.join(regProj, 'out', 'dbl_space_media', 'silent_m5.mp4');
+    runMediaBin('ffmpeg', ['-y', '-v', 'error', '-nostdin', '-f', 'lavfi', '-i', 'color=c=black:s=160x90:r=30:d=2', '-c:v', 'libx264', '-threads', '1', '-pix_fmt', 'yuv420p', '-an', silentMasterM5], 'Generate silent master for M5');
+    const nleSilentOut = path.join(regProj, 'out', 'nle_silent_m5');
+    runNode(
+      [qaRunnerScript, 'export-nle', 'MainComposition', '--project', regProj, '--master', silentMasterM5, '--stems-dir', dblStemsDir, '--out-dir', nleSilentOut],
+      'export-nle on silent master records videoHasAudio=false'
+    );
+    const jySilentDir = path.join(regProj, 'out', 'jy_silent_m5');
+    runNode(
+      [path.join(SCRIPT_DIR, 'jianying-pack.mjs'), '--project', regProj, '--video', 'out/dbl_space_media/silent_m5.mp4', '--mode', 'edit', '--srt', 'out/m5.srt', '--nle-manifest', 'out/nle_silent_m5/nle_relay_manifest.json', '--out-dir', 'out/jy_silent_m5'],
+      'jianying-pack silent master guide omits keep-video-audio instruction'
+    );
+    const jySilentMf = JSON.parse(fs.readFileSync(path.join(jySilentDir, 'manifest.json'), 'utf8'));
+    const jySilentGuide = fs.readFileSync(path.join(jySilentDir, '剪映导入说明.txt'), 'utf8');
+    assert.equal(jySilentMf.videoHasAudio, false, 'M5: silent master manifest must set videoHasAudio=false');
+    assert.equal(jySilentMf.videoAudioMuted, null, 'M5: silent master manifest must set videoAudioMuted=null');
+    assert.ok(jySilentGuide.includes('本身无音轨，无需静音母片'), 'M5: silent master guide must explain video has no audio track');
+    assert.ok(!jySilentGuide.includes('保留母片音轨') && !jySilentGuide.includes('--keep-video-audio'), 'M5: silent master guide must NOT tell user to keep master audio');
 
     // #4 & #14: export-nle --require-media rejects empty {"stems":{}} manifest and conflicting remixLinearGain
     const emptyStemsDir = path.join(regProj, 'out', 'empty_stems_obj');
@@ -4375,6 +4738,29 @@ if (typeRoot) {
     }
     await browser.close({ silent: true });
     browserClosed = true;
+
+    // M11: exercise the actual failure report, including an empty and an invalid props file.
+    const propsDir = path.join(orderDir, 'Client Demo', 'private-project');
+    fs.mkdirSync(propsDir, { recursive: true });
+    for (const [kind, contents, message] of [
+      ['missing', null, '文件不存在'], ['empty', '', '文件为空'], ['invalid', '{', '文件 JSON 解析失败'],
+    ]) {
+      const propsFile = path.join(propsDir, kind + ' props.json');
+      if (contents !== null) fs.writeFileSync(propsFile, contents);
+      const out = path.join(orderDir, 'qa_props_' + kind);
+      const failure = spawnSync(process.execPath, [
+        path.join(SCRIPT_DIR, 'qa-stills-template.mjs'), '--project', typeRoot, '--props', propsFile, '--out-dir', out,
+        '--grid-out', '../Client Demo/private-project/thumb.png',
+      ], { encoding: 'utf8' });
+      assert.equal(failure.status, 1);
+      const report = JSON.parse(fs.readFileSync(path.join(out, 'qa_stills_report.json'), 'utf8'));
+      assert.equal(report.pass, false);
+      assert.ok(report.error.includes(message) && report.error.includes(path.basename(propsFile)));
+      assert.doesNotMatch(report.error, /Client Demo|private-project/);
+      assert.equal(report.gridOutput.requestedPath, 'thumb.png');
+      assert.equal(report.gridOutput.outputPath, 'thumb.png');
+    }
+    console.log('STILLS_PROPS_PATH_REDACTION_OK=1');
 
     // (e3) CLI qa-stills-template.mjs: single-page --check-order catches dirty module/useRef leak & clean comp passes
     const dirtyOutDir = path.join(orderDir, 'qa_dirty');
