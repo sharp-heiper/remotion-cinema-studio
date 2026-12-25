@@ -1,4 +1,4 @@
-# 纯码影业 · 五道质检门禁、导演分级路由与快修闭环（v3.29.2）
+# 纯码影业 · 五道质检门禁、导演分级路由与快修闭环（v3.30.0）
 
 > **铁律**：全量渲染启动前，**必须依次通过 Gate 0 → Gate 1 → Gate 2 → Gate 3（有音轨时）**；成片落地后必须完成 **Gate 4** 才允许交付，且全程预览、分镜导出与验收均以 `qa-gate-runner.mjs manifest` 唯一清单为事实源。具体核查深度由 AI 按下方**导演分级路由**弹性适配片长与题材，杜绝“轻量片拖沓”或“大制作漏检”。
 
@@ -58,6 +58,8 @@ node qa-gate-runner.mjs gate1 --project <PROJECT_DIR>
 ---
 
 ## Gate 2：镜头交接 + HUD 审片 + 帧序污染拦截与局部 2× 放大门禁（Visual QA Gate）
+
+台词密集、双语字幕或竖屏工程建议增加 `--layout-audit`。先看 `layout_report.json` 的采样帧、测量文字数与标注图，再按镜头复核调整建议。`--layout-strict` 遇到问题或整批无可测文字会阻断。若字幕已烧入视频或由 Canvas 绘制，请直接复核成片。完整操作见[排版与审片工作流](./production-workflows.md)。
 
 使用 [qa-stills-template.mjs](../scripts/qa-stills-template.mjs)（兼容 `npm` / `pnpm`，单浏览器实例复用 + 自动读取 `project_choices.json` + 等比例帧号自适应防短片越界）输出关键帧全景图、**快捷指定帧抓图与一键拼图（`--frames <12.5,01:20,f360> --grid-out sheet.png`）**、**关键细节区 2× 放大裁切图（`crops`）**、**镜头交接连续性对比卡与转场中点抽检（`--cut-pairs` + `--transition-mids`）**，并按需开启 **审片 HUD 角标（`--stamp-hud` 烧录 `S# MM:SS.d R#` 标识）**、**运动序列轨迹拼图（`STRIPS`）**、**暗底自适应局部过曝预警（均值 `< 90` 时 `clipWhite > 1.8%` 即报警）**、**可追溯增量缓存（`--only-range`，按合成 ID、宽高尺寸、素材签名与输入哈希自动失效并在 `qa_stills_report.json` 记录重渲/复用原因）**、**单持久页面连续渲染与冷启动对比的 `--check-order`（精准捕获 `useRef`/模块全局状态残余污染）**、**安全区参考线临时副本（`safeZone: true`）** 与 **运镜像素差初筛（`MOTION_CHECKS`）**；可用 `node qa-gate-runner.mjs preview <CompId> --scene <id>` 导出严格裁剪至 `[0, lastFrame]` 的局部动态小样或用 `feedback --at <timecode> --note <text>` 定位改稿区间，随后**逐张目视核查**：
 

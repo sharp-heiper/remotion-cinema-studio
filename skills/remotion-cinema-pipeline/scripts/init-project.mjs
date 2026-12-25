@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 纯码影业 · 跨平台一键 Remotion 新项目起盘脚手架（init-project.mjs v3.29.2）
+ * 纯码影业 · 跨平台一键 Remotion 新项目起盘脚手架（init-project.mjs v3.30.0）
  * 零外部 npm 依赖，适用于 Windows / macOS / Linux：
  * - 双模板起盘：'--template general' | '--template red-microcourse'，原子暂存 + `--force` 类型冲突预检与备份回滚；
  * - 依赖/浏览器/FFmpeg 零重复下载复用：生成 pnpm-workspace.yaml（兼容 pnpm v10/v11 自动放行 esbuild 硬链接秒装）、remotion.config.ts 自动检测并复用本机 Chrome/Edge（chrome-for-testing 模式跳过 ~130 MB 无头浏览器重复下载），支持 `--install` 与 `--pm auto|pnpm|npm`；
@@ -1594,6 +1594,9 @@ function scaffoldProject(targetDir, opts) {
     'skills/remotion-cinema-pipeline/scripts/project-pack.mjs',
     'skills/remotion-cinema-pipeline/scripts/jianying-pack.mjs',
     'skills/remotion-cinema-pipeline/scripts/cinema-voice.mjs',
+    'skills/remotion-cinema-pipeline/scripts/review-studio.mjs',
+    'skills/remotion-cinema-pipeline/scripts/layout-audit.mjs',
+    'skills/remotion-cinema-pipeline/scripts/render-diagnostics.mjs',
   ];
   if (effectiveEngines === '3d' || effectiveEngines === 'all' || includeThree) {
     scriptsToCopy.push('skills/webgl2-sdf-particle-sculpture/scripts/bake-stardust-cloud.py');
@@ -1659,6 +1662,16 @@ function scaffoldProject(targetDir, opts) {
       'pack:project': 'node scripts/project-pack.mjs --project .',
       'pack:jianying': 'node scripts/jianying-pack.mjs --project .',
       'voice:bailian': 'node scripts/cinema-voice.mjs',
+      review: 'node scripts/review-studio.mjs --project .',
+      'qa:layout': 'node scripts/qa-stills-template.mjs --project . --layout-audit',
+      'render:diagnose': 'node scripts/qa-gate-runner.mjs render MainComposition --out out/output.mp4 --project . --diagnostics',
+      'render:fast:diagnose': 'node scripts/qa-gate-runner.mjs render-segments MainComposition --out out/output.mp4 --project . --diagnostics',
+    },
+    cinemaScaffold: {
+      schema: 1,
+      version: readPluginVersion(),
+      managed: Object.fromEntries(assetCopies.filter(({ destRel }) => !destRel.startsWith('public' + path.sep))
+        .map(({ destRel, src }) => [destRel.split(path.sep).join('/'), crypto.createHash('sha256').update(fs.readFileSync(src)).digest('hex')])),
     },
     dependencies: {
       '@remotion/cli': '^4.0.551',

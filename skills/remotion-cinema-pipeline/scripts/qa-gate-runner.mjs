@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 纯码影业 · 跨平台自动化质检门禁、统一渲染清单、并行预打包分段续渲、真局部重做热修补与多轨交付导出脚本（qa-gate-runner.mjs v3.29.2）
+ * 纯码影业 · 跨平台自动化质检门禁、统一渲染清单、并行预打包分段续渲、真局部重做热修补与多轨交付导出脚本（qa-gate-runner.mjs v3.30.0）
  * 零外部 npm 依赖，支持 Windows / macOS / Linux，优先复用系统 PATH 的 ffprobe / ffmpeg 与本机 Chrome/Edge（chrome-for-testing），缺省再自动回退至 Remotion 内置二进制。
  *
  * 用法：
@@ -35,7 +35,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const RUNNER_PLUGIN_FALLBACK_VERSION = '3.29.2';
+const RUNNER_PLUGIN_FALLBACK_VERSION = '3.30.0';
 function resolveRuntimePluginVersion() {
   try {
     const dir = path.dirname(fileURLToPath(import.meta.url));
@@ -94,6 +94,7 @@ function validateNonEmptyStringFlag(flags, flagName) {
 }
 
 const BOOLEAN_FLAGS = new Set([
+  'diagnostics',
   'self-test',
   'help',
   'dry-run',
@@ -186,7 +187,12 @@ const ALLOWED_FLAGS_BY_CMD = {
   gate1: new Set(['project', 'help', 'src', 'no-tsc', 'strict-angle', 'allow-system-font-fallback']),
   manifest: new Set(['project', 'help', 'comp', 'entry', 'props', 'show-credit', 'fps', 'out']),
   choice: new Set(['project', 'help', 'scene', 'note', 'spec']),
+  review: new Set([
+    'project', 'help', 'comp', 'entry', 'props', 'fps', 'show-credit', 'video', 'before',
+    'variants', 'report', 'layout', 'out-dir', 'ffmpeg-bin', 'ffprobe-bin',
+  ]),
   feedback: new Set([
+    'import-review', 'video',
     'project', 'help', 'at', 'note', 'comp', 'entry', 'props', 'preview-file', 'replay', 'live',
     'out', 'dry-run', 'fps', 'scale', 'every-nth-frame', 'show-credit', 'gl', 'concurrency',
     'timeout', 'port', 'base-port', 'process-timeout', 'browser-executable', 'chrome-mode',
@@ -198,6 +204,7 @@ const ALLOWED_FLAGS_BY_CMD = {
     'process-timeout', 'browser-executable', 'chrome-mode', 'ffmpeg-bin', 'ffprobe-bin', 'dry-run',
   ]),
   render: new Set([
+    'diagnostics',
     'project', 'help', 'comp', 'entry', 'fps', 'out', 'gl', 'props', 'show-credit',
     'video-bitrate', 'audio-bitrate', 'concurrency', 'timeout', 'port', 'base-port',
     'process-timeout', 'browser-executable', 'chrome-mode', 'ffmpeg-bin', 'ffprobe-bin',
@@ -206,6 +213,7 @@ const ALLOWED_FLAGS_BY_CMD = {
   ]),
   deliverables: new Set(['project', 'help', 'comp', 'entry', 'props', 'show-credit', 'fps', 'out-dir', 'out']),
   'render-segments': new Set([
+    'diagnostics',
     'project', 'help', 'comp', 'entry', 'seg-dir', 'fps', 'workers', 'concurrency',
     'base-port', 'port', 'stagger-ms', 'timeout', 'process-timeout', 'retries', 'audio',
     'only-scenes', 'invalidate-transitions', 'no-overlap-expand', 'patch-from', 'clean-cache',
@@ -7809,15 +7817,17 @@ function resolveProcessTimeoutMs(flags, defaultMs) {
   return Math.round(parsed);
 }
 
-function runRemotionInheritAsync(localRemotionCli, args, projectDir, hostTimeoutMs = 2_700_000) {
+function runRemotionInheritAsync(localRemotionCli, args, projectDir, hostTimeoutMs = 2_700_000, monitor = null) {
   installProcessCleanupHandlers();
   return new Promise((resolve, reject) => {
+    const stdio = monitor ? ['inherit', 'pipe', 'pipe'] : 'inherit';
+    const collector = monitor && createRemotionLogCollector();
     let child;
     if (localRemotionCli) {
       child = spawn(process.execPath, [localRemotionCli, ...args], {
         cwd: projectDir,
         env: process.env,
-        stdio: 'inherit',
+        stdio,
       });
     } else {
       const npxBin = process.platform === 'win32' ? 'npx.cmd' : 'npx';
@@ -7825,8 +7835,14 @@ function runRemotionInheritAsync(localRemotionCli, args, projectDir, hostTimeout
         cwd: projectDir,
         env: process.env,
         shell: process.platform === 'win32',
-        stdio: 'inherit',
+        stdio,
       });
+    }
+    if (collector) {
+      for (const stream of ['stdout', 'stderr']) {
+        child[stream].on('data', collector.feed);
+        child[stream].pipe(process[stream], { end: false });
+      }
     }
     activeChildProcesses.add(child);
     let settled = false;
@@ -7852,6 +7868,7 @@ function runRemotionInheritAsync(localRemotionCli, args, projectDir, hostTimeout
     child.on('error', (err) => finish(err));
     child.on('close', (code, signal) => {
       if (code === 0) finish(null);
+      else if (collector && !signal) finish(new Error(collector.formatExitError(code)));
       else finish(new Error(`Remotion exited with ${signal ? `signal ${signal}` : `code ${code}`}`));
     });
   });
@@ -8809,7 +8826,7 @@ function detectProjectSceneOverlapConfig(projectDir) {
   };
 }
 
-function runRenderSegments(compId, projectDir, flags) {
+function runRenderSegments(compId, projectDir, flags, monitor = null) {
   if (!compId || String(compId).startsWith('--')) {
     console.error('Usage: node qa-gate-runner.mjs render-segments <CompId> [--project <dir>] [--seg-dir <dir>] [--out <out.mp4>] [--workers auto|N] [--concurrency N] [--base-port 3110] [--stagger-ms 2500] [--audio <master.wav>] [--only-scenes <id1,id2>] [--patch-from <existing.mp4>] [--clean-cache] [--dry-run]');
     return 1;
@@ -9054,6 +9071,7 @@ function runRenderSegments(compId, projectDir, flags) {
   let par;
   try {
     par = resolveParallelSegmentOptions(flags, pending.length);
+    monitor?.plan(par.workers, par.concurrency, plan.length, pending.length);
   } catch (err) {
     console.error(`[FAIL] ${err.message || err}`);
     return 1;
@@ -9247,6 +9265,7 @@ function runRenderSegments(compId, projectDir, flags) {
       });
     };
     markSegMasterState('in_progress');
+    monitor?.phase('cache');
     try {
 
     // 严格闪帧模式下，复用未按当前策略验证过的缓存分片前先补扫；若补扫命中闪帧/骤黑则降级重渲
@@ -9306,6 +9325,8 @@ function runRenderSegments(compId, projectDir, flags) {
       }
     }
     if (extractPatchSegs.length > 0 || pending.length > 0) {
+      monitor?.plan(par.workers, par.concurrency, plan.length, pending.length);
+      monitor?.phase('prepare');
       saveStateCheckpoint('in_progress');
     }
 
@@ -9548,8 +9569,10 @@ function runRenderSegments(compId, projectDir, flags) {
                 `【已完成】第 ${planPos}/${plan.length} 段：${segLabel(seg)}（用时 ${fmtEta(dtSec)}）｜ 总进度 ${pct.toFixed(1)}%（${doneSegCount}/${plan.length} 段）${formatEtaSuffix(remSec, isAllDone)}`
               );
               lastProgressLogMs = Date.now();
+              monitor?.record(planPos, attempt, segT0, seg.frameCount, workerConcurrency);
               break;
             } catch (err) {
+              monitor?.record(planPos, attempt, segT0, seg.frameCount, workerConcurrency, err);
               activeFrames.delete(seg.id);
               fs.rmSync(stagedSegment, { force: true });
               if (isDeterministicCancelRenderError(err) || /dimensions mismatch|fps mismatch/i.test(String(err?.message || err || ''))) {
@@ -9582,6 +9605,7 @@ function runRenderSegments(compId, projectDir, flags) {
         }
       };
 
+      monitor?.phase('render');
       const workerTasks = [];
       for (let w = 0; w < par.workers; w++) {
         workerTasks.push(runWorker(w).catch((err) => { workerError ??= err; }));
@@ -9594,6 +9618,7 @@ function runRenderSegments(compId, projectDir, flags) {
       }
     }
 
+    monitor?.phase('stitch');
     console.log('【合成成片】全部分段就绪，正在拼接画面并合成音轨...');
     const segmentProbes = plan.map((seg) => {
       const probe = renderedProbes.get(seg.id) ?? probeSegmentMedia(ffprobe, seg.segFile, true);
@@ -9679,7 +9704,7 @@ function isManagedProjectChoicesTs(bytes) {
   }
 }
 
-function runRenderMaster(compId, projectDir, flags) {
+function runRenderMaster(compId, projectDir, flags, monitor = null) {
   if (flags.crf !== undefined) {
     console.error('[FAIL] Forbidden --crf flag: disables GPU hardware acceleration in Remotion H.264 render.');
     return 1;
@@ -9761,6 +9786,7 @@ function runRenderMaster(compId, projectDir, flags) {
     return 1;
   }
   const concurrency = String(masterPar.concurrency);
+  monitor?.plan(1, masterPar.concurrency, 1, 1);
   const glBackend = glChk.gl;
 
   const mutedMaster = parseBoolFlag(flags.muted) ?? Boolean(flags.muted);
@@ -9842,7 +9868,9 @@ function runRenderMaster(compId, projectDir, flags) {
     markMasterState('in_progress');
     try {
       try {
-        await runRemotionInheritAsync(localRemotionCli, spawnArgs, projectDir, hostTimeoutMs);
+        monitor?.phase('render');
+        await runRemotionInheritAsync(localRemotionCli, spawnArgs, projectDir, hostTimeoutMs, monitor);
+        monitor?.phase('verify');
       } finally {
         cleanup();
       }
@@ -10439,6 +10467,8 @@ function replayFeedback(projectDir, flags, savedChoices) {
 }
 
 function runFeedbackCommand(projectDir, flags) {
+  if (flags['import-review'] !== undefined) return runReview(projectDir, flags, true);
+  if (flags.video !== undefined) throw new Error('feedback --video 仅用于 --import-review');
   const savedChoices = loadProjectChoices(projectDir);
   if (flags.replay !== undefined) return replayFeedback(projectDir, flags, savedChoices);
 
@@ -17462,6 +17492,7 @@ const MAX_POS_BY_CMD = {
   deliverables: 1,
   'render-segments': flags.comp !== undefined ? 1 : 2,
   choice: 3,
+  review: 1,
   feedback: 1,
   'export-nle': flags.comp !== undefined ? 1 : 2,
   gate4: 2,
@@ -17494,6 +17525,53 @@ if (cmd !== 'gate4') {
   }
 }
 
+async function runWithDiagnostics(run) {
+  const invoke = (monitor) => run(pos[1], projectDir, flags, monitor);
+  if (flags.diagnostics === false || flags['dry-run']) return invoke(null);
+  if (flags.diagnostics === undefined && (!fs.existsSync(path.join(projectDir, 'package.json')) ||
+      !fs.existsSync(fileURLToPath(new URL('./render-diagnostics.mjs', import.meta.url))))) return invoke(null);
+  const { diagnose } = await import('./render-diagnostics.mjs');
+  return diagnose(projectDir, cmd, invoke, { onFailureOnly: flags.diagnostics === undefined });
+}
+
+async function runReview(projectDir, flags, importing = false) {
+  if (flags.help) {
+    console.log('review --project . [--video out/output.mp4] [--before old.mp4] [--variants a.mp4,b.mp4] [--report gate4.json] [--layout layout.json] [--out-dir out/review]');
+    console.log('feedback --import-review notes.json [--video out/output.mp4] [--dry-run]');
+    return 0;
+  }
+  if (pos.length !== 1) throw new Error('审片只接受命名参数');
+  for (const key of Object.keys(flags)) {
+    if (key.startsWith('__') || ['show-credit', 'dry-run'].includes(key)) continue;
+    if (importing && !['project', 'comp', 'entry', 'props', 'fps', 'video', 'import-review'].includes(key)) {
+      throw new Error('导入审片意见不能混用 --' + key);
+    }
+    const chk = validateNonEmptyStringFlag(flags, key);
+    if (!chk.ok) throw new Error(chk.error);
+  }
+  const { publishReview, importReview } = await import('./review-studio.mjs');
+  const saved = loadProjectChoices(projectDir);
+  const manifest = resolveRenderManifest(projectDir, flags.comp?.trim() || 'MainComposition', flags, { savedChoices: saved });
+  if (!manifest) throw new Error('缺少工程时间线');
+  const ctx = { projectDir, manifest, flags, sha256File, readMasterRenderState, isAssetContainedInProjectDir };
+  if (importing) {
+    const state = saved ?? { version: manifest.version, revision: 0, current: {}, history: [], feedbackLog: [] };
+    const result = importReview(ctx, state.feedbackLog || [], formatReviewTimecodeNode);
+    if (result.changed && !flags['dry-run']) {
+      state.feedbackLog = result.log;
+      state.updatedAtIso = new Date().toISOString();
+      saveProjectChoices(projectDir, state);
+    }
+    console.log(`REVIEW_IMPORT=${flags['dry-run'] ? 'dry-run' : 'ok'} changed=${result.changed} total=${result.log.length}`);
+  } else {
+    publishReview(ctx, {
+      ffmpeg: resolveFfmpegBin(projectDir, flags), ffprobe: resolveFfprobeBin(projectDir, flags), probeSegmentMedia, probeVideoVfrTimestamps,
+      existing: saved?.feedbackLog || [],
+    });
+  }
+  return 0;
+}
+
 if (flags['self-test'] || cmd === 'self-test') {
   exitWithChoiceDiagnostics(() => runSelfTest());
 } else if (cmd === 'gate1') {
@@ -17503,13 +17581,15 @@ if (flags['self-test'] || cmd === 'self-test') {
 } else if (cmd === 'preview') {
   exitWithChoiceDiagnostics(() => runPreview(pos[1], pos[2], projectDir, flags));
 } else if (cmd === 'render') {
-  exitWithChoiceDiagnostics(() => runRenderMaster(pos[1], projectDir, flags));
+  exitWithChoiceDiagnostics(() => runWithDiagnostics(runRenderMaster));
 } else if (cmd === 'deliverables') {
   exitWithChoiceDiagnostics(() => runDeliverables(projectDir, flags));
 } else if (cmd === 'render-segments') {
-  exitWithChoiceDiagnostics(() => runRenderSegments(pos[1], projectDir, flags));
+  exitWithChoiceDiagnostics(() => runWithDiagnostics(runRenderSegments));
 } else if (cmd === 'choice') {
   exitWithChoiceDiagnostics(() => runChoiceCommand(pos[1], pos[2], projectDir, flags));
+} else if (cmd === 'review') {
+  exitWithChoiceDiagnostics(() => runReview(projectDir, flags));
 } else if (cmd === 'feedback') {
   exitWithChoiceDiagnostics(() => runFeedbackCommand(projectDir, flags));
 } else if (cmd === 'export-nle') {
@@ -17518,6 +17598,9 @@ if (flags['self-test'] || cmd === 'self-test') {
   exitWithChoiceDiagnostics(() => runGate4(pos[1], projectDir, flags));
 } else {
   console.log(`纯码影业自动化质检与统一调度脚本 (v${resolveRuntimePluginVersion()})`);
+  console.log('  render / render-segments --diagnostics  输出脱敏资源、首错、每次尝试和并发建议到 out/diagnostics/');
+  console.log('  review          [--video out/output.mp4] [--before old.mp4] [--variants a.mp4,b.mp4] [--report gate4.json] [--layout layout.json]');
+  console.log('  feedback        --import-review <notes.json> [--video out/output.mp4] [--dry-run]');
   console.log('  gate1           [--project <dir>] [--src <relDir>] [--no-tsc] [--strict-angle] [--allow-system-font-fallback]');
   console.log('  manifest        [<CompId>] [--project <dir>] [--props <jsonOrFile>] [--show-credit <true|false>] [--out <file.json>]');
   console.log('  choice          <show|apply|rollback> [B+C|act-2=D|json] [--scene <id>] [--note <text>] [--project <dir>]');

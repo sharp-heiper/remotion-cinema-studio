@@ -1126,6 +1126,7 @@ function scanRefs(root, packed) {
     'scripts/qa-gate-runner.mjs', 'scripts/qa-stills-template.mjs',
     'scripts/project-pack.mjs', 'scripts/render-variants.mjs', 'scripts/jianying-pack.mjs',
     'scripts/cinema-voice.mjs',
+    'scripts/review-studio.mjs', 'scripts/layout-audit.mjs', 'scripts/render-diagnostics.mjs',
   ]);
   // v3.29.1 脚手架有两份工具内含固定的路径示例。只有原版完整文件可以豁免。
   const legacyExamples = new Map([

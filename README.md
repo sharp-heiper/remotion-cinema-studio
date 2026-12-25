@@ -1,14 +1,15 @@
-# 纯码影业（remotion-cinema-studio）v3.29.2
+# 纯码影业（remotion-cinema-studio）v3.30.0
 
 纯代码 Remotion 程序化视频创作、WebGL2 / Three.js 视听引擎与自动化工程质检插件。
 
-## v3.29.2 更新说明
+## v3.30.0 更新说明
 
-- 工程内的 `src/` 和 `public/` 联接文件会参与分段视频与静帧的缓存校验。遇到断链、循环或越界联接时，请将所需素材复制到工程内再重试。
-- 预览、成片、分段和回放只写入 `.mp4`。渲染清单和 Gate 4 报告使用独立的 `.json` 文件，避免覆盖封面、版本计划、工程配置或输入参数。
-- `deliverables` 导出的清单保留 `propsHash`，省略 `effectiveProps`。本地渲染清单会遮盖常见路径和敏感参数。需要复现时请在本地保留原始参数文件。
-- 工程打包补查随包工具、带标签的模板字符串、JSON 注释和重复键，以及紧邻网址的本机路径。验包会核对清单状态与扣留统计。
-- 已有工程请先备份自定义修改，再从新建工程同步 `scripts/` 中的质检、静帧和打包脚本。更新后请重新生成交付清单。
+- **离线审片工作台**　在工程里运行 `pnpm review`，打开输出的 `index.html` 即可逐帧定位、切换镜头、左右或滑动对比、点选画面并导出批注。意见可导回工程，继续按场景回放。
+- **字幕与标题防遮挡**　`pnpm qa:layout` 在实际渲染帧上检查文字重叠、裁切、平台预留区、对比度和阅读速度，输出带框 PNG 和调整建议。可用 `--layout-strict` 阻断问题样片。
+- **已有工程升级**　从插件目录运行 `node skills/remotion-cinema-pipeline/scripts/upgrade-project.mjs --project ./my-video --dry-run` 查看变更。支持原版对照、三方合并、备份、自检和按 ID 回滚。
+- **渲染诊断**　`pnpm render:diagnose` 或 `pnpm render:fast:diagnose` 记录资源采样、首次故障和重试耗时。诊断建议不会自动修改工程参数。
+
+参见[操作示例与检查边界](./skills/remotion-cinema-pipeline/references/production-workflows.md)。升级后请重新渲染母版和质检报告，保证审片批注对应同一版画面。
 
 ## 核心能力与工程架构
 

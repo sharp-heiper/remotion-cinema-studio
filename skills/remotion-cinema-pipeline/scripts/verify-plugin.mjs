@@ -2634,7 +2634,18 @@ function runWorkflowToolsRegression() {
   console.log('WORKFLOW_TOOLS_REGRESSION_STATUS=passed');
 }
 
+function runStudioRegression() {
+  const args = [path.join(SCRIPT_DIR, 'verify-studio.mjs')];
+  if (releaseMode) {
+    const browser = resolveSystemBrowser();
+    assert.ok(browser?.executable, '发布前须使用本机 Chrome 或 Edge 运行离线审片回归');
+    args.push(typeRoot, browser.executable);
+  }
+  execFileSync(process.execPath, args, { stdio: 'inherit', timeout: 900000 });
+}
+
 if (verificationMode === 'workflow') {
+  runStudioRegression();
   runWorkflowToolsRegression();
   console.log('PLUGIN_RELEASE_VERIFICATION_STATUS=unverified');
   await Promise.all([process.stdout, process.stderr].map((stream) =>
@@ -3218,6 +3229,7 @@ console.log(
 );
 
 // 4. Built-in script self-tests & Gate 1 audit
+runStudioRegression();
 if (releaseMode) {
   runWorkflowToolsRegression();
 } else {

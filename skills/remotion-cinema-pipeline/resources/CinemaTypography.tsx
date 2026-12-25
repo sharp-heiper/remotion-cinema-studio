@@ -256,6 +256,7 @@ export const CinemaTitle: React.FC<CinemaTitleProps> = ({
       }}
     >
       <div
+        data-cinema-role="title"
         style={{
           opacity: op,
           textAlign,
@@ -453,6 +454,9 @@ export const CinemaSubtitles: React.FC<CinemaSubtitlesProps> = ({
         }}
       >
         <div
+          data-cinema-role="subtitle"
+          data-cinema-start={active.startSec}
+          data-cinema-end={active.endSec}
           style={{
             fontFamily: resolvedFont,
             fontSize: Math.round(34 * resScale),
@@ -499,6 +503,9 @@ export const CinemaSubtitles: React.FC<CinemaSubtitlesProps> = ({
         </div>
         {active.secondaryText && (
           <div
+            data-cinema-role="secondary"
+            data-cinema-start={active.startSec}
+            data-cinema-end={active.endSec}
             style={{
               fontFamily: secondaryFontFamily,
               fontSize: Math.round(21 * resScale),

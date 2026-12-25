@@ -1,5 +1,5 @@
 /**
- * 纯码影业 · 多节点关键帧 + Gate 0 多套(4-6+)流派样片多行宫格比选 + 运动轨迹拼图 + 局部 2× 放大 + 镜头交接审片 + 可追溯增量缓存与同页帧序质检脚本（v3.29.2）
+ * 纯码影业 · 多节点关键帧 + Gate 0 多套(4-6+)流派样片多行宫格比选 + 运动轨迹拼图 + 局部 2× 放大 + 镜头交接审片 + 可追溯增量缓存与同页帧序质检脚本（v3.30.0）
  * 零外部 npm 依赖，跨 Windows / macOS / Linux 通用：
  * - A/B/C 并排对比图、运动序列拼图、镜头交接叠加对照图、安全区参考线、死帧与暗底局部死白筛查均由 Node.js 原生 node:zlib 纯内存完成；
  * - 支持 `--frames <12.5,01:20,f360>` 免改代码快捷抓帧与 `--grid-out <sheet.png>` 一键拼宫格，支持 `--transition-mids` 抽检转场中点防意外死黑/过曝；
@@ -23,7 +23,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
-const STILLS_PLUGIN_FALLBACK_VERSION = '3.29.2';
+const STILLS_PLUGIN_FALLBACK_VERSION = '3.30.0';
 function resolveRuntimePluginVersion() {
   try {
     const dir = path.dirname(fileURLToPath(import.meta.url));
@@ -42,9 +42,10 @@ function resolveRuntimePluginVersion() {
   return STILLS_PLUGIN_FALLBACK_VERSION;
 }
 
-const QA_BOOLEAN_FLAGS = new Set(['self-test', 'check-env', 'help', 'stamp-hud', 'safe-zone', 'transition-mids', 'show-credit']);
+const QA_BOOLEAN_FLAGS = new Set(['self-test', 'check-env', 'help', 'stamp-hud', 'safe-zone', 'transition-mids', 'show-credit', 'layout-audit', 'layout-strict']);
 const QA_KNOWN_FLAGS = new Set([
   ...QA_BOOLEAN_FLAGS,
+  'platform', 'max-cps',
   'project', 'entry', 'out-dir', 'comp', 'props', 'frames', 'grid-out',
   'only-range', 'cut-pairs', 'check-order', 'gl', 'browser-executable', 'chrome-mode',
 ]);
@@ -4207,6 +4208,7 @@ if (
 }
 
 if (CLI_FLAGS.help === true) {
+  console.log('排版检查可加 --layout-audit [--layout-strict] [--platform auto|generic|short-video|douyin|reels|shorts|none] [--max-cps N]');
   console.log(
     '用法: node qa-stills-template.mjs [--project <dir>] [--entry <file>] [--out-dir <dir>] [--comp MainComposition] [--props <jsonOrFile>] [--frames <sec|MM:SS|fFrame,...>] [--grid-out <sheet.png>] [--only-range <startSec-endSec>] [--cut-pairs [auto|sec1,sec2,...]] [--transition-mids] [--check-order <warm,target>] [--gl <angle|egl|swiftshader|swangle|vulkan|auto>] [--stamp-hud] [--safe-zone] [--show-credit [bool]] [--self-test]'
   );
@@ -4308,6 +4310,7 @@ async function renderFramesInSinglePersistentPage({
   chromiumOptions,
   puppeteerInstance,
   onBrowserLog,
+  inspectFrame,
 }) {
   try {
     const rendererPkgJson = resolveRemotionPkgPath('@remotion/renderer/package.json');
@@ -4438,18 +4441,26 @@ async function renderFramesInSinglePersistentPage({
           logLevel: 'info',
           attempt: i,
         });
-        await takeFrame({
+        const capture = (output) => takeFrame({
           freePage: page,
           height: composition.height,
           width: composition.width,
           imageFormat: 'png',
           scale: 1,
-          output: outPaths[i],
+          output,
           jpegQuality: 80,
           wantsBuffer: false,
           timeoutInMilliseconds: timeoutMs,
           remotionSharedMemory: null,
         });
+        await capture(outPaths[i]);
+        if (inspectFrame) {
+          const evaluate = async (pageFunction, ...args) => {
+            const result = await puppeteerEvaluateWithCatch({ pageFunction, args, frame: null, page, timeoutInMilliseconds: timeoutMs });
+            return result.value;
+          };
+          await inspectFrame({ frame: frames[i], file: outPaths[i], capture, evaluate });
+        }
       }
     } finally {
       if (page) await page.close();
@@ -4457,6 +4468,7 @@ async function renderFramesInSinglePersistentPage({
     }
     return { usedFallback: false };
   } catch (err) {
+    if (inspectFrame) throw new Error('排版检查未完成，无法从独立截图恢复 DOM 测量。' + (err?.message || err));
     console.warn(
       `[WARN] Single-persistent-page Remotion internals unavailable (${err?.message || err}); falling back to public renderStill() API.`
     );
@@ -4501,6 +4513,8 @@ let cacheManifestPath = null;
 let tmpWorkDir = null;
 let nextCache = null;
 let reportWrittenForFailure = false;
+let layoutAudit = null;
+let layoutResult = null;
 
 function toSafeStillsReportPath(targetPath, projectDir) {
   if (typeof targetPath !== 'string' || !targetPath.trim()) return targetPath;
@@ -4604,6 +4618,7 @@ function writeQaStillsReportFile(overallStatus, overallPass, errorMessage = null
     orderChecks: reportOrderChecks,
     compareGroups: reportCompareGroups,
     motionChecks: reportMotionChecks,
+    ...(layoutResult && { layout: layoutResult }),
     ...(safeGridMeta ? { gridOutput: safeGridMeta } : {}),
     auditedAtIso: new Date().toISOString(),
   };
@@ -4620,6 +4635,15 @@ try {
   if (CLI_INVALID_BOOL_FLAGS.length > 0) {
     const firstBad = CLI_INVALID_BOOL_FLAGS[0];
     throw new Error(`Invalid boolean value '${firstBad.rawValue}' for ${firstBad.flag} (expected true|false|1|0|yes|no|on|off)`);
+  }
+  if (CLI_FLAGS['layout-audit'] || CLI_FLAGS['layout-strict']) {
+    const { prepareLayout } = await import('./layout-audit.mjs');
+    const layoutFile = path.join(OUT_DIR, 'layout_report.json');
+    const guard = (target) => assertSafeStillsOutputPath(PROJECT_DIR, target, 'layout');
+    guard(layoutFile);
+    layoutAudit = prepareLayout({ flags: CLI_FLAGS, layoutFile, guard });
+  } else if (CLI_FLAGS.platform !== undefined || CLI_FLAGS['max-cps'] !== undefined) {
+    throw new Error('--platform 和 --max-cps 需要 --layout-audit 或 --layout-strict');
   }
   for (const reqStrFlag of ['project', 'comp', 'entry', 'props']) {
     if (Object.prototype.hasOwnProperty.call(CLI_FLAGS, reqStrFlag)) {
@@ -4685,6 +4709,7 @@ try {
   tmpWorkDir = fs.mkdtempSync(path.join(OUT_DIR, '.qa_stills_tmp_'));
 
   const entryPoint = path.resolve(PROJECT_DIR, ENTRY_REL);
+  layoutAudit?.load(PROJECT_DIR, COMP_ID, ENTRY_REL, tmpWorkDir);
   // 先检查循环或越界联接，避免打包器提前跟随。
   mediaAssetHash = computeDirHash(path.join(PROJECT_DIR, 'public'));
   sourceCodeHash = computeSourceCodeHashForStills(PROJECT_DIR, ENTRY_REL, entryPoint);
@@ -4794,6 +4819,7 @@ try {
     outDir: OUT_DIR, activeTargets, strips: STRIPS, uniqueCuts, compareGroups: COMPARE_GROUPS,
     globalSafeZone: GLOBAL_SAFE_ZONE, qaReportPath, cacheManifestPath,
   });
+  if (layoutAudit) reservedOutputs.push({ path: layoutAudit.file, kind: 'layout', label: 'layout_report.json' });
   for (const output of reservedOutputs) assertSafeStillsOutputPath(PROJECT_DIR, output.path, output.kind);
   if (gridOutputMeta) {
     const gridCollision = detectGridOutputCollision({
@@ -5558,6 +5584,19 @@ try {
     }
   }
 
+  if (layoutAudit) {
+    const errors = [];
+    const frames = activeTargets.filter((item) => item.inputProps == null)
+      .map((item) => adaptAndClampTargetFrame(item, baseComp.durationInFrames).frame);
+    layoutResult = await layoutAudit.inspect({
+      composition: baseComp, inputProps: CLI_INPUT_PROPS, serveUrl, chromiumOptions, puppeteerInstance: sharedBrowser,
+      onBrowserLog: makeBrowserLogCollector('layout', errors),
+    }, frames, {
+      renderFramesInSinglePersistentPage, decodePngRgb, encodePngRgb, drawRectStrokeRgb, blendRect, drawBadge,
+      computeFileSha256, recordVerifiedOutput, errors,
+    });
+    if (!layoutResult.pass) throw new Error('Gate 2 排版检查未通过，请检查 layout_report.json 及标注图');
+  }
   const totalCheckedItems = computeCheckedItemsCount({
     targets: reportTargets,
     strips: reportStrips,
@@ -5566,7 +5605,7 @@ try {
     compareGroups: reportCompareGroups,
     motionChecks: reportMotionChecks,
   });
-  if (totalCheckedItems === 0) {
+  if (totalCheckedItems === 0 && !layoutResult?.frames) {
     throw new Error('Gate 2 阻断：本轮未检查任何审片项（targets/strips/cutPairs/orderChecks/compareGroups/motionChecks 均为空），拒绝输出 pass:true');
   }
 

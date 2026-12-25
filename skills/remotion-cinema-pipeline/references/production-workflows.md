@@ -85,8 +85,61 @@ npm run voice:bailian -- batch --region cn-beijing --workspace ws-example --plan
 - **`batch` 计划 JSON 格式（v1）**：包含 `version: 1`、`chapters`（每项含 `id`、`text`、`role`，可选 `language` 与单句表演提示 `instruction`（仅控制语气/节奏/停连，不读出也不写入字幕））、`roles`（每个角色含 `{ "voiceId": "...", "model": "...", "authorized": true, "roleName": "主讲人", "memberId": "zhangsan", "memberName": "张三", "sampleSha256": "..." }`）及可选 `pronunciation`（`[{ "term": "AI", "reading": "人工智能" }]`，只影响送去合成的读音，不改原始文本与字幕）。
 - **接入成片与母带验收**：生成的 24 kHz WAV 可直接用于 Remotion `<Audio>` 或通过 `skills/cinema-foley-audio-mastering/scripts/audio-mastering-template.py` 升采样至 48 kHz 与配乐、拟音混音并执行 Gate 3 / Gate 4 真峰值门禁验收。
 
-## 5. 验收这组工具
+## 5. 预演、升级与回滚
+
+在插件根目录执行下列命令，把 `./my-video` 换成已有工程。预演不会向目标工程写入文件。可加 `--json` 查看文件分类、摘要、待补命令与依赖冲突。预演时加 `--diff` 用 Git 展开文本差异，可能包含自定义源码，仅在本地查看。
+
+```sh
+node skills/remotion-cinema-pipeline/scripts/upgrade-project.mjs --project ./my-video --dry-run
+node skills/remotion-cinema-pipeline/scripts/upgrade-project.mjs --project ./my-video --apply
+```
+
+- 升级器认识 v3.29.2 的原版工具和引擎，以及本版新建工程中 `package.json` 的 `cinemaScaffold` 记录。只更新受管工具、引擎和所需的脚本入口。创作入口、时间线、素材、自定义组件、依赖和锁文件保持原样。旧版若缺少必需工具、核心依赖版本无法确定或同名命令已被占用，会列出冲突。
+- 本地编辑与新版修改同时存在时，可加 `--base-dir ./old-clean` 提供使用原版插件生成的干净工程。只接受与内置旧版摘要一致的祖先，使用 Git 对文本三方合并。冲突先在自己的副本中处理，再预演。不要用初始化工具强制覆盖现有工程。
+- `--apply` 把变更前内容保存到 `out/.cinema-upgrades/<ID>/`，输出 `BACKUP_ID`。完成后校验内容、版本和脚本语法，自检失败自动还原本轮写入。仍应运行自己的类型检查、样片渲染和交付检查。请在清理 `out/` 之前保管备份，避免公开其中的自定义源码。
+- 回滚用 `node skills/remotion-cinema-pipeline/scripts/upgrade-project.mjs --project ./my-video --rollback <ID> --dry-run`，把 `<ID>` 替换为上一条命令的备份 ID。检查通过后去掉 `--dry-run` 执行。备份损坏或目标文件有新改动时会停止。
+
+## 6. 排版与平台预留区
+
+在生成的工程目录中运行。首次可用 `pnpm qa:layout`，也可指定疑似遮挡的帧和阅读速度上限。
+
+```sh
+node scripts/qa-stills-template.mjs --project . --layout-audit
+node scripts/qa-stills-template.mjs --project . --layout-strict --platform short-video --frames f60,3.2 --max-cps 12
+```
+
+- 默认对基础合成的目标帧、场景和字幕中点去重抽检。传入 `--frames` 时只查指定帧。`qa_stills/layout_report.json` 记录测量框、问题帧、建议与标注图相对路径。黄框外为预留区，红框需要复核，绿色表示本次抽样未触发规则。预留区按左、上、右、下占画面的比例计算。
+- `auto` 横屏使用 `generic` 四边 5%，竖屏使用 `short-video` 的 6%、9%、16%、21%。可选 `douyin`、`reels`、`shorts` 近似遮罩或 `none`。平台界面随设备和版本变化，最终请用实际投放界面复核。
+- 内置标题与双语字幕自动标记。自定义组件可加 `data-cinema-role="title"`、`"subtitle"`、`"secondary"` 或 `"subject"`，字幕同时写入秒数 `data-cinema-start` 与 `data-cinema-end`。自动检测其他可见 DOM 文字，装饰元素可用 `data-cinema-ignore` 排除。画布、视频内嵌字和未标记主体仍需目检。
+- 同一帧隐藏字形后采背景，按文字行对比度下四分位数低于 3、重叠超过较小行框 12% 等规则给出建议。默认中日韩文字每秒 12 个非空白字符，其他文字 20 个。阴影、描边和动画会影响读数。`--layout-audit` 供复核，`--layout-strict` 在发现提示或整批无可测文字时返回非零。采样失败会阻断两种模式。
+
+## 7. 离线审片与批注回流
+
+在工程目录内执行，母版默认为 `out/output.mp4`。单片审阅可运行 `pnpm review`。有修改前版本和候选片时，按需提供下列参数。所有对比片都要与当前合成的尺寸、帧率和帧数一致。
+
+```sh
+node scripts/qa-gate-runner.mjs gate4 out/output.mp4 --project . --from-manifest MainComposition --report out/gate4.json
+node scripts/review-studio.mjs --project . --before out/before.mp4 --variants out/a.mp4,out/b.mp4
+node scripts/qa-gate-runner.mjs feedback --project . --import-review notes.json --dry-run
+node scripts/qa-gate-runner.mjs feedback --project . --import-review notes.json
+node scripts/qa-gate-runner.mjs feedback --project . --replay 1 --dry-run
+```
+
+1. 按输出的 `REVIEW_STUDIO` 路径双击 `index.html`。第一次默认写入 `out/review/`，再次生成会使用新目录。`--out-dir` 指定工程 `out/` 下尚不存在的目录。可选 `--video`、`--report`、`--layout` 均相对工程根目录。默认读取 `out/gate4.json` 和 `qa_stills/layout_report.json`，已有报告若对应其他素材或工程，先重做检查。无母版记录时，页面会提示来源未核实。
+2. 空格播放或暂停，方向键逐帧，点击场景缩略图或拖动时间轴跳转。选择修改前或候选片，切换左右并排或滑动对比。只在当前版点选位置，参考片静音。意见可标记为待修改、已修改或已确认。质检摘要中的排版提示可跳转到问题帧并打开标注图，生成审片包时请保留报告同目录下的原图。
+3. 浏览器本地保存受隐私设置影响。交接前导出 JSON，导入命令中的 `notes.json` 替换成实际下载文件。网页、视频、缩略图和已有批注会一并交付，分享前确认内容可以公开。选择浏览器支持的编码，建议 H.264 MP4。
+4. 导入使用与审片相同的 `--video`、`--comp`、`--entry` 和 `--props`。先校验整批和视频摘要，再从当前工程重算场景与回放区间，写入 `project_choices.json` 的 `feedbackLog`。重复导入相同意见不增行。过期或相互冲突的编辑会停止，避免改错版本。
+
+## 8. 渲染故障诊断
+
+工程内的整片 `render` 和分段 `render-segments` 失败或重试后自动记录诊断。需要保留正常渲染的采样、持续采集可用显存时加 `--diagnostics`，或执行 `pnpm render:diagnose`、`pnpm render:fast:diagnose`。`--diagnostics false` 可显式关闭。预演不生成诊断文件。
+
+`finalFailure` 记录未能恢复的故障，成功时为空。`phases` 给出各阶段的墙钟时间，`performance` 汇总资源峰值、失败尝试累计耗时和单帧耗时最高的成功分段。多路并行时不同分段的耗时可能重叠。
+
+`out/diagnostics/` 中每次调用单独保存 JSON。先看 `status` 和 `firstFailure`，即使重试成功也可查首错。再核对 `attempts` 的分段序号、耗时、重试及并发，与 `samples` 的 CPU、可用内存、磁盘和显存对照。显存依赖本机受支持的 NVIDIA 工具，未取到时为 `null`。采样反映整机负载，无法覆盖所有瞬时峰值。报告仅留分类、允许的错误码与数字，详细堆栈在本机终端。并发建议需按实际素材复测。
+
+## 9. 验收这组工具
 
 1. **生产工具离线工作流回归**：在插件根目录运行 `node skills/remotion-cinema-pipeline/scripts/verify-plugin.mjs --mode workflow`（需本机 `ffmpeg` 与 `ffprobe`），会以剥离真实云密钥的环境变量通过模拟传输执行 `cinema-voice.mjs --self-test`（不联网、不消耗配音额度），并验证 `project-pack`、`render-variants`（真实 manifest `--dry-run` + 多版本复用/故障隔离闭环）与 `jianying-pack`；看到 `CINEMA_VOICE_SELFTEST_OK=1` 与 `WORKFLOW_TOOLS_REGRESSION_OK=1` 即通过。
 2. **真实云端联调（按需手工）**：模拟测试不能替代百炼真实服务联调；如启用百炼配音，请先取得本人授权后运行一句 `preview` 实听确认，再批量合成。
-3. **完整发布验证**：另按 [README 的验证顺序](../../../README.md#验证顺序) 运行 `--mode release --type-root <remotion-project-dir>`，一并覆盖 TypeScript 严格编译、Chromium WebGL2 实际渲染及端到端媒体交付回归。
+3. **完整发布验证**　按 [README 的验证顺序](../../../README.md#验证顺序) 运行 `--mode release --type-root <remotion-project-dir>`，覆盖 TypeScript 严格编译、Chromium WebGL2 实际渲染、工程升级回滚、排版反例、离线浏览器审片、批注回流、故障重试与端到端媒体交付。务必核对退出码和最终发布验证状态。
