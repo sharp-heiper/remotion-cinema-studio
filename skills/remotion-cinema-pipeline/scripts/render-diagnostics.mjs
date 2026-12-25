@@ -21,12 +21,22 @@ const faults = [
 ];
 const limits = { memory: 1, gpu: 1, browser: 1, timeout: 1 };
 
+function diagnosticLine(line) {
+  // 目录名也可能含 webgl、timeout 或错误码。识别故障前去掉引号内的路径、URL 和堆栈文件名。
+  return line
+    .replace(/"[^"\r\n]*"|'[^'\r\n]*'|`[^`\r\n]*`/g, (part) => {
+      const value = part.slice(1, -1);
+      return /^(?:[a-z]:[\\/]|[\\/]|\.{1,2}[\\/]|(?:file|https?):\/\/)|^[^\s:/\\]+[\\/].*\.\w+$/i.test(value) ? ' ' : part;
+    })
+    .replace(/(?:^|[\s(=])(?:(?:file|https?):\/\/|[a-z]:[\\/]|\\\\|\.{0,2}\/)[^\s)"'`]+/gi, ' ');
+}
+
 export function classifyFailure(error) {
   const text = String(error?.message ?? error);
   // 先按原始日志顺序定位首个可识别错误。后续堆栈、清理和退出日志仅作旁证。
   const evidence = new Map();
   const codes = new Set();
-  const lines = text.split(/\r?\n/);
+  const lines = text.split(/\r?\n/).map(diagnosticLine);
   for (const line of lines) {
     const match = faults.find(([, rx]) => rx.test(line));
     if (match) evidence.set(match[0], match[2]);
@@ -35,8 +45,9 @@ export function classifyFailure(error) {
   const [category, advice] = evidence.entries().next().value ??
     ['unknown', '查看本地终端的首次错误，以单路并发单独复现。'];
   const code = codes.values().next().value;
-  const exit = text.match(/(?:exit(?:ed with)?(?: code)?[=: ]+)(-?\d{1,3})\b/i)?.[1];
-  const signal = text.match(/\b(?:SIGABRT|SIGKILL|SIGTERM|SIGSEGV|SIGINT|SIGBUS)\b/)?.[0];
+  const diagnostic = lines.join('\n');
+  const exit = diagnostic.match(/(?:exit(?:ed with)?(?: code)?[=: ]+)(-?\d{1,3})\b/i)?.[1];
+  const signal = diagnostic.match(/\b(?:SIGABRT|SIGKILL|SIGTERM|SIGSEGV|SIGINT|SIGBUS)\b/)?.[0];
   const signature = crypto.createHash('sha256').update(text).digest('hex');
   return { category, ...(code && { code }), ...(exit && { exitCode: Number(exit) }), ...(signal && { signal }),
     evidence: Array.from(evidence.keys()), codes: Array.from(codes), lines: lines.length, signature, advice };
@@ -116,8 +127,11 @@ export async function diagnose(projectDir, command, run, { onFailureOnly = false
   };
   let phase = 'preflight', since = started;
   let latest = null;
+  // 多段同时报出相同错误时，文案摘要无法区分最终抛出的是哪一次尝试。
+  const attemptFailures = new WeakMap();
   const fail = (error, segment = null, attempt = null) => {
     const detail = { ...classifyFailure(error), phase, elapsedMs: Date.now() - started, segment, attempt };
+    if (attempt !== null && error && typeof error === 'object') attemptFailures.set(error, detail);
     report.firstFailure ??= detail;
     latest = detail;
     return detail;
@@ -155,8 +169,7 @@ export async function diagnose(projectDir, command, run, { onFailureOnly = false
     else report.finalFailure = latest ?? fail('unspecified');
     return result;
   } catch (err) {
-    const { signature } = classifyFailure(err);
-    report.finalFailure = attempts.find((a) => a.failure?.signature === signature)?.failure ?? fail(err);
+    report.finalFailure = attemptFailures.get(err) ?? fail(err);
     throw err;
   } finally {
     console.error = originalError;

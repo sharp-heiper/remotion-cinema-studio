@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-纯码影业 · 通用微米星尘雕塑离线烘焙与「零残影闭合双壳 3D 重构」工具（v3.30.0）
+纯码影业 · 通用微米星尘雕塑离线烘焙与「零残影闭合双壳 3D 重构」工具（v3.30.1）
 输出标准 8-float 小端二进制 .bin（适配 StardustSculptureCanvas.tsx）：
   [x, y, z, size, brightness, edgeWeight, seed, wispMask]
 

@@ -94,6 +94,10 @@ function testUpgrade() {
   const conflicts = [
     originalPkg.replace(value.dependencies.react, '^17.0.0'),
     originalPkg.replace('"scripts": {', '"scripts": {"review":"custom",'),
+    originalPkg.replace('"remotion": "^4.0.551"', '"remotion": "4.0.552"')
+      .replace('"@remotion/cli": "^4.0.551"', '"@remotion/cli": "4.0.551"'),
+    originalPkg.replace('"react": "^19.3.1"', '"react": "~19.4.0"')
+      .replace('"react-dom": "^19.3.1"', '"react-dom": "19.3.1"'),
   ];
   for (const raw of conflicts) {
     write(workingPkg, raw);
@@ -103,6 +107,12 @@ function testUpgrade() {
   write(workingPkg, originalPkg.replace('"scripts": {', '"scripts": {}, "scripts": {'));
   run(['--apply'], 1);
   write(workingPkg, originalPkg);
+  const typography = path.join(work, 'src/engine/CinemaTypography.tsx');
+  const typographyBefore = fs.readFileSync(typography);
+  fs.unlinkSync(typography);
+  assert.ok(plan(['--apply'], 2).issues.some((line) => line.includes('CinemaTypography.tsx')));
+  assert.ok(!fs.existsSync(path.join(work, 'out')));
+  fs.writeFileSync(typography, typographyBefore);
   run(['--rollback', '../outside'], 1);
   run(['--apply', '--dry-run'], 1);
   const nextScript = path.join(work, 'scripts/layout-audit.mjs');
@@ -151,6 +161,21 @@ function testUpgrade() {
   assert.equal(hash(custom), before[path.join('src', 'MainComposition.tsx')]);
   assert.equal(read(voice), valid);
   assert.equal(plan(['--apply']).status, 'unchanged');
+  const installedPkg = read(workingPkg);
+  const extra = '"extension" : {"uid":9007199254740993,"label":"\\u0061"}';
+  const extraFile = '"custom/my-script.mjs" : "local"';
+  const knownHash = updated.cinemaScaffold.managed['scripts/review-studio.mjs'];
+  const extended = '\uFEFF' + installedPkg.replace('"cinemaScaffold": {', '"cinemaScaffold": {' + extra + ',')
+    .replace('"managed": {', '"managed": {' + extraFile + ',').replace(knownHash, 'a'.repeat(64));
+  write(workingPkg, extended);
+  const metaPlan = plan(['--apply']);
+  assert.equal(metaPlan.status, 'applied');
+  assert.equal(metaPlan.count, 1);
+  assert.equal(read(workingPkg), extended.replace('a'.repeat(64), knownHash));
+  assert.equal(plan(['--apply']).status, 'unchanged');
+  assert.equal(plan(['--rollback', metaPlan.backupId]).status, 'rolled-back');
+  assert.equal(read(workingPkg), extended);
+  write(workingPkg, installedPkg);
   const rollback = ['--rollback', applied.backupId];
   const installed = snap(work);
   assert.equal(plan([...rollback, '--dry-run']).status, 'dry-run');
@@ -169,6 +194,56 @@ function testUpgrade() {
   assert.deepEqual(snap(work), withLocal);
   run(rollback, 1);
   console.log('STUDIO_UPGRADE_OK=1');
+}
+
+function testPublishedUpgrade() {
+  const original = path.join(root, 'published');
+  const work = path.join(root, 'published-local');
+  const previous = json(path.join(here, 'scaffold-v3.30.0.json'));
+  cmd([script('init-project'), original, '--engines', 'minimal', '--fonts', 'none']);
+  const manifest = path.join(original, 'package.json');
+  const pkg = json(manifest);
+  const selected = 'scripts/qa-stills-template.mjs';
+  const stills = path.join(original, selected);
+  // 用真实的旧版字节校验版本迁移。其余受管脚本保持新版，覆盖部分同步的工程。
+  write(stills, read(stills).replaceAll(version, previous.version));
+  assert.equal(hash(stills), previous.managed[selected]);
+  pkg.cinemaScaffold.version = previous.version;
+  pkg.cinemaScaffold.managed[selected] = previous.managed[selected];
+  pkg.cinemaScaffold.extension = { keep: true };
+  write(manifest, JSON.stringify(pkg, null, 2) + '\n');
+  fs.cpSync(original, work, { recursive: true });
+  const run = (args, code = 0) => JSON.parse(cmd([script('upgrade-project'), '--project', work, '--json', ...args], code));
+  const initial = snap(work);
+  const preview = run(['--dry-run']);
+  assert.equal(preview.from, previous.version);
+  assert.equal(preview.to, version);
+  assert.equal(preview.count, 2);
+  assert.equal(preview.files.find((f) => f.file === selected).action, 'update');
+  assert.deepEqual(snap(work), initial);
+  const local = path.join(work, selected);
+  const custom = '\n// 本地审片配置\n';
+  fs.appendFileSync(local, custom);
+  const currentPkg = path.join(work, 'package.json');
+  pkg.cinemaScaffold.managed[selected] = hash(local);
+  write(currentPkg, JSON.stringify(pkg, null, 2) + '\n');
+  const modified = snap(work);
+  assert.equal(run(['--apply'], 2).status, 'blocked');
+  assert.deepEqual(snap(work), modified, '自报摘要不能授权覆盖本地改动');
+  const applied = run(['--apply', '--base-dir', original]);
+  assert.equal(applied.files.find((f) => f.file === selected).action, 'merge');
+  assert.equal(read(local), read(path.join(here, path.basename(selected))) + custom);
+  assert.equal(json(currentPkg).cinemaScaffold.version, version);
+  assert.equal(json(currentPkg).cinemaScaffold.extension.keep, true);
+  assert.equal(run(['--apply']).status, 'unchanged');
+  assert.equal(run(['--rollback', applied.backupId]).status, 'rolled-back');
+  assert.deepEqual(snap(work), modified);
+  pkg.cinemaScaffold.version = '999.0.0';
+  write(currentPkg, JSON.stringify(pkg));
+  const future = snap(work);
+  cmd([script('upgrade-project'), '--project', work, '--apply'], 1);
+  assert.deepEqual(snap(work), future, '未知版本不能被降级');
+  console.log('STUDIO_PUBLISHED_UPGRADE_OK=1');
 }
 
 function testLayout() {
@@ -199,6 +274,20 @@ async function testDiagnostics() {
     port: 'EADDRINUSE', gpu: 'WebGL context lost', browser: 'Target closed', memory: 'ENOMEM', disk: 'ENOSPC',
     asset: '404 missing asset', timeout: 'timed out', media: 'ffmpeg failed', permission: 'EPERM', unknown: 'unspecified',
   })) assert.equal(classifyFailure(message).category, kind);
+  for (const file of [
+    'C:\\temp\\rc_order_webgl_demo\\tone.wav', '/tmp/audio using webgl render/tone.wav',
+    './timeout/ENOENT/tone.wav', 'renders/EADDRINUSE/tone.wav', 'file:///tmp/ENOMEM/tone.wav',
+  ]) {
+    const details = classifyFailure(`Invalid external --audio '${file}': audio is shorter than timeline`);
+    assert.equal(details.category, 'audio');
+    assert.deepEqual(details.codes, []);
+    assert.deepEqual(details.evidence, ['audio']);
+  }
+  assert.equal(classifyFailure('Error: ENOENT /tmp/webgl/project.mp4').category, 'asset');
+  assert.equal(classifyFailure('Timed out loading https://example.invalid/webgl/file.mp4').category, 'timeout');
+  assert.equal(classifyFailure('WebGL context lost at /tmp/timeout/a.js:1').category, 'gpu');
+  assert.equal(classifyFailure('Error: failed\n at /tmp/ENOMEM/bundle.js:3').category, 'unknown');
+  console.log('STUDIO_DIAGNOSTIC_PATHS_OK=1');
   const dir = path.join(root, 'diagnose');
   fs.mkdirSync(dir);
   const secret = 'PRIVATE_TEST_STRING';
@@ -227,6 +316,21 @@ async function testDiagnostics() {
   assert.equal(fs.readdirSync(reports).length, 2);
   await diagnose(dir, 'render', async () => 0, { onFailureOnly: true });
   assert.equal(fs.readdirSync(reports).length, 2);
+  const prior = new Set(fs.readdirSync(reports));
+  const final = new Error('EADDRINUSE');
+  await assert.rejects(diagnose(dir, 'render-segments', async (m) => {
+    m.phase('render');
+    m.record(1, 1, Date.now(), 6, 1, new Error(final.message));
+    m.record(1, 2, Date.now(), 6, 1, final);
+    m.record(2, 1, Date.now(), 8, 1, new Error(final.message));
+    throw final;
+  }), (failure) => failure === final);
+  const parallel = json(path.join(reports, fs.readdirSync(reports).find((name) => !prior.has(name))));
+  assert.equal(parallel.firstFailure.signature, parallel.finalFailure.signature);
+  assert.equal(parallel.firstFailure.attempt, 1);
+  assert.equal(parallel.finalFailure.segment, 1);
+  assert.equal(parallel.finalFailure.attempt, 2);
+  assert.deepEqual(parallel.finalFailure, parallel.attempts[1].failure);
   assert.equal(classifyFailure('Error: WebGL context lost\nError: ENOSPC').category, 'gpu');
   assert.deepEqual(classifyFailure('Error: WebGL context lost\nError: ENOSPC').evidence, ['gpu', 'disk']);
   assert.equal(console.error, previous);
@@ -251,6 +355,7 @@ try {
   testReviewSchema();
   await testDiagnostics();
   testUpgrade();
+  testPublishedUpgrade();
   if (typeRoot) await testIntegration();
   console.log('STUDIO_REGRESSION_OK=1');
 } finally {
@@ -474,7 +579,79 @@ function testRetry() {
   fs.unlinkSync(path.join(dir, 'once'));
   cmd([runner, 'render', 'MainComposition', '--project', dir, '--diagnostics', 'false', '--out', path.join(out, 'off.mp4')], 1);
   assert.equal(fs.readdirSync(folder).length, 2, '显式关闭后不应生成诊断报告');
+  const prior = new Set(fs.readdirSync(folder));
+  write(path.join(cliDir, 'remotion-cli.js'), "console.error('Error: EADDRINUSE'); process.exit(13);");
+  cmd([...args, '--force-rebuild'], 1);
+  const stopped = json(path.join(folder, fs.readdirSync(folder).find((name) => !prior.has(name))));
+  assert.equal(stopped.retries, 1);
+  assert.equal(stopped.firstFailure.attempt, 1);
+  assert.equal(stopped.finalFailure.attempt, 2);
+  assert.equal(stopped.finalFailure.exitCode, 13);
   console.log('STUDIO_RENDER_RETRY_OK=1');
+}
+
+function testMasterIdentity({ qa, out, review, load, notes, master, choices }) {
+  const state = path.join(out, '.master_render_state.json');
+  const original = read(state);
+  const record = json(state).outputs['output.mp4'];
+  const otherName = 'OUTPUT.MP4';
+  const alias = path.join(out, otherName);
+  const reject = (name) => {
+    const video = 'out/' + name;
+    const target = 'out/rejected';
+    cmd([...review, '--video', video, '--out-dir', target], 1);
+    cmd([...load, '--video', video], 1);
+    assert.ok(!fs.existsSync(path.join(project, target)) && !fs.existsSync(choices));
+  };
+  const nle = (label, code) => cmd([qa, 'export-nle', 'MainComposition', '--project', project,
+    '--out-dir', path.join(out, label), '--require-media'], code);
+  const writeOutputs = (outputs) => write(state, JSON.stringify({ ...JSON.parse(original), outputs }));
+  const altRecord = { ...record, fileName: otherName };
+  writeOutputs({ 'output.mp4': { ...record, fileName: 'wrong.mp4' } });
+  reject('output.mp4');
+  nle('inconsistent', 1);
+  if (fs.existsSync(alias)) {
+    writeOutputs({ 'output.mp4': { ...record, status: 'failed' } });
+    reject(otherName);
+    writeOutputs({ [otherName]: { ...altRecord, status: 'in_progress' } });
+    reject('output.mp4');
+    writeOutputs({ 'output.mp4': record, [otherName]: altRecord });
+    reject('output.mp4');
+    nle('ambiguous', 1);
+    writeOutputs({ [otherName]: altRecord });
+    nle('alias-ok', 0);
+    cmd([...review, '--out-dir', 'out/alias-ok-review']);
+    assert.match(read(path.join(out, 'alias-ok-review/index.html')), /"tracked":true/);
+    cmd([...load, '--dry-run']);
+  } else {
+    // 大小写敏感的目录中，两份独立文件不能因为名字相似被合并。
+    fs.copyFileSync(master, alias);
+    writeOutputs({ 'output.mp4': record, [otherName]: { ...altRecord, status: 'failed' } });
+    cmd([...load, '--dry-run']);
+    reject(otherName);
+    fs.unlinkSync(alias);
+  }
+  const hard = path.join(out, 'same-file.mp4');
+  fs.linkSync(master, hard);
+  writeOutputs({ 'output.mp4': { ...record, status: 'failed' } });
+  reject('same-file.mp4');
+  fs.unlinkSync(hard);
+  write(state, original);
+  const copy = path.join(out, 'copy.mp4');
+  fs.copyFileSync(master, copy);
+  cmd([...load, '--video', 'out/copy.mp4', '--dry-run']);
+  cmd([...load, '--video', 'out/copy.mp4', '--ffprobe-bin', 'none'], 1);
+  const goodNotes = read(notes);
+  const altered = json(notes);
+  write(copy, 'invalid');
+  for (const file of [copy, path.join(out, 'wrong.mp4')]) {
+    altered.source.videoSha256 = hash(file);
+    write(notes, JSON.stringify(altered));
+    cmd([...load, '--video', 'out/' + path.basename(file)], 1);
+    assert.ok(!fs.existsSync(choices));
+  }
+  write(notes, goodNotes);
+  console.log('STUDIO_MASTER_IDENTITY_OK=1');
 }
 
 async function testIntegration() {
@@ -491,12 +668,13 @@ async function testIntegration() {
   const choices = path.join(project, 'project_choices.json');
   const layout = path.join(stills, 'layout_report.json');
   const base = ['--project', project];
+  const longSceneId = 'act-2-' + 'x'.repeat(94);
   fs.mkdirSync(out);
   write(path.join(project, 'src/data/timeline.ts'), [
     'export const FPS = 24;', 'export const WIDTH = 360;', 'export const HEIGHT = 640;',
     'export const CONTENT_DURATION_SEC = 2;',
-    "export const SCENES = [{id:'act-1',title:'</script><script>window.injected=1</script>',startSec:0,endSec:1},{id:'act-2',title:'尾段',startSec:1,endSec:2}];",
-    "export const SUBTITLE_CUES = [{text:'离线字幕',startSec:0,endSec:2}];",
+    `export const SCENES = [{id:'act-1',title:'</script><script>window.injected=1</script>',startSec:0,endSec:1},{id:'${longSceneId}',title:'尾段 Authorization: Bearer PRIVATE_LABEL',startSec:1,endSec:2}];`,
+    "export const SUBTITLE_CUES = [{text:'离线字幕',secondaryText:'asset=../scratch/PRIVATE_REFERENCE',startSec:0,endSec:2}];",
   ].join('\n'));
   write(path.join(project, 'src/Root.tsx'), `import React from 'react';
 import {AbsoluteFill, Composition, useCurrentFrame} from 'remotion';
@@ -541,7 +719,16 @@ export const RemotionRoot = () => <Composition id="MainComposition" component={F
     console.log('STUDIO_LAYOUT_BROWSER_OK=1');
     const render = [qa, 'render', 'MainComposition', ...base, '--muted', '--out', master,
       '--diagnostics', '--concurrency', '1', '--browser-executable', binary];
+    const alias = path.join(out, 'OUTPUT.MP4');
+    write(alias, 'existing output');
+    const insensitive = fs.existsSync(master);
+    const masterState = path.join(out, '.master_render_state.json');
+    write(masterState, JSON.stringify({ outputs: { 'OUTPUT.MP4': { fileName: 'OUTPUT.MP4', status: 'failed' } } }));
     cmd(render);
+    const written = json(masterState).outputs;
+    assert.equal(written['output.mp4'].status, 'completed');
+    assert.equal(Object.hasOwn(written, 'OUTPUT.MP4'), !insensitive);
+    if (!insensitive) fs.unlinkSync(alias);
     const diags = path.join(out, 'diagnostics');
     const data = json(path.join(diags, fs.readdirSync(diags)[0]));
     assert.equal(data.status, 'completed');
@@ -575,9 +762,11 @@ export const RemotionRoot = () => <Composition id="MainComposition" component={F
     assert.equal(hash(page), firstPage);
     assert.ok(!read(page).includes(root) && !read(page).includes('</script><script>window.injected=1'));
     assert.ok(read(page).includes('window.injected=1'));
+    assert.ok(!read(page).includes('PRIVATE_LABEL') && !read(page).includes('PRIVATE_REFERENCE'));
     const notes = await testPage(page);
     console.log('STUDIO_OFFLINE_BROWSER_OK=1');
     const load = [qa, 'feedback', ...base, '--import-review', notes];
+    testMasterIdentity({ qa, out, review, load, notes, master, choices });
     cmd([...load, '--dry-run']);
     assert.ok(!fs.existsSync(choices));
     const doc = json(notes);
@@ -593,7 +782,8 @@ export const RemotionRoot = () => <Composition id="MainComposition" component={F
     cmd(load);
     assert.equal(hash(choices), digest);
     const entry = json(choices).feedbackLog[0];
-    assert.equal(entry.sceneId, 'act-2');
+    assert.equal(entry.sceneId, longSceneId);
+    assert.equal(item.sceneId, longSceneId);
     assert.equal(entry.sec, 1.25);
     assert.equal(entry.review.status, 'confirmed');
     write(notes, JSON.stringify({ ...doc, notes: [{ ...item, status: 'modified', revision: 4 }] }));
@@ -603,6 +793,18 @@ export const RemotionRoot = () => <Composition id="MainComposition" component={F
     write(notes, JSON.stringify(doc));
     cmd(load, 1);
     cmd([qa, 'feedback', ...base, '--replay', '1', '--dry-run']);
+    const privateNote = { ...item, id: 'c'.repeat(32), note: ['Authorization', ['Bearer', 'PRIVATE_REVIEW_NOTE'].join(' ')].join(': ') };
+    write(notes, JSON.stringify({ ...doc, notes: [privateNote] }));
+    cmd(load);
+    const held = hash(choices);
+    const share = 'out/share-review';
+    cmd([...review, '--out-dir', share]);
+    const shared = read(path.join(project, share, 'index.html'));
+    assert.ok(!shared.includes('PRIVATE_REVIEW_NOTE') && !shared.includes(privateNote.id) && shared.includes(item.id));
+    assert.equal(hash(choices), held);
+    assert.equal(json(choices).feedbackLog.at(-1).note, privateNote.note);
+    write(notes, JSON.stringify(doc));
+    console.log('STUDIO_REVIEW_METADATA_OK=1');
     fs.appendFileSync(path.join(project, 'src/Root.tsx'), '\n// 改片后必须阻止旧版导入\n');
     cmd(load, 1);
     cmd(review, 1);

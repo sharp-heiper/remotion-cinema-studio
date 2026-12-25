@@ -3,7 +3,7 @@ name: remotion-cinema-pipeline
 description: 通用纯代码 Remotion 视频全流程工程与质检规范（全题材/全画幅）：坚持剧本驱动与纯代码/真 3D 优先（严禁默认推静态底图），按需调度 Three.js 混合舞台、真 3D 网格星尘雕塑、6-DOF 运镜、3D 地形沙盘、动机化切境、真 HDR 着色器与红色微课模板；强制分镜确认、4–6+ 套跨流派样片比选及五道硬质检门禁（2× 审片、分段热修补、闪帧与 True-Peak 验收）。
 ---
 
-# 通用纯代码 Remotion 视频制片与质检规范（v3.30.0）
+# 通用纯代码 Remotion 视频制片与质检规范（v3.30.1）
 
 > 全局跨题材创作与工程底线见 [rules/AGENTS.md](../../rules/AGENTS.md)。
 
@@ -75,7 +75,7 @@ description: 通用纯代码 Remotion 视频全流程工程与质检规范（全
 
 ### 0.4 维护已有工程与交接审片
 
-- 在插件目录运行 [upgrade-project.mjs](./scripts/upgrade-project.mjs) 预演升级。仅按内置 `scaffold-v3.29.2.json` 中的可信哈希识别旧版原件，保留创作文件，冲突时停止写入。
+- 在插件目录运行 [upgrade-project.mjs](./scripts/upgrade-project.mjs) 预演升级。根据内置的 [v3.29.2](./scripts/scaffold-v3.29.2.json) 与 [v3.30.0](./scripts/scaffold-v3.30.0.json) 文件摘要识别原件，保留创作文件，冲突时停止写入。
 - Gate 2 按需启用 [layout-audit.mjs](./scripts/layout-audit.mjs) 的 `--layout-audit`。检查标注帧，结合实际底图和文字行复核遮挡。渲染出错时启用 [render-diagnostics.mjs](./scripts/render-diagnostics.mjs) 的 `--diagnostics`，先看首错和失败分段，再调整并发。
 - 用 [review-studio.mjs](./scripts/review-studio.mjs) 导出离线审片包。收到 JSON 批注后先运行 `feedback --import-review notes.json --dry-run`。确认素材版本和意见后再导入，按原有反馈流程局部修订。
 - 参见[使用示例与限制](./references/production-workflows.md)。[verify-studio.mjs](./scripts/verify-studio.mjs) 随插件自检运行，发布模式额外验证真实浏览器、渲染、批注往返及重试。

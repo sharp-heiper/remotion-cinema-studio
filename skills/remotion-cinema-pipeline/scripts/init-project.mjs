@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 纯码影业 · 跨平台一键 Remotion 新项目起盘脚手架（init-project.mjs v3.30.0）
+ * 纯码影业 · 跨平台一键 Remotion 新项目起盘脚手架（init-project.mjs v3.30.1）
  * 零外部 npm 依赖，适用于 Windows / macOS / Linux：
  * - 双模板起盘：'--template general' | '--template red-microcourse'，原子暂存 + `--force` 类型冲突预检与备份回滚；
  * - 依赖/浏览器/FFmpeg 零重复下载复用：生成 pnpm-workspace.yaml（兼容 pnpm v10/v11 自动放行 esbuild 硬链接秒装）、remotion.config.ts 自动检测并复用本机 Chrome/Edge（chrome-for-testing 模式跳过 ~130 MB 无头浏览器重复下载），支持 `--install` 与 `--pm auto|pnpm|npm`；

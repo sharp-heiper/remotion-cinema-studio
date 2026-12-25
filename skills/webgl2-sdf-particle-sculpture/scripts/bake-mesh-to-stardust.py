@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-纯码影业 · 真 3D 网格（.glb / .obj）与 4 视图全分辨率双线性高清体素雕刻星尘烘焙工具（v3.30.0）
+纯码影业 · 真 3D 网格（.glb / .obj）与 4 视图全分辨率双线性高清体素雕刻星尘烘焙工具（v3.30.1）
 
 彻底突破单图 2.5D 浮雕偏航扭曲限制，输出可直接被 StardustSculptureCanvas 360° 零扭曲大环绕运镜渲染的
 标准 8-float 交错微米星尘二进制点云（[x, y, z, size, lum, edge, seed, auraFlag]）：
@@ -1472,7 +1472,7 @@ def _bake_views_hd_3d(
     seed: int = 20260319,
 ):
     """
-    True 3D Multi-View HD Bilinear Visual Hull (v3.30.0):
+    True 3D Multi-View HD Bilinear Visual Hull (v3.30.1):
     1. Carves a high-resolution 3D occupancy volume across Front (+Z), Right (+X), Back (-Z), Left (-X) views;
     2. Optionally disambiguates striding legs so 2x2 silhouette intersection never spawns phantom legs;
     3. Keeps strictly the single largest 3D connected component (zero floating shards);
@@ -3141,7 +3141,7 @@ def run_self_test(require_full: bool = False) -> int:
 
 
 def main():
-    p = argparse.ArgumentParser(description='True 3D Mesh (.glb/.obj) & 4-View HD Bilinear Stardust Baker (v3.30.0)')
+    p = argparse.ArgumentParser(description='True 3D Mesh (.glb/.obj) & 4-View HD Bilinear Stardust Baker (v3.30.1)')
     p.add_argument('--self-test', action='store_true', help='Run built-in OBJ, GLB, multiview & sheet4 self-test')
     p.add_argument('--require-full', action='store_true', help='Fail --self-test instead of skipping when Pillow or SciPy is unavailable')
     p.add_argument('--mesh', type=str, help='Path to true 3D .glb or .obj mesh file')

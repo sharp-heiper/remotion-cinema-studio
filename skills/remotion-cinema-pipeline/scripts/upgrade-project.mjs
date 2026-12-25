@@ -9,6 +9,14 @@ import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const legacy = JSON.parse(fs.readFileSync(path.join(here, 'scaffold-v3.29.2.json'), 'utf8'));
+const previous = JSON.parse(fs.readFileSync(path.join(here, 'scaffold-v3.30.0.json'), 'utf8'));
+// 兼容已经应用候选补丁的工程。只认可逐字节核对过的原件。
+const patched = new Map([
+  ['scripts/qa-gate-runner.mjs', 'cc75ba3f497a1d0eb9abe392098d5556bfcb67114c574dd5a0e325b1699edc82'],
+  ['scripts/render-diagnostics.mjs', '60650e123e99e2db0cf41b696b8d79818b44a9003fc51b7477fb29b5aa1fc289'],
+]);
+const coreEngines = new Set(['TimelineSync.ts', 'CinemaTypography.tsx', 'CinemaTransitions.tsx', 'LightDotCreditCard.tsx']
+  .map((file) => 'src/engine/' + file));
 const sha = (b) => b === null ? null : crypto.createHash('sha256').update(b).digest('hex');
 const decode = (b) => new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(b);
 const json = (b) => JSON.parse(decode(b).replace(/^\uFEFF/, ''));
@@ -98,12 +106,14 @@ function editPackage(raw, pkg, additions, marker) {
   let i = 0;
   const eol = text.includes('\r\n') ? '\r\n' : '\n';
   const indent = text.match(/\n([ \t]+)"/)?.[1] || '  ';
-  function parse(level, field) {
+  function parse(level, field, parent) {
     const start = tokens[i++];
     if (start[0] !== '{' && start[0] !== '[') return;
     const object = start[0] === '{';
     const keys = new Set();
     const closing = object ? '}' : ']';
+    const scaffold = level === 1 && field === 'cinemaScaffold';
+    const hashes = level === 2 && parent === 'cinemaScaffold' && field === 'managed';
     while (tokens[i][0] !== closing) {
       let key;
       if (object) {
@@ -113,14 +123,19 @@ function editPackage(raw, pkg, additions, marker) {
         i++;
       }
       const from = tokens[i].index;
-      parse(level + 1, key);
-      if (!level && key === 'cinemaScaffold' && JSON.stringify(pkg.cinemaScaffold) !== JSON.stringify(marker)) {
-        changes.push([from, tokens[i - 1].index + tokens[i - 1][0].length, stringify(marker, 1)]);
+      parse(level + 1, key, field);
+      if ((scaffold && key === 'version' && pkg.cinemaScaffold.version !== marker.version) ||
+          (hashes && Object.hasOwn(marker.managed, key) && pkg.cinemaScaffold.managed[key] !== marker.managed[key])) {
+        const next = hashes ? marker.managed[key] : marker.version;
+        changes.push([from, tokens[i - 1].index + tokens[i - 1][0].length, stringify(next, level + 1)]);
       }
       if (tokens[i][0] === ',') i++;
     }
     if (object) {
-      const extra = level === 1 && field === 'scripts' ? additions : !level && !keys.has('cinemaScaffold') ? { cinemaScaffold: marker } : {};
+      let extra = {};
+      if (!level && !keys.has('cinemaScaffold')) extra = { cinemaScaffold: marker };
+      if (level === 1 && field === 'scripts') extra = additions;
+      if (hashes) extra = Object.fromEntries(Object.entries(marker.managed).filter(([k]) => !keys.has(k)));
       if (Object.keys(extra).length) {
         const end = tokens[i - 1].index + tokens[i - 1][0].length;
         const added = Object.entries(extra).map(([k, v]) => eol + indent.repeat(level + 1) + JSON.stringify(k) + ': ' + stringify(v, level + 1));
@@ -136,22 +151,37 @@ function editPackage(raw, pkg, additions, marker) {
   let edited = text;
   for (const [a, b, replacement] of changes.sort((x, y) => y[0] - x[0])) edited = edited.slice(0, a) + replacement + edited.slice(b);
   const result = Buffer.from(edited);
-  const expected = { ...pkg, scripts: { ...pkg.scripts, ...additions }, cinemaScaffold: marker };
+  const expected = { ...pkg, scripts: { ...pkg.scripts, ...additions }, cinemaScaffold: {
+    ...pkg.cinemaScaffold, ...marker, managed: { ...pkg.cinemaScaffold?.managed, ...marker.managed },
+  } };
   if (JSON.stringify(json(result)) !== JSON.stringify(expected)) throw new Error('无法无损更新 package.json');
   return result;
 }
 
 function dependencies(pkg, target, three) {
   const issues = [];
+  const ranges = new Map();
+  const parse = (s) => typeof s === 'string' && /^[~^]?\d+\.\d+\.\d+$/.test(s) && s.replace(/^[~^]/, '').split('.').map(Number);
   for (const [name, required] of Object.entries({ ...target.dependencies, ...target.devDependencies })) {
     if (!three && (name === 'three' || name === '@types/three')) continue;
     const values = [pkg.dependencies?.[name], pkg.devDependencies?.[name]].filter((v) => v !== undefined);
-    const parse = (s) => typeof s === 'string' && /^[~^]?\d+\.\d+\.\d+$/.test(s) && s.replace(/^[~^]/, '').split('.').map(Number);
     const got = parse(values[0]);
     const [major, minor, patch] = parse(required);
-    if (values.length !== 1 || !got || got[0] !== major || (!major && got[1] !== minor) ||
+    if (values.length !== 1 || !got || !got.every(Number.isSafeInteger) || got[0] !== major || (!major && got[1] !== minor) ||
       got[1] < minor || (got[1] === minor && got[2] < patch)) {
       issues.push(`请人工核对依赖 ${name}（期望 ${required}）`);
+    } else ranges.set(name, { min: got, raw: values[0] });
+  }
+  // 两个声明各自合格仍可能互斥。允许相交的固定版本、插入符和波浪号范围。
+  const permits = ({ raw, min }, version) => {
+    if (version[0] !== min[0]) return false;
+    if (version[1] !== min[1]) return raw.startsWith('^') && version[1] > min[1];
+    return version[2] === min[2] || (/^[~^]/.test(raw) && version[2] > min[2]);
+  };
+  for (const [left, right] of [['remotion', '@remotion/cli'], ['react', 'react-dom']]) {
+    const a = ranges.get(left), b = ranges.get(right);
+    if (a && b && !permits(a, b.min) && !permits(b, a.min)) {
+      issues.push(`请人工核对依赖 ${left} 与 ${right}，两者没有可共用的版本`);
     }
   }
   return issues;
@@ -165,7 +195,7 @@ function planUpgrade(root, base, target, tmp) {
   const pkg = json(raw);
   if (!pkg?.scripts || Array.isArray(pkg.scripts) || typeof pkg.scripts !== 'object') throw new Error('package.json scripts 格式异常');
   const marker = pkg.cinemaScaffold;
-  if (marker !== undefined && (marker?.schema !== 1 || ![target.version, legacy.version].includes(marker.version) ||
+  if (marker !== undefined && (marker?.schema !== 1 || ![target.version, previous.version, legacy.version].includes(marker.version) ||
     !marker.managed || typeof marker.managed !== 'object' || Array.isArray(marker.managed))) throw new Error('未知脚手架版本，拒绝覆盖或降级');
   const issues = dependencies(pkg, target.pkg, !!read(root, 'src/engine/ThreeCinemaStage.tsx'));
   const managed = {};
@@ -178,9 +208,11 @@ function planUpgrade(root, base, target, tmp) {
   }
   for (const [file, next] of Object.entries(target.managed)) {
     const before = read(root, file);
-    const old = legacy.managed[file];
+    // 初代工程没有标记。标记只用于选择基线，工程自报的摘要不能授权覆盖。
+    const old = !marker || marker.version === legacy.version ? legacy.managed[file] : previous.managed[file];
+    const trusted = new Set([legacy.managed[file], previous.managed[file], patched.get(file)].filter(Boolean));
     const current = sha(before);
-    const required = file.endsWith('.mjs') || file === 'LICENSE.remotion-cinema-studio' || Object.hasOwn(marker?.managed ?? {}, file);
+    const required = file.endsWith('.mjs') || file === 'LICENSE.remotion-cinema-studio' || coreEngines.has(file) || Object.hasOwn(marker?.managed ?? {}, file);
     if (!before && old && !required) continue;
     managed[file] = next;
     if (current === next) {
@@ -190,15 +222,16 @@ function planUpgrade(root, base, target, tmp) {
     const after = read(target.root, file);
     if (sha(after) !== next) throw new Error('插件资源校验失败 ' + file);
     if (before === null) {
-      row(file, before, after, !old && !marker?.managed[file] ? 'add' : 'conflict');
-    } else if (old === next || (marker?.version === target.version && marker.managed[file] === next)) {
-      // 标记仅可用于跳过更新，不能授权覆盖本地文件。
-      row(file, before, before, 'preserve-custom');
-    } else if (current === old) {
+      row(file, before, after, !old && !Object.hasOwn(marker?.managed ?? {}, file) ? 'add' : 'conflict');
+    } else if (trusted.has(current)) {
       row(file, before, after, 'update');
-    } else if (base && old && /\.(?:mjs|tsx?|py)$/.test(file)) {
+    } else if (old === next || marker?.managed[file] === next) {
+      row(file, before, before, 'preserve-custom');
+    } else if (base && trusted.size && /\.(?:mjs|tsx?|py)$/.test(file)) {
       const ancestor = read(base, file);
-      const merged = sha(ancestor) === old ? merge(before, ancestor, after, tmp) : null;
+      const digest = sha(ancestor);
+      const matches = trusted.has(digest) && (!marker || digest === old || digest === marker.managed[file]);
+      const merged = matches ? merge(before, ancestor, after, tmp) : null;
       row(file, before, merged, merged ? 'merge' : 'conflict');
     } else row(file, before, before, 'conflict');
   }

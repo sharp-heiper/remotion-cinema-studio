@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 纯码影业 · 跨平台自动化质检门禁、统一渲染清单、并行预打包分段续渲、真局部重做热修补与多轨交付导出脚本（qa-gate-runner.mjs v3.30.0）
+ * 纯码影业 · 跨平台自动化质检门禁、统一渲染清单、并行预打包分段续渲、真局部重做热修补与多轨交付导出脚本（qa-gate-runner.mjs v3.30.1）
  * 零外部 npm 依赖，支持 Windows / macOS / Linux，优先复用系统 PATH 的 ffprobe / ffmpeg 与本机 Chrome/Edge（chrome-for-testing），缺省再自动回退至 Remotion 内置二进制。
  *
  * 用法：
@@ -35,7 +35,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const RUNNER_PLUGIN_FALLBACK_VERSION = '3.30.0';
+const RUNNER_PLUGIN_FALLBACK_VERSION = '3.30.1';
 function resolveRuntimePluginVersion() {
   try {
     const dir = path.dirname(fileURLToPath(import.meta.url));
@@ -1252,8 +1252,12 @@ function masterStateOutputs(targetVideoPath) {
 
 function readMasterRenderState(targetVideoPath) {
   const statePath = getMasterRenderStatePath(targetVideoPath);
-  if (!fs.statSync(statePath, { throwIfNoEntry: false })?.isFile()) {
+  const info = fs.lstatSync(statePath, { throwIfNoEntry: false });
+  if (!info) {
     return { exists: false, statePath, data: null, error: null };
+  }
+  if (!info.isFile() || info.nlink !== 1) {
+    return { exists: true, statePath, data: null, error: `${MASTER_RENDER_STATE_FILE}: invalid or linked render state file` };
   }
   try {
     const parsed = JSON.parse(fs.readFileSync(statePath, 'utf8').replace(/^\uFEFF/, ''));
@@ -1274,6 +1278,40 @@ function readMasterRenderState(targetVideoPath) {
       error: `${MASTER_RENDER_STATE_FILE}: corrupt/unparseable master render state`,
     };
   }
+}
+
+// 不能仅比较小写字符串。大小写敏感目录允许两部同名异大小写影片并存。
+// 读取时也核对同目录硬链接，写入替换一个目录项时则保留其余硬链接的记录。
+function masterOutputKeys(file, outputs, includeHardLinks) {
+  const base = path.basename(file);
+  const options = { bigint: true, throwIfNoEntry: false };
+  const current = fs.lstatSync(file, options);
+  const real = current?.isFile() ? fs.realpathSync.native(file) : null;
+  return Object.keys(outputs).filter((name) => {
+    if (name === base) return true;
+    if (!real || /[\x00-\x1f/\\:]/.test(name) || !/\.(?:mp4|webm)$/i.test(name)) return false;
+    const other = path.join(path.dirname(file), name);
+    const info = fs.lstatSync(other, options);
+    if (!info?.isFile()) return false;
+    if (fs.realpathSync.native(other) === real) return true;
+    return (includeHardLinks || current.nlink === 1n) && current.ino !== 0n &&
+      current.dev === info.dev && current.ino === info.ino;
+  });
+}
+
+function readMasterOutput(file) {
+  const state = readMasterRenderState(file);
+  if (!state.data) return state;
+  const { outputs } = state.data;
+  const keys = masterOutputKeys(file, outputs, true);
+  if (keys.length > 1) return { ...state, error: `${MASTER_RENDER_STATE_FILE}: ambiguous master video records; re-run render` };
+  if (!keys.length) return state;
+  const [key] = keys;
+  const record = outputs[key];
+  if (!isPlainJsonObject(record) || (record.fileName !== undefined && record.fileName !== key)) {
+    return { ...state, error: `${MASTER_RENDER_STATE_FILE}: inconsistent master file name or record` };
+  }
+  return { ...state, record };
 }
 
 function readMaxStateTimestampMs(filePath) {
@@ -1384,6 +1422,9 @@ function writeMasterRenderStateEntry(targetVideoPath, entry) {
     const existing = readMasterRenderState(absTarget);
     if (existing.exists && existing.data?.outputs) {
       outputs = { ...existing.data.outputs };
+      for (const name of masterOutputKeys(absTarget, outputs, false)) {
+        if (name !== fileName) delete outputs[name];
+      }
     }
     const peerPaths = [statePath];
     if (typeof entry?.compId === 'string' && entry.compId.trim().length > 0) {
@@ -11828,7 +11869,7 @@ function runExportNle(compId, projectDir, flags) {
   );
   const validateAutoMasterProvenance = (candidateAbs) => {
     const relHit = path.relative(outDir, candidateAbs).replace(/\\/g, '/');
-    const state = readMasterRenderState(candidateAbs);
+    const state = readMasterOutput(candidateAbs);
     if (!state.exists) {
       return {
         ok: false,
@@ -11838,8 +11879,7 @@ function runExportNle(compId, projectDir, flags) {
     if (state.error || !state.data) {
       return { ok: false, error: `${relHit}: ${state.error || 'corrupt master render state'}` };
     }
-    const fileKey = path.basename(candidateAbs);
-    const rec = state.data.outputs[fileKey];
+    const rec = state.record;
     if (!isPlainJsonObject(rec)) {
       return {
         ok: false,
@@ -17543,7 +17583,7 @@ async function runReview(projectDir, flags, importing = false) {
   if (pos.length !== 1) throw new Error('审片只接受命名参数');
   for (const key of Object.keys(flags)) {
     if (key.startsWith('__') || ['show-credit', 'dry-run'].includes(key)) continue;
-    if (importing && !['project', 'comp', 'entry', 'props', 'fps', 'video', 'import-review'].includes(key)) {
+    if (importing && !['project', 'comp', 'entry', 'props', 'fps', 'video', 'import-review', 'ffprobe-bin'].includes(key)) {
       throw new Error('导入审片意见不能混用 --' + key);
     }
     const chk = validateNonEmptyStringFlag(flags, key);
@@ -17553,7 +17593,8 @@ async function runReview(projectDir, flags, importing = false) {
   const saved = loadProjectChoices(projectDir);
   const manifest = resolveRenderManifest(projectDir, flags.comp?.trim() || 'MainComposition', flags, { savedChoices: saved });
   if (!manifest) throw new Error('缺少工程时间线');
-  const ctx = { projectDir, manifest, flags, sha256File, readMasterRenderState, isAssetContainedInProjectDir };
+  const ctx = { projectDir, manifest, flags, sha256File, readMasterOutput, isAssetContainedInProjectDir,
+    ffprobe: resolveFfprobeBin(projectDir, flags), probeSegmentMedia, probeVideoVfrTimestamps };
   if (importing) {
     const state = saved ?? { version: manifest.version, revision: 0, current: {}, history: [], feedbackLog: [] };
     const result = importReview(ctx, state.feedbackLog || [], formatReviewTimecodeNode);
@@ -17565,7 +17606,7 @@ async function runReview(projectDir, flags, importing = false) {
     console.log(`REVIEW_IMPORT=${flags['dry-run'] ? 'dry-run' : 'ok'} changed=${result.changed} total=${result.log.length}`);
   } else {
     publishReview(ctx, {
-      ffmpeg: resolveFfmpegBin(projectDir, flags), ffprobe: resolveFfprobeBin(projectDir, flags), probeSegmentMedia, probeVideoVfrTimestamps,
+      ffmpeg: resolveFfmpegBin(projectDir, flags),
       existing: saved?.feedbackLog || [],
     });
   }

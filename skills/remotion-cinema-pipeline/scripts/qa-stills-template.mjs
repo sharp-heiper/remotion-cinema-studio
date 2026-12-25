@@ -1,5 +1,5 @@
 /**
- * 纯码影业 · 多节点关键帧 + Gate 0 多套(4-6+)流派样片多行宫格比选 + 运动轨迹拼图 + 局部 2× 放大 + 镜头交接审片 + 可追溯增量缓存与同页帧序质检脚本（v3.30.0）
+ * 纯码影业 · 多节点关键帧 + Gate 0 多套(4-6+)流派样片多行宫格比选 + 运动轨迹拼图 + 局部 2× 放大 + 镜头交接审片 + 可追溯增量缓存与同页帧序质检脚本（v3.30.1）
  * 零外部 npm 依赖，跨 Windows / macOS / Linux 通用：
  * - A/B/C 并排对比图、运动序列拼图、镜头交接叠加对照图、安全区参考线、死帧与暗底局部死白筛查均由 Node.js 原生 node:zlib 纯内存完成；
  * - 支持 `--frames <12.5,01:20,f360>` 免改代码快捷抓帧与 `--grid-out <sheet.png>` 一键拼宫格，支持 `--transition-mids` 抽检转场中点防意外死黑/过曝；
@@ -23,7 +23,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
-const STILLS_PLUGIN_FALLBACK_VERSION = '3.30.0';
+const STILLS_PLUGIN_FALLBACK_VERSION = '3.30.1';
 function resolveRuntimePluginVersion() {
   try {
     const dir = path.dirname(fileURLToPath(import.meta.url));
