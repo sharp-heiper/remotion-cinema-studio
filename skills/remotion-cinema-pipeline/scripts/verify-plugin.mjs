@@ -189,6 +189,15 @@ function runTimelineSyncNleContractRegression() {
       expected: { fps: 60, totalFrames: 480, segmentCount: crossMf.scenes.length, stemCount: 1, expectMutedVideoAudio: false, expectedVideoTracks: crossMf.scenes.map(() => 'B') },
     });
     const runTimelineSyncExtraAssertions = (mod) => {
+      for (const csv of ['t,n\n1934,1,000','x,x\n1,2','t,n\n1934,"1,000','t, \n1,2','t,n\n1934','t,n\n1,"34"5']) {
+        let caught = false;
+        try { mod.parseCsvDataset(csv); } catch (e) { caught = /CSV/.test(e.message); }
+        if (!caught) throw new Error('CSV 结构异常未拒绝');
+      }
+      const realCsv=mod.parseCsvDataset('\uFEFFt,n,label\r\n1934,"1,000","换行\n和""引号"""');
+      if (realCsv.length!==1 || realCsv[0].label!=='换行\n和"引号"' ||
+          mod.validateDataSeries(realCsv,{valueField:'n'}).points[0].value!==1000) throw new Error('CSV 引号或千分位丢失');
+      if (mod.resolveScenePacing({durationScale:'1.8'}).durationScale!==1.8) throw new Error('Studio 倍率未归一化');
       const srtCues = mod.parseSrt('1\n00:00:00,000 --> 00:00:01,000\n&amp;lt;i&amp;gt;hi&amp;lt;/i&amp;gt; x < 10 && y > 5\n');
       const formattedSrt = mod.formatSrt([{ startSec: 0, endSec: 1, text: 'line1\n\nline2' }]);
       const choiceOk = mod.parseChoiceShorthand(
@@ -553,9 +562,98 @@ function runTimelineSyncNleContractRegression() {
   }
 }
 
+// 发布边界必须检查实际生成的工程与打包结果，不能只检查命令帮助。
+function checkDistribution(tmp, runNode, runMediaBin) {
+  const init = path.join(SCRIPT_DIR, 'init-project.mjs');
+  const pack = path.join(SCRIPT_DIR, 'project-pack.mjs');
+  const project = path.join(tmp, 'distribution');
+  const json = (f) => JSON.parse(fs.readFileSync(f, 'utf8'));
+  const forbidden = /(?:^|\/)(?:cinema-voice|classroom|story-[^/]+|verify-classroom)\.mjs$|\/(?:CourseFilm|StoryStage)\./i;
+  for (const dir of ['scripts', 'resources']) {
+    for (const file of fs.readdirSync(path.resolve(SCRIPT_DIR, '..', dir))) {
+      assert.ok(!forbidden.test(dir + '/' + file), 'Unexpected module in distribution: ' + file);
+    }
+  }
+  for (const args of [['--template','classroom'],['--story','object']]) {
+    const bad = path.join(tmp,'unsupported');
+    const result = runNode([init,bad,...args], 'reject unsupported entry', {allowFailure:true});
+    assert.equal(result.status,1);
+    assert.ok(!fs.existsSync(bad));
+  }
+  runNode([init,project,'--engines','minimal','--fonts','none','--duration','3','--fps','24'], 'public scaffold');
+  const commands=json(path.join(project,'package.json')).scripts;
+  for (const key of ['animatic','platforms','focus','render:smart','render:plan','review','pack:project']) assert.ok(commands[key],key);
+  assert.ok(!Object.keys(commands).some(k=>/^(?:classroom(?::|$)|voice:)/.test(k)));
+  const sampleDir=path.join(project,'public','audio','voice-samples');
+  fs.mkdirSync(sampleDir,{recursive:true});
+  fs.writeFileSync(path.join(sampleDir,'reference.wav'),'not a public asset');
+  const oldTool=path.join(project,'scripts','cinema-voice.mjs');
+  fs.writeFileSync(oldTool,'// previous project extension\n',{flag:'wx'});
+  const portable=path.join(tmp,'portable-public');
+  runNode([pack,'--project',project,'--out',portable], 'pack template');
+  runNode([pack,'--verify',portable,'--require-complete'], 'verify clean template package');
+  const mf=json(path.join(portable,'project-pack-manifest.json'));
+  assert.ok(!mf.files.some(f=>forbidden.test(f.path)||f.path.includes('/voice-samples/')));
+  assert.ok(fs.existsSync(oldTool)&&fs.existsSync(path.join(sampleDir,'reference.wav')));
+  assert.ok(mf.files.some(f=>f.path==='scripts/content-audit.cjs'));
+  const exclusive=path.join(project,'scripts','classroom.mjs');
+  fs.writeFileSync(exclusive,'// incompatible extension',{flag:'wx'});
+  const blocked=path.join(tmp,'blocked');
+  const rejected=runNode([pack,'--project',project,'--out',blocked,'--allow-missing'],'reject cross-edition project',{allowFailure:true});
+  assert.notEqual(rejected.status,0);
+  assert.ok(!fs.existsSync(blocked));
+  const force=runNode([init,project,'--force'],'reject mixed templates',{allowFailure:true});
+  assert.notEqual(force.status,0);
+  assert.equal(fs.readFileSync(exclusive,'utf8'),'// incompatible extension');
+  const upgrade = path.join(SCRIPT_DIR,'upgrade-project.mjs');
+  const snapshot=fs.readFileSync(path.join(project,'package.json'));
+  const migrate=runNode([upgrade,'--project',project,'--apply'],'reject cross-edition migration',{allowFailure:true});
+  assert.notEqual(migrate.status,0);
+  assert.deepEqual(fs.readFileSync(path.join(project,'package.json')),snapshot);
+  console.log('PUBLIC_DISTRIBUTION_OK=1');
+
+  const runner=path.join(project,'scripts','qa-gate-runner.mjs');
+  const clip='testsrc2=size=640x360:rate=24:duration=3';
+  const audio='anoisesrc=r=48000:a=0.03:d=3:c=pink:seed=7';
+  const cases=[
+    ['normal',clip,audio,null],
+    ['black','color=c=black:s=640x360:r=24:d=3',audio,'dark'],
+    ['still','smptebars=size=640x360:rate=24:duration=3',audio,'still'],
+    ['partial',clip+",drawbox=color=black:t=fill:enable='between(n,30,41)'",audio,'dark'],
+    ['missing',clip,'anoisesrc=r=48000:a=0.045:d=0.45:c=pink:seed=7,apad=whole_dur=3','silence'],
+  ];
+  const media=path.join(project,'out');
+  fs.mkdirSync(media,{recursive:true});
+  for(const [label,image,sound,expected] of cases){
+    const master=path.join(media,label+'.mp4');
+    runMediaBin('ffmpeg',['-v','error','-nostdin','-n','-f','lavfi','-i',image,'-f','lavfi','-i',sound,
+      '-map','0:v','-map','1:a','-c:v','libx264','-pix_fmt','yuv420p','-c:a','aac','-t','3',master],label);
+    for(const strict of [false,true]){
+      const report=path.join(media,label+(strict?'-strict':'-audit')+'.json');
+      const r=runNode([runner,'gate4',master,'--project',project,'--expected-width','640','--expected-height','360',
+        '--expected-fps','24','--expected-frames','72',strict?'--content-strict':'--content-audit','--report',report],label,{allowFailure:true});
+      const data=json(report);
+      assert.equal(data.pass, !(expected&&strict),label);
+      assert.equal(r.status, data.pass?0:1);
+      assert.equal(data.video.decodedFrames,72);
+      if(expected)assert.ok(data.contentAudit.issues.some(q=>q.kind===expected),label);
+      else assert.equal(data.contentAudit.status,'clear');
+    }
+  }
+  const {scan}=createRequire(import.meta.url)(path.join(project,'scripts','content-audit.cjs'));
+  const declare=(flag,other)=>scan({ffmpeg:'ffmpeg',file:path.join(media,'black.mp4'),duration:3,videoMap:'0:v:0',audioMap:'0:a:0',
+    manifest:{scenes:[{id:'first',startSec:0,endSec:1.5,allowDark:flag,allowStill:flag},{id:'second',startSec:1.5,endSec:3,allowDark:other,allowStill:other}]}});
+  const planned=declare(true,true);
+  assert.equal(planned.issues.length,0);
+  assert.ok(planned.allowances.some(x=>x.kind==='dark'&&x.shots.length===2));
+  assert.ok(declare(true,false).issues.some(x=>x.kind==='dark'));
+  assert.ok(declare('true',true).issues.some(x=>x.kind==='dark'));
+  console.log('PUBLIC_CONTENT_AUDIT_OK=1 (5 fixtures, 2 modes)');
+}
+
 function runWorkflowToolsRegression() {
   const requiredScripts = [
-    'cinema-voice.mjs',
+    'content-audit.cjs',
     'project-pack.mjs',
     'render-variants.mjs',
     'jianying-pack.mjs',
@@ -605,208 +703,10 @@ function runWorkflowToolsRegression() {
   runMediaBin('ffmpeg', ['-version'], 'Check ffmpeg');
   runMediaBin('ffprobe', ['-version'], 'Check ffprobe');
 
-  // Strip provider API keys so optional voice tests run strictly offline against mocked transport.
-  const offlineEnv = Object.fromEntries(
-    Object.entries(process.env).filter(
-      ([key]) => !/^(?:DASHSCOPE_API_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|MINIMAX_API_KEY)$/i.test(key)
-    )
-  );
-  const voiceRes = runNode([path.join(SCRIPT_DIR, 'cinema-voice.mjs'), '--self-test'], 'cinema-voice --self-test', {
-    env: offlineEnv,
-  });
-  const voicePassed = voiceRes.stdout
-    .split(/\r?\n/)
-    .some((line) => line.startsWith('CINEMA_VOICE_SELFTEST_OK=1'));
-  assert.ok(voicePassed, 'Expected CINEMA_VOICE_SELFTEST_OK=1 from cinema-voice.mjs --self-test');
-  console.log('CINEMA_VOICE_SELFTEST_OK=1');
-
   const tempBase = fs.realpathSync(os.tmpdir());
   const wfTemp = fs.mkdtempSync(path.join(tempBase, 'cinema-workflow-tools-'));
   try {
-    // 0b. cinema-voice.mjs check-cast CLI regression (strict 1-to-1 casting guard, strictly offline)
-    const voiceScript = path.join(SCRIPT_DIR, 'cinema-voice.mjs');
-    const castDir = path.join(wfTemp, 'cast');
-    fs.mkdirSync(castDir, { recursive: true });
-    const writeCastPlan = (name, doc) => {
-      const file = path.join(castDir, name);
-      fs.writeFileSync(file, JSON.stringify(doc, null, 2) + '\n', 'utf8');
-      return file;
-    };
-    const modelPlus = 'qwen-audio-3.1-tts-plus';
-    const modelFlash = 'qwen-audio-3.1-tts-flash';
-    const voiceA = `${modelPlus}-zhangsan-mock`;
-    const voiceB = `${modelFlash}-lisi-mock`;
-    const hashA = 'a'.repeat(64);
-    const hashB = 'b'.repeat(64);
-    const validCastPlan = writeCastPlan('valid-cast.json', {
-      version: 1,
-      roles: {
-        narrator: { voiceId: voiceA, model: modelPlus, authorized: true, roleName: '主讲人', memberId: 'zhangsan', memberName: '张三', sampleSha256: hashA },
-        student: { voiceId: voiceB, model: modelFlash, authorized: true, roleName: '提问学员', memberId: 'lisi', memberName: '李四', sampleSha256: hashB },
-      },
-      chapters: [
-        { id: 'c1', role: 'narrator', text: '大家好。' },
-        { id: 'c2', role: 'student', text: '请问这步怎么做？' },
-      ],
-    });
-    const castOkRes = runNode([voiceScript, 'check-cast', '--plan', validCastPlan], 'cinema-voice check-cast valid 1-to-1', {
-      env: offlineEnv,
-    });
-    const castOkJson = JSON.parse(castOkRes.stdout);
-    assert.equal(castOkJson.ok, true);
-    assert.equal(castOkJson.oneToOneStrict, true);
-    assert.equal(castOkJson.noSharedVoice, true);
-    assert.equal(castOkJson.castMetadataComplete, true);
-    assert.equal(castOkJson.cast.length, 2);
-
-    // M14: minimal role cast without memberId/sampleSha256 remains allowed, but oneToOneStrict must be false
-    const minimalCastPlan = writeCastPlan('minimal-cast.json', {
-      version: 1,
-      roles: {
-        narrator: { voiceId: voiceA, model: modelPlus, authorized: true },
-        student: { voiceId: voiceB, model: modelFlash, authorized: true },
-      },
-      chapters: [
-        { id: 'c1', role: 'narrator', text: '大家好。' },
-        { id: 'c2', role: 'student', text: '请问这步怎么做？' },
-      ],
-    });
-    const minimalCastJson = JSON.parse(
-      runNode([voiceScript, 'check-cast', '--plan', minimalCastPlan], 'cinema-voice check-cast minimal metadata', { env: offlineEnv }).stdout
-    );
-    assert.equal(minimalCastJson.ok, true);
-    assert.equal(minimalCastJson.noSharedVoice, true);
-    assert.equal(minimalCastJson.castMetadataComplete, false);
-    assert.equal(minimalCastJson.oneToOneStrict, false);
-
-    // R3: credential-like memberId must fail without echoing the secret
-    const fakeSecretId = 'sk' + '-1234567890abcdef1234567890';
-    const secretMemberPlan = writeCastPlan('secret-member.json', {
-      version: 1,
-      roles: { narrator: { voiceId: voiceA, model: modelPlus, authorized: true, memberId: fakeSecretId } },
-      chapters: [{ id: 'c1', role: 'narrator', text: '测试。' }],
-    });
-    const secretMemberRes = runNode([voiceScript, 'check-cast', '--plan', secretMemberPlan], 'cinema-voice reject secret-like memberId', {
-      env: offlineEnv,
-      allowFailure: true,
-    });
-    assert.notEqual(secretMemberRes.status, 0);
-    assert.ok(!secretMemberRes.stdout.includes(fakeSecretId) && !secretMemberRes.stderr.includes(fakeSecretId));
-
-    // M14 single-voice default check-cast: omitting roles must report single-voice & oneToOneStrict=false
-    const soloCastPlan = writeCastPlan('solo-cast.json', {
-      version: 1,
-      chapters: [{ id: 'c1', text: '单默认音色测试。' }],
-    });
-    const soloCastJson = JSON.parse(
-      runNode([voiceScript, 'check-cast', '--voice-id', voiceA, '--model', modelPlus, '--plan', soloCastPlan], 'cinema-voice check-cast single default voice', { env: offlineEnv }).stdout
-    );
-    assert.equal(soloCastJson.ok, true);
-    assert.equal(soloCastJson.castMode, 'single-voice');
-    assert.equal(soloCastJson.noSharedVoice, null);
-    assert.equal(soloCastJson.castMetadataComplete, false);
-    assert.equal(soloCastJson.oneToOneStrict, false);
-
-    const sharedVoicePlan = writeCastPlan('shared-voice.json', {
-      version: 1,
-      roles: {
-        narrator: { voiceId: voiceA, model: modelPlus, authorized: true, roleName: '甲角色', memberId: 'zhangsan', memberName: '张三', sampleSha256: hashA },
-        guest: { voiceId: voiceA, model: modelPlus, authorized: true, roleName: '乙角色', memberId: 'zhangsan', memberName: '张三', sampleSha256: hashA },
-      },
-      chapters: [
-        { id: 'c1', role: 'narrator', text: '台词一。' },
-        { id: 'c2', role: 'guest', text: '台词二。' },
-      ],
-    });
-    const sharedRejected = runNode([voiceScript, 'check-cast', '--plan', sharedVoicePlan], 'cinema-voice reject shared voice by default', {
-      env: offlineEnv,
-      allowFailure: true,
-    });
-    assert.notEqual(sharedRejected.status, 0);
-    const sharedAllowed = runNode([voiceScript, 'check-cast', '--plan', sharedVoicePlan, '--allow-shared-voice'], 'cinema-voice allow explicit shared voice', {
-      env: offlineEnv,
-    });
-    assert.equal(JSON.parse(sharedAllowed.stdout).oneToOneStrict, false);
-
-    const duplicateMemberPlan = writeCastPlan('dup-member.json', {
-      version: 1,
-      roles: {
-        narrator: { voiceId: voiceA, model: modelPlus, authorized: true, roleName: '主讲', memberId: 'zhangsan', memberName: '张三' },
-        student: { voiceId: voiceB, model: modelFlash, authorized: true, roleName: '学员', memberId: 'zhangsan', memberName: '李四' },
-      },
-      chapters: [
-        { id: 'c1', role: 'narrator', text: '台词一。' },
-        { id: 'c2', role: 'student', text: '台词二。' },
-      ],
-    });
-    assert.notEqual(
-      runNode([voiceScript, 'check-cast', '--plan', duplicateMemberPlan], 'cinema-voice reject duplicate memberId', {
-        env: offlineEnv,
-        allowFailure: true,
-      }).status,
-      0
-    );
-
-    const unusedRolePlan = writeCastPlan('unused-role.json', {
-      version: 1,
-      roles: {
-        narrator: { voiceId: voiceA, model: modelPlus, authorized: true, roleName: '主讲人', memberId: 'zhangsan' },
-        student: { voiceId: voiceB, model: modelFlash, authorized: true, roleName: '学员', memberId: 'lisi' },
-      },
-      chapters: [{ id: 'c1', role: 'narrator', text: '仅主讲人台词。' }],
-    });
-    assert.notEqual(
-      runNode([voiceScript, 'check-cast', '--plan', unusedRolePlan], 'cinema-voice reject unused role by default', {
-        env: offlineEnv,
-        allowFailure: true,
-      }).status,
-      0
-    );
-    const unusedAllowed = runNode([voiceScript, 'check-cast', '--plan', unusedRolePlan, '--allow-unused-roles'], 'cinema-voice allow partial scene cast', {
-      env: offlineEnv,
-    });
-    assert.equal(JSON.parse(unusedAllowed.stdout).allowUnusedRoles, true);
-
-    const upperHashPlan = writeCastPlan('upper-sha-cast.json', {
-      version: 1,
-      roles: {
-        narrator: { voiceId: voiceA, model: modelPlus, authorized: true, roleName: '主讲人', memberId: 'zhangsan', sampleSha256: hashA.toUpperCase() },
-        student: { voiceId: voiceB, model: modelFlash, authorized: true, roleName: '学员', memberId: 'lisi', sampleSha256: hashB.toUpperCase() },
-      },
-      chapters: [{ id: 'c1', role: 'narrator', text: '甲。' }, { id: 'c2', role: 'student', text: '乙。' }],
-    });
-    const upperCastJson = JSON.parse(runNode([voiceScript, 'check-cast', '--plan', upperHashPlan], 'cinema-voice accept uppercase sha256', { env: offlineEnv }).stdout);
-    assert.equal(upperCastJson.cast[0].sampleSha256, hashA);
-
-    const dupCaseHashPlan = writeCastPlan('dup-case-sha.json', {
-      version: 1,
-      roles: {
-        narrator: { voiceId: voiceA, model: modelPlus, authorized: true, roleName: '甲', memberId: 'zhangsan', sampleSha256: hashA },
-        student: { voiceId: voiceB, model: modelFlash, authorized: true, roleName: '乙', memberId: 'lisi', sampleSha256: hashA.toUpperCase() },
-      },
-      chapters: [{ id: 'c1', role: 'narrator', text: '甲。' }, { id: 'c2', role: 'student', text: '乙。' }],
-    });
-    assert.notEqual(
-      runNode([voiceScript, 'check-cast', '--plan', dupCaseHashPlan], 'cinema-voice reject case-variant duplicate sha256', {
-        env: offlineEnv,
-        allowFailure: true,
-      }).status,
-      0
-    );
-
-    const secretCastPlan = writeCastPlan('secret-cast.json', {
-      version: 1,
-      roles: { narrator: { voiceId: voiceA, model: modelPlus, authorized: true, roleName: '主讲人', memberId: 'zhangsan' } },
-      chapters: [{ id: 'c1', role: 'narrator', text: '台词', instruction: 'sk' + '-1234567890abcdef1234567890' }],
-    });
-    assert.notEqual(
-      runNode([voiceScript, 'check-cast', '--plan', secretCastPlan], 'cinema-voice reject secret in check-cast', {
-        env: offlineEnv,
-        allowFailure: true,
-      }).status,
-      0
-    );
-    console.log('VOICE_CAST_GUARD_OK=1');
+    checkDistribution(wfTemp,runNode,runMediaBin);
 
     // 1. project-pack.mjs regression (portable bundle, verification, tamper detection, privacy & dependency guards)
     const packScript = path.join(SCRIPT_DIR, 'project-pack.mjs');
@@ -2641,7 +2541,8 @@ function runStudioRegression() {
     assert.ok(browser?.executable, '发布前须使用本机 Chrome 或 Edge 运行离线审片回归');
     args.push(typeRoot, browser.executable);
   }
-  execFileSync(process.execPath, args, { stdio: 'inherit', timeout: 900000 });
+  // 发布检查额外运行高保真预演、智能区域重绘和多路逐帧对照。
+  execFileSync(process.execPath, args, { stdio: 'inherit', timeout: releaseMode ? 1_500_000 : 900_000 });
 }
 
 if (verificationMode === 'workflow') {
@@ -2804,7 +2705,7 @@ function resolveSystemBrowser() {
 }
 
 const SKIP_DIRS = new Set(['.git', 'node_modules', 'scratch', 'dist', 'out', '__pycache__', '.mimosa']);
-const TEXT_EXTS = new Set(['.ts', '.tsx', '.mjs', '.js', '.py', '.md', '.json', '.svg', '.gitattributes', '.txt']);
+const TEXT_EXTS = new Set(['.ts', '.tsx', '.cts', '.cjs', '.mjs', '.js', '.py', '.md', '.json', '.svg', '.gitattributes', '.txt']);
 
 const allFiles = [];
 (function walk(dir) {
@@ -3208,7 +3109,7 @@ for (const skMdPath of skillMdFiles) {
     const subDir = path.join(skDir, subDirName);
     if (!fs.existsSync(subDir)) continue;
     for (const ent of fs.readdirSync(subDir, { withFileTypes: true })) {
-      if (!ent.isFile() || !/\.(ts|tsx|py|mjs)$/.test(ent.name)) continue;
+      if (!ent.isFile() || !/\.(ts|tsx|py|mjs|cjs|cts)$/.test(ent.name)) continue;
       skillAssetCount++;
       assert.ok(skText.includes(ent.name), `Skill asset '${skName}/${subDirName}/${ent.name}' is not documented in skills/${skName}/SKILL.md`);
     }
@@ -3458,6 +3359,17 @@ if (typeRoot) {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 
+  // 验证器把本地 TS 转成 CommonJS，Three.js 及其扩展统一使用同一套 ES 模块。
+  const threeModules = new Map();
+  if (hasThreeRuntime) {
+    const pkg = path.resolve(path.dirname(resolvePkgEntry('three')), '..');
+    const moduleEntry = JSON.parse(fs.readFileSync(path.join(pkg,'package.json'),'utf8')).module;
+    threeModules.set('three', await import(pathToFileURL(path.resolve(pkg,moduleEntry)).href));
+    for (const sub of ['loaders/DRACOLoader.js','loaders/GLTFLoader.js','utils/SkeletonUtils.js']) {
+      const spec = 'three/examples/jsm/' + sub;
+      threeModules.set(spec, await import(pathToFileURL(resolvePkgEntry(spec)).href));
+    }
+  }
   const loadTsModule = (absPath) => {
     const src = fs.readFileSync(absPath, 'utf8');
     const transpiled = ts.transpileModule(src, {
@@ -3472,6 +3384,7 @@ if (typeRoot) {
     const mod = { exports: {} };
     const dir = path.dirname(absPath);
     const localReq = (spec) => {
+      if (threeModules.has(spec)) return threeModules.get(spec);
       if (spec === 'react' || spec === 'remotion') return reqRef(resolvePkgEntry(spec));
       if (spec.startsWith('.')) {
         for (const ext of ['.ts', '.tsx', '.js', '']) {
@@ -3495,6 +3408,37 @@ if (typeRoot) {
   const psk = loadTsModule(path.join(PLUGIN_ROOT, 'skills/webgl2-sdf-particle-sculpture/resources/PoseSequenceKinematics.ts'));
   const ct = loadTsModule(path.join(PLUGIN_ROOT, 'skills/remotion-cinema-pipeline/resources/CinemaTransitions.tsx'));
   const tsync = loadTsModule(path.join(PLUGIN_ROOT, 'skills/remotion-cinema-pipeline/resources/TimelineSync.ts'));
+  const framing = loadTsModule(path.join(PLUGIN_ROOT,'skills/remotion-cinema-pipeline/resources/CinemaComposition.tsx'));
+  const overlap = (a,b) => a.left < b.left+b.width && a.left+a.width > b.left &&
+    a.top < b.top+b.height && a.top+a.height > b.top;
+  let layouts = 0, moves = 0;
+  for (const [w,h] of [[1920,1080],[1080,1920],[1080,1440],[1080,1080],[2520,1080]]) {
+    for (const scale of [1, .5, .25, 2]) {
+      const width = w*scale, height = h*scale;
+      const profile = framing.inferFrameProfile(width,height);
+      const base = framing.composeFrame(width,height,profile);
+      for (const focusX of [0,.05,.41,.42,.5,.95,1]) for (const focusY of [0,.05,.41,.42,.5,.95,1]) {
+        const scene = {title:'潮汐的刻度'.repeat(14),visual:{src:'subject.png',focusX,focusY}};
+        const {subject,heading,captions,safe,camera} = framing.composeFrame(width,height,profile,scene);
+        for (const box of [subject,heading,captions]) {
+          assert.ok(box.left>=safe.left && box.top>=safe.top && box.width>0 && box.height>0);
+          assert.ok(box.left+box.width<=safe.left+safe.width && box.top+box.height<=safe.top+safe.height);
+        }
+        assert.ok(!overlap(subject,heading) && !overlap(heading,captions) && !overlap(subject,captions));
+        assert.deepEqual(captions,base.captions);
+        assert.ok(heading.width*heading.height > base.heading.width*base.heading.height);
+        assert.equal(w>h ? subject.left<heading.left : subject.top<heading.top, (w>h ? focusX : focusY)<.42);
+        for (let j=0;j<4;j++) for (let k=0;k<=10;k++) {
+          const pose = framing.shotMotion(j,k/10,{camera});
+          const {dx,dy} = framing.focusMotion(focusX,focusY,pose);
+          assert.ok(focusX+dx>=.06-1e-9 && focusX+dx<=.94+1e-9 && focusY+dy>=.06-1e-9 && focusY+dy<=.94+1e-9);
+          moves++;
+        }
+        layouts++;
+      }
+    }
+  }
+  console.log(`ADAPTIVE_FRAME_OK=1 layouts=${layouts} moves=${moves}`);
   const csp = loadTsModule(path.join(PLUGIN_ROOT, 'skills/webgl2-shader-cinema/resources/CinemaShaderPresets.ts'));
   const tsMod = loadTsModule(path.join(PLUGIN_ROOT, 'skills/webgl2-shader-cinema/resources/TerrainSandboxCanvas.tsx'));
   const kmk = loadTsModule(path.join(PLUGIN_ROOT, 'skills/motion-graphics-and-data-viz/resources/KineticMotionKit.tsx'));
@@ -3507,6 +3451,9 @@ if (typeRoot) {
   assert.equal(galaxyBuf.length / 8, 9880);
   for (let i = 0; i < galaxyBuf.length; i++) assert.ok(Number.isFinite(galaxyBuf[i]));
   assert.equal(ct.CinemaTransitionDirector({ sec: 2.0, events: [{ t: 2.0, halfDur: 0, kind: 'dawn-part' }] }), null);
+  assert.equal(ct.CinemaTransitionDirector({sec:2,events:[{t:2,halfDur:0.45,kind:'ink-scroll',strength:0}]}),null);
+  assert.ok(ct.CinemaTransitionDirector({sec:2,events:[{t:2,halfDur:0.45,kind:'ink-scroll',strength:0.6}]}));
+  assert.equal(ct.CinemaShot({sec:1.99,startSec:0,endSec:2,inType:'none',outType:'rack-push',outDur:0,outLingerDur:0,outOverlap:false,children:'clip'}).props.style.opacity,1);
   const overlapOut = ct.CinemaShot({
     sec: 10.70,
     startSec: 0,
@@ -4125,6 +4072,10 @@ if (typeRoot) {
   assert.equal(effGlobal.scenes[0].endSec, 6);
   assert.equal(effGlobal.scenes[1].endSec, 12);
   assert.equal(effGlobal.contentDurationSec, 14);
+  const reservedScene = [{ id: 'credit', startSec: 0, endSec: 2 }];
+  assert.throws(() => tsync.resolveEffectiveScenes(reservedScene, {}, 2), /保留镜头 ID/);
+  assert.throws(() => tsync.exportShotSheetCsv(reservedScene, 30, {showCredit:true, creditDurationSec:3}), /保留镜头 ID/);
+  assert.throws(() => tsync.exportShotSheetJson(reservedScene, 30, {showCredit:false}), /保留镜头 ID/);
   const fidParse = tsync.parseChoiceShorthand('fidelity=sculptural,act-1.fidelity=photoreal', ['act-1']);
   assert.equal(fidParse.errors.length, 0);
   assert.equal(fidParse.fidelity, 'sculptural');
@@ -4927,7 +4878,8 @@ if (typeRoot) {
       if (genRes.status === 0 && fs.existsSync(silentMp4)) {
         const g4Deny = spawnSync(
           process.execPath,
-          [path.join(SCRIPT_DIR, 'qa-gate-runner.mjs'), 'gate4', silentMp4, '--project', typeRoot],
+          // 只审计样片所在的临时工程。typeRoot 只提供依赖，不应决定样片的交付状态。
+          [path.join(SCRIPT_DIR, 'qa-gate-runner.mjs'), 'gate4', silentMp4, '--project', orderDir],
           { encoding: 'utf8' }
         );
         assert.notEqual(g4Deny.status, 0, 'Gate 4 must reject digital-silent MP4');
@@ -4935,11 +4887,20 @@ if (typeRoot) {
 
         const g4Allow = spawnSync(
           process.execPath,
-          [path.join(SCRIPT_DIR, 'qa-gate-runner.mjs'), 'gate4', silentMp4, '--project', typeRoot, '--allow-silent'],
+          [path.join(SCRIPT_DIR, 'qa-gate-runner.mjs'), 'gate4', silentMp4, '--project', orderDir, '--allow-silent'],
           { encoding: 'utf8' }
         );
         assert.equal(g4Allow.status, 0, `Gate 4 --allow-silent failed: ${g4Allow.stderr || ''}`);
         assert.ok((g4Allow.stdout || '').includes('GATE4_DELIVERY_PASS=1'));
+        const dirtyFixture = path.join(orderDir, 'gate4-dirty');
+        fs.mkdirSync(path.join(dirtyFixture, 'scratch'), { recursive:true });
+        const dirty = spawnSync(process.execPath,
+          [path.join(SCRIPT_DIR,'qa-gate-runner.mjs'), 'gate4', silentMp4, '--project', dirtyFixture, '--allow-silent'],
+          { encoding:'utf8' });
+        assert.equal(dirty.status, 1, 'Gate 4 must still reject the selected project with scratch/');
+        assert.match(dirty.stdout, /GATE4_DELIVERY_PASS=0/);
+        assert.match(dirty.stderr, /Dirty scratch/);
+        console.log('GATE4_PROJECT_ISOLATION_OK=1');
         console.log('GATE4_SILENT_MP4_BLOCKED=1');
       } else {
         throw new Error(`Bundled ffmpeg failed generating synthetic silent MP4: ${genRes.stderr || genRes.stdout}`);
@@ -4989,7 +4950,7 @@ if (typeRoot) {
       }
       const tpGate = spawnSync(
         process.execPath,
-        [path.join(SCRIPT_DIR, 'qa-gate-runner.mjs'), 'gate4', tpMp4, '--project', typeRoot, '--report', tpRep],
+        [path.join(SCRIPT_DIR, 'qa-gate-runner.mjs'), 'gate4', tpMp4, '--project', orderDir, '--report', tpRep],
         { encoding: 'utf8' }
       );
       assert.notEqual(tpGate.status, 0, 'Gate 4 must reject low-sample-peak / high-true-peak trap MP4');

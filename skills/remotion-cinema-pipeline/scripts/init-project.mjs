@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 /**
- * 纯码影业 · 跨平台一键 Remotion 新项目起盘脚手架（init-project.mjs v3.30.1）
+ * 纯码影业 · 跨平台一键 Remotion 新项目起盘脚手架（init-project.mjs v4.0.0）
  * 零外部 npm 依赖，适用于 Windows / macOS / Linux：
- * - 双模板起盘：'--template general' | '--template red-microcourse'，原子暂存 + `--force` 类型冲突预检与备份回滚；
+ * - 模板起盘：'--template general' | '--template red-microcourse'，原子暂存 + `--force` 类型冲突预检与备份回滚；
  * - 依赖/浏览器/FFmpeg 零重复下载复用：生成 pnpm-workspace.yaml（兼容 pnpm v10/v11 自动放行 esbuild 硬链接秒装）、remotion.config.ts 自动检测并复用本机 Chrome/Edge（chrome-for-testing 模式跳过 ~130 MB 无头浏览器重复下载），支持 `--install` 与 `--pm auto|pnpm|npm`；
  * - 按镜头混搭与全 4 幕单镜精细调速：MainCompositionProps 支持 sceneVariants + sceneOverrides（fontPreset/配色/paceMultiplier/cameraPace/elementPace/durationScale）；
- * - 同一剧本多版本同源发行：Root.tsx 动态解析 durationScale 与 showCredit 精确计算 durationInFrames，并同源注册 MainComposition + Landscape / Vertical / Square；
+ * - 同一剧本多版本同源发行：Root.tsx 动态解析 durationScale 与 showCredit 精确计算 durationInFrames，并同源注册 MainComposition + Landscape / Vertical / Feed / Square / Cinema；
  * - 竖屏自动切换跟随路线局部运镜并抬高主标牌与字幕安全区，按实际使用变体懒构建点云缓冲；
  * - 内置 --self-test 全量覆盖 minimal / 2d / 3d / all@9:16 / red-microcourse 5 套真实 tsc 编译 + 缺资源与 --force 冲突双负向回滚。
  */
@@ -24,11 +24,15 @@ const PLUGIN_NOTICE_NAME = 'LICENSE.remotion-cinema-studio';
 const ASPECT_MAP = {
   '16:9': { width: 1920, height: 1080 },
   '9:16': { width: 1080, height: 1920 },
+  '3:4': { width: 1080, height: 1440 },
   '1:1': { width: 1080, height: 1080 },
-  '21:9': { width: 2560, height: 1080 },
+  '21:9': { width: 2520, height: 1080 },
 };
 
 const MINIMAL_ENGINES = [
+  'skills/remotion-cinema-pipeline/resources/CinemaGeometry.cjs',
+  'skills/remotion-cinema-pipeline/resources/CinemaGeometry.d.cts',
+  'skills/remotion-cinema-pipeline/resources/CinemaComposition.tsx',
   'skills/remotion-cinema-pipeline/resources/TimelineSync.ts',
   'skills/remotion-cinema-pipeline/resources/CinemaTransitions.tsx',
   'skills/remotion-cinema-pipeline/resources/CinemaTypography.tsx',
@@ -173,6 +177,7 @@ function buildMainCompositionLight(templateName) {
   return `import React, { useMemo } from 'react';
 import { AbsoluteFill, useCurrentFrame, useVideoConfig } from 'remotion';
 import { FontLoader } from './components/FontLoader';
+import { CinemaFrameProvider, CinemaSubject, MotionStudy, useCinemaFrame } from './engine/CinemaComposition';
 import { CinemaShot, CinemaTransitionDirector, OpticalSeamEvent } from './engine/CinemaTransitions';
 import { CinemaLetterbox, CinemaSubtitles, CinemaTitle, TypographyPairingPreset } from './engine/CinemaTypography';
 import { CreditThemePreset, LightDotCreditCard } from './engine/LightDotCreditCard';
@@ -188,7 +193,7 @@ import {
   CREDIT_DURATION_SEC,
   MainCompositionProps,
   SceneOverrideSpec,
-  SCENES,
+  SCENES as DEFAULT_SCENES,
   StoryScene,
   SUBTITLE_CUES,
   VariantId,
@@ -292,7 +297,8 @@ const VARIANT_LOOKS: Record<VariantId, VariantLook> = {
   },
 };
 
-export const MainComposition: React.FC<MainCompositionProps> = ({
+export const MainComposition: React.FC<MainCompositionProps & { cinemaScenes?: typeof DEFAULT_SCENES }> = ({
+  cinemaScenes: SCENES = DEFAULT_SCENES,
   variant,
   showCredit,
   creditText,
@@ -324,12 +330,13 @@ export const MainComposition: React.FC<MainCompositionProps> = ({
         d?: number
       ) => EffectiveTimelineResult<StoryScene>
     )(SCENES, effMap, CONTENT_DURATION_SEC);
-  }, [sceneOverrides]);
+  }, [SCENES, sceneOverrides]);
   const scenes = timelineResolved.scenes;
   const effectiveContentDur = timelineResolved.contentDurationSec;
   const effectiveCues = useMemo(() => timelineResolved.remapCues(SUBTITLE_CUES), [timelineResolved]);
   const active = getActiveScene(sec, scenes);
   const safeZone = getAspectSafeZone(width, height);
+  const autoLayout = useCinemaFrame();
 
   const resolveSceneVariant = (sceneId: string): VariantId =>
     getEffOverride(sceneId).variant ?? sceneVariants?.[sceneId] ?? variant;
@@ -355,7 +362,8 @@ export const MainComposition: React.FC<MainCompositionProps> = ({
     return {
       t: s.startSec,
       halfDur: Math.min(0.45, Math.min(prevDur, curDur) * 0.35),
-      kind: seamKinds[idx % seamKinds.length],
+      kind: nextOv.light && nextOv.light !== 'none' ? nextOv.light : seamKinds[idx % seamKinds.length],
+      strength: nextOv.light === 'none' || (!nextOv.light && (nextOv.transition === 'none' || nextOv.transitionFrames === 0)) ? 0 : nextOv.strength,
       tintRgb: parseCssColorToRgbTuple(nextOv.secondaryColor ?? nextOv.accentColor),
     };
   });
@@ -385,12 +393,13 @@ export const MainComposition: React.FC<MainCompositionProps> = ({
         const scFont = resolveSceneFont(scene.id);
         const pace = resolveScenePacing(scOv);
         const dur = Math.max(0.05, scene.endSec - scene.startSec);
-        const effectiveIn = Math.min(dur * 0.35, 0.85 / pace.elementPace);
+        const effectiveIn = Math.min(dur * 0.35, scOv.transitionFrames === undefined ? 0.85 / pace.elementPace : Math.min(3.4, scOv.transitionFrames / fps));
         const effectiveOut = Math.min(dur * 0.35, 0.85);
         const nextScene = idx < scenes.length - 1 ? scenes[idx + 1] : null;
         const nextPace = nextScene ? resolveScenePacing(getEffOverride(nextScene.id)) : null;
         const nextDur = nextScene ? Math.max(0.05, nextScene.endSec - nextScene.startSec) : 0;
-        const nextInDur = nextScene && nextPace ? Math.min(nextDur * 0.35, 0.85 / nextPace.elementPace) : 0;
+        const nx=nextScene ? getEffOverride(nextScene.id) : {};
+        const nextInDur = nextScene && nextPace ? Math.min(nextDur * 0.35, nx.transitionFrames === undefined ? 0.85 / nextPace.elementPace : Math.min(3.4,nx.transitionFrames/fps)) : 0;
         const titlePad = propPad(0.12, dur);
         const [titleStart, titleEnd] = safeRange(
           scene.startSec + Math.min(dur * 0.25, titlePad / pace.elementPace),
@@ -404,14 +413,17 @@ export const MainComposition: React.FC<MainCompositionProps> = ({
             startSec={scene.startSec}
             endSec={scene.endSec}
             inDur={effectiveIn}
-            outDur={effectiveOut}
+            outDur={nx.transitionFrames === undefined ? effectiveOut : nextInDur}
             outLingerDur={nextInDur}
-            inType={idx === 0 ? 'ink-dip' : cuts[idx % cuts.length]}
-            outType={idx === scenes.length - 1 ? 'sun-bloom' : cuts[(idx + 1) % cuts.length]}
-            outOverlap={idx < scenes.length - 1}
+            inType={idx === 0 ? 'ink-dip' : scOv.transition ?? cuts[idx % cuts.length]}
+            outType={idx === scenes.length - 1 ? 'sun-bloom' : nx.transition ?? cuts[(idx + 1) % cuts.length]}
+            outOverlap={idx < scenes.length - 1 && nx.transition !== 'none' && nx.transitionFrames !== 0}
             zIndex={10 + idx}
           >
-            {scSecondary && (
+            <CinemaFrameProvider scene={scene} profile={autoLayout?.profile}>
+            {scene.visual ? <CinemaSubject scene={scene} index={idx} progress={(sec - scene.startSec) / dur} accent={scAccent} /> :
+              autoLayout && <MotionStudy layout={autoLayout} scene={scene} index={idx} progress={(sec - scene.startSec) / dur} />}
+            {scSecondary && !autoLayout && (
               <AbsoluteFill style={{ pointerEvents: 'none', zIndex: 18 }}>
                 <div
                   style={{
@@ -438,11 +450,12 @@ export const MainComposition: React.FC<MainCompositionProps> = ({
               inDur={Math.min(0.85, dur * 0.35)}
               outDur={Math.min(0.65, dur * 0.30)}
               align={safeZone.isPortrait ? 'center' : 'left'}
-              tone={scLook.tone}
+              tone={scene.visual ? 'dark-bg' : scLook.tone}
               accentColor={scAccent}
               fontPreset={scFont}
               zIndex={20}
             />
+            </CinemaFrameProvider>
           </CinemaShot>
         );
       })}
@@ -451,7 +464,7 @@ export const MainComposition: React.FC<MainCompositionProps> = ({
       {active && (
         <CinemaSubtitles
           cues={effectiveCues}
-          tone={look.tone}
+          tone={active.scene.visual ? 'dark-bg' : look.tone}
           bottomSafePx={activeSubBottom}
           fontPreset={activeFont}
           maxWidthPct={safeZone.subtitleMaxWidthPct}
@@ -459,7 +472,7 @@ export const MainComposition: React.FC<MainCompositionProps> = ({
         />
       )}
 
-      {!safeZone.isPortrait && look.letterboxAspect > 0 && sec < effectiveContentDur && (
+      {!autoLayout && !safeZone.isPortrait && look.letterboxAspect > 0 && sec < effectiveContentDur && (
         <CinemaLetterbox aspectRatio={look.letterboxAspect} zIndex={overlayBaseZ + 23} />
       )}
 
@@ -484,6 +497,7 @@ function buildMainCompositionFull(templateName, includeThree = false) {
   return `import React, { useMemo } from 'react';
 import { AbsoluteFill, interpolate, useCurrentFrame, useVideoConfig } from 'remotion';
 import { FontLoader } from './components/FontLoader';
+import { CinemaFrameProvider, CinemaSubject, useCinemaFrame } from './engine/CinemaComposition';
 import { AtmosphereLayer } from './engine/AtmosphereLayer';
 import { CameraRigOptions, cameraToShaderUniforms, evaluateCameraRig } from './engine/CinemaCameraRig';
 import {
@@ -522,7 +536,7 @@ import {
   FidelityId,
   MainCompositionProps,
   SceneOverrideSpec,
-  SCENES,
+  SCENES as DEFAULT_SCENES,
   StoryScene,
   SUBTITLE_CUES,
   VariantId,
@@ -622,7 +636,8 @@ const makeTerrainPeaks = (v: VariantId): TerrainPeak[] => [
   { x: 1.05, z: 0.35, height: 0.68, crag: v === 'E' ? 0.02 : 0.14 },
 ];
 
-const makeRoutes = (prog: number, accentRgb?: TerrainVec3, secondaryRgb?: TerrainVec3): TerrainRoute[] => [
+const makeRoutes = (sc: StoryScene, prog: number, accentRgb?: TerrainVec3, secondaryRgb?: TerrainVec3): TerrainRoute[] =>
+  sc.routes ? sc.routes.map(route=>({...route,progress:prog})) : ${isRed} ? [] : [
   {
     from: [-0.95, 0.45],
     control: [-0.35, 0.72],
@@ -675,6 +690,16 @@ const DynamicSceneShot: React.FC<DynamicSceneShotProps> = ({
   ascendRibbonBuf,
 }) => {
   const scDur = Math.max(0.05, sc.endSec - sc.startSec);
+  const framing = useCinemaFrame();
+  if (sc.visual) {
+    const pad = Math.min(0.12, scDur * 0.08);
+    return <>
+      <CinemaSubject scene={sc} index={idx} progress={(sec - sc.startSec) / scDur} accent={scAccent} />
+      <CinemaTitle eyebrow={sc.eyebrow} title={sc.title} subtitle={sc.subtitle}
+        startSec={sc.startSec + pad} endSec={sc.endSec - pad} inDur={Math.min(.6, scDur*.27)}
+        outDur={Math.min(.4, scDur*.23)} accentColor={scAccent} fontPreset={scFont} />
+    </>;
+  }
   const scCamSec = samplePacedSceneSec(sec, sc, scPace.cameraPace);
   const scElSec = samplePacedSceneSec(sec, sc, scPace.elementPace);
   const rigOpts: CameraRigOptions = { handheld: 0.005, intent: 'pass-through', allowOvershoot: false };
@@ -683,8 +708,8 @@ const DynamicSceneShot: React.FC<DynamicSceneShotProps> = ({
 
   if (masterKind === 0) {
     const hasFigure = scVar === 'A' || scVar === 'B' || scVar === 'E';
-    const heroTargetX = hasFigure && isLandscape ? -1.22 : 0;
-    const heroPosShiftX = hasFigure && isLandscape ? -0.35 : 0;
+    const heroTargetX = hasFigure && isLandscape ? -1.22 * (framing?.camera.depth ?? 1) : 0;
+    const heroPosShiftX = hasFigure && isLandscape ? -0.35 * (framing?.camera.depth ?? 1) : 0;
     const t0 = sc.startSec;
     const t1 = t0 + Math.max(0.01, scDur * 0.55);
     const t2 = Math.max(t1 + 0.01, sc.endSec);
@@ -716,11 +741,11 @@ const DynamicSceneShot: React.FC<DynamicSceneShotProps> = ({
       [0.22, 1],
       { extrapolateLeft: 'clamp', extrapolateRight: 'clamp' }
     );
-    const pins: TerrainPin[] = [
+    const pins: TerrainPin[] = sc.pins ?? (${isRed} ? [] : [
       { x: -0.95, z: 0.45, label: '起点 · A', sublabel: 'Node 01', appearSec: sc.startSec + Math.min(0.2, scDur * 0.10) / scPace.elementPace },
       { x: 0.15, z: -0.25, label: '核心高地 · B', sublabel: 'Peak 02', appearSec: sc.startSec + Math.min(0.4, scDur * 0.22) / scPace.elementPace },
       { x: 1.05, z: 0.35, label: '终达枢纽 · C', sublabel: 'Target 03', appearSec: sc.startSec + Math.min(0.6, scDur * 0.34) / scPace.elementPace },
-    ];
+    ]);
     const coalesce = interpolate(
       scElSec,
       safeRange(sc.startSec, sc.startSec + Math.min(1.6, scDur * 0.65)),
@@ -737,7 +762,7 @@ const DynamicSceneShot: React.FC<DynamicSceneShotProps> = ({
         {scVar === 'C' ? (
           <TerrainSandboxCanvas
             peaks={makeTerrainPeaks(scVar)}
-            routes={makeRoutes(routeProg, scAccentRgb, scSecondaryRgb)}
+            routes={makeRoutes(sc, routeProg, scAccentRgb, scSecondaryRgb)}
             pins={pins}
             camera={camSandbox}
             theme={resolveSandboxTheme(scVar)}
@@ -829,7 +854,7 @@ const DynamicSceneShot: React.FC<DynamicSceneShotProps> = ({
           />
         )}
 
-        {scVar === 'B' || ${isRed} ? (
+        {!framing && (scVar === 'B' || ${isRed}) ? (
           <MetallicSheenTitle
             eyebrow={sc.eyebrow}
             title={sc.title}
@@ -887,11 +912,11 @@ const DynamicSceneShot: React.FC<DynamicSceneShotProps> = ({
       [0, 1],
       { extrapolateLeft: 'clamp', extrapolateRight: 'clamp' }
     );
-    const pins: TerrainPin[] = [
+    const pins: TerrainPin[] = sc.pins ?? (${isRed} ? [] : [
       { x: -0.95, z: 0.45, label: '起点 · A', sublabel: 'Node 01', appearSec: sc.startSec + Math.min(0.2, scDur * 0.10) / scPace.elementPace },
       { x: 0.15, z: -0.25, label: '核心高地 · B', sublabel: 'Peak 02', appearSec: sc.startSec + Math.min(0.6, scDur * 0.28) / scPace.elementPace },
       { x: 1.05, z: 0.35, label: '终达枢纽 · C', sublabel: 'Target 03', appearSec: sc.startSec + Math.min(1.0, scDur * 0.46) / scPace.elementPace },
-    ];
+    ]);
     const statInPad = propPad(0.25, scDur);
     const statOutPad = propPad(0.20, scDur);
     const [statStart, statEnd] = safeRange(
@@ -902,14 +927,17 @@ const DynamicSceneShot: React.FC<DynamicSceneShotProps> = ({
       <>
         <TerrainSandboxCanvas
           peaks={makeTerrainPeaks(scVar)}
-          routes={makeRoutes(routeProg, scAccentRgb, scSecondaryRgb)}
+          routes={makeRoutes(sc, routeProg, scAccentRgb, scSecondaryRgb)}
           pins={pins}
           camera={camSandbox}
           theme={resolveSandboxTheme(scVar)}
           palette={scSecondaryRgb ? { contourColor: scSecondaryRgb, pinAccent: scSecondary ?? scAccent } : undefined}
           zIndex={12}
         />
-        <FramelessContrastStat
+        {framing ? (
+          <CinemaTitle eyebrow={sc.eyebrow} title={sc.title} subtitle={sc.subtitle} startSec={statStart} endSec={statEnd}
+            accentColor={scAccent} fontPreset={scFont} tone={scVar === 'D' ? 'light-bg' : 'dark-bg'} zIndex={24} />
+        ) : <FramelessContrastStat
           metric={String(idx + 1).padStart(2, '0')}
           headline={sc.title}
           description={sc.subtitle}
@@ -921,12 +949,33 @@ const DynamicSceneShot: React.FC<DynamicSceneShotProps> = ({
           accentColor={scAccent}
           fontPreset={scFont}
           zIndex={24}
-        />
+        />}
       </>
     );
   }
 
   if (masterKind === 2) {
+    if (framing) {
+      const pad = Math.min(.15, scDur * .08);
+      const progress = Math.max(0, Math.min(1, (scElSec - sc.startSec) / scDur));
+      return <>
+        <CinemaTitle eyebrow={sc.eyebrow} title={sc.title} subtitle={sc.subtitle}
+          startSec={sc.startSec + pad} endSec={sc.endSec - pad} inDur={Math.min(.6, scDur*.27)}
+          outDur={Math.min(.4, scDur*.23)} tone={scVar === 'D' ? 'light-bg' : 'dark-bg'}
+          accentColor={scAccent} fontPreset={scFont} zIndex={24} />
+        <div data-cinema-role="subject" style={{ position:'absolute', ...framing.subject, display:'grid',
+          placeItems:'center', color:scSecondary ?? scAccent, zIndex:18 }}>
+          <svg width="100%" height="100%" viewBox="0 0 480 300" aria-hidden="true">
+            {Array.from({length: 24}, (_, i) => {
+              const h = (50 + 138 * Math.pow(Math.sin(i * .24), 2)) * Math.max(0, Math.min(1, progress * 3 - i / 14));
+              return <rect key={i} x={15 + 19 * i} y={250 - h} width="11" height={h} rx="5"
+                fill="currentColor" opacity={.25 + i / 34} />;
+            })}
+            <path d="M 14 265 H 466" stroke="currentColor" strokeWidth="2" />
+          </svg>
+        </div>
+      </>;
+    }
     ${isRed ? `const tpInPad = propPad(0.3, scDur);
     const tpOutPad = propPad(0.2, scDur);
     const [tpStart, tpEnd] = safeRange(
@@ -946,18 +995,15 @@ const DynamicSceneShot: React.FC<DynamicSceneShotProps> = ({
           fontPreset={scFont}
           zIndex={18}
         />
-        <ThreePillarTakeaways
-          items={[
-            { badge: '初心', title: '光点塑形', subtitle: 'Smooth-Union 雕塑质感', startSec: sc.startSec + Math.min(0.4, scDur * 0.14) / scPace.elementPace },
-            { badge: '经纬', title: '沙盘推演', subtitle: '3D 路线与同源标牌', startSec: sc.startSec + Math.min(0.8, scDur * 0.28) / scPace.elementPace },
-            { badge: '薪火', title: '声画同频', subtitle: '切境光缝与独立尾屏', startSec: sc.startSec + Math.min(1.2, scDur * 0.42) / scPace.elementPace },
-          ]}
+        {!!sc.takeaways?.length && <ThreePillarTakeaways
+          items={sc.takeaways.slice(0,3).map((row,i)=>({...row,
+            startSec:sc.startSec+Math.min(.4*(i+1),scDur*.14*(i+1))/scPace.elementPace}))}
           startSec={tpStart}
           endSec={tpEnd}
           tone="dark-bg"
           accentColor={scSecondary ?? scAccent}
           zIndex={22}
-        />
+        />}
       </>
     );` : `const camSpan = Math.max(0.02, scDur / Math.max(0.25, scPace.cameraPace));
     const kf0 = sc.startSec;
@@ -1110,7 +1156,8 @@ const DynamicSceneShot: React.FC<DynamicSceneShotProps> = ({
  * - 彻底消除 4 幕硬编码，支持 0/1..N 幕动态分镜、极短镜头插值保护与 secondaryColor 真实像素接入；
  * - 支持横屏 (16:9) / 竖屏 (9:16) / 方屏 (1:1) 同源剧本动态适配与按需懒构建点云缓存。
  */
-export const MainComposition: React.FC<MainCompositionProps> = ({
+export const MainComposition: React.FC<MainCompositionProps & { cinemaScenes?: typeof DEFAULT_SCENES }> = ({
+  cinemaScenes: SCENES = DEFAULT_SCENES,
   variant,
   showCredit,
   creditText,
@@ -1144,14 +1191,15 @@ export const MainComposition: React.FC<MainCompositionProps> = ({
         d?: number
       ) => EffectiveTimelineResult<StoryScene>
     )(SCENES, effMap, CONTENT_DURATION_SEC);
-  }, [sceneOverrides]);
+  }, [SCENES, sceneOverrides]);
   const scenes = timelineResolved.scenes;
   const effectiveContentDur = timelineResolved.contentDurationSec;
   const effectiveCues = useMemo(() => timelineResolved.remapCues(SUBTITLE_CUES), [timelineResolved]);
   const active = getActiveScene(sec, scenes);
   const safeZone = getAspectSafeZone(width, height);
-  const isLandscape = width >= height;
-  const isPortrait = safeZone.isPortrait;
+  const autoLayout = useCinemaFrame();
+  const isLandscape = autoLayout ? ['landscape', 'cinema'].includes(autoLayout.profile) : width >= height;
+  const isPortrait = autoLayout ? !isLandscape : safeZone.isPortrait;
 
   const getSceneVariant = (sceneId: string): VariantId =>
     getEffOverride(sceneId).variant ?? sceneVariants?.[sceneId] ?? variant;
@@ -1164,7 +1212,7 @@ export const MainComposition: React.FC<MainCompositionProps> = ({
   const figureBufMap = useMemo(() => {
     const map = new Map<string, Float32Array>();
     scenes.forEach((sc, idx) => {
-      if (idx % 4 !== 0) return;
+      if (idx % 4 !== 0 || sc.visual) return;
       const scVar = getEffOverride(sc.id).variant ?? sceneVariants?.[sc.id] ?? variant;
       const scFid = getEffOverride(sc.id).fidelity ?? fidelity;
       if (scVar !== 'A' && scVar !== 'B' && scVar !== 'E') return;
@@ -1179,7 +1227,7 @@ export const MainComposition: React.FC<MainCompositionProps> = ({
             pedestal: 'mist-disc',
             fidelity: scFid,
             starfield: 'galaxy',
-            count: 24000,
+            count: previewQuality === 'preview' ? 6000 : 24000,
           })
         );
       } else {
@@ -1191,13 +1239,13 @@ export const MainComposition: React.FC<MainCompositionProps> = ({
             pedestal: ${isRed} || scVar === 'B' ? 'diagonal-crag' : 'mist-disc',
             fidelity: scFid,
             starfield: 'stardust-only',
-            count: 26000,
+            count: previewQuality === 'preview' ? 6500 : 26000,
           })
         );
       }
     });
     return map;
-  }, [scenes, sceneVariants, sceneOverrides, variant, fidelity]);
+  }, [scenes, sceneVariants, sceneOverrides, variant, fidelity, previewQuality]);
 
   const needAscendRibbon = scenes.some((_, idx) => idx % 4 === 3);
   const ascendRibbonBuf = useMemo(() => {
@@ -1208,10 +1256,10 @@ export const MainComposition: React.FC<MainCompositionProps> = ({
         -0.45 + Math.sin(u * Math.PI * 1.4) * 0.65 + u * 0.55,
         -0.30 + Math.cos(u * 4.2) * 0.35,
       ],
-      { count: 16000, strands: 5, twistTurns: 1.25 }
+      { count: previewQuality === 'preview' ? 4000 : 16000, strands: 5, twistTurns: 1.25 }
     );
     return packParticles(pts);
-  }, [needAscendRibbon]);
+  }, [needAscendRibbon, previewQuality]);
 
   const resolveAccent = (sceneId: string, v: VariantId): string =>
     getEffOverride(sceneId).accentColor ??
@@ -1219,7 +1267,7 @@ export const MainComposition: React.FC<MainCompositionProps> = ({
 
   const activeSceneId = active?.scene.id ?? scenes[0]?.id ?? 'act-1';
   const activeVar = getSceneVariant(activeSceneId);
-  const isLightNow = activeVar === 'D';
+  const isLightNow = activeVar === 'D' && !active?.scene.visual;
   const activeOv = getEffOverride(activeSceneId);
   const activeFont = getSceneFont(activeSceneId);
   const activeSubBottom = activeOv.subtitleBottomPx ?? subtitleBottomPx;
@@ -1238,12 +1286,13 @@ export const MainComposition: React.FC<MainCompositionProps> = ({
     const nextOv = getEffOverride(s.id);
     const prevDur = Math.max(0.05, scenes[idx].endSec - scenes[idx].startSec);
     const curDur = Math.max(0.05, s.endSec - s.startSec);
-    const kind = seamKinds[idx % seamKinds.length];
+    const kind = nextOv.light && nextOv.light !== 'none' ? nextOv.light : seamKinds[idx % seamKinds.length];
     const customTint = rgb01ToCssTuple(parseCssColorToRgb01(nextOv.secondaryColor ?? nextOv.accentColor));
     return {
       t: s.startSec,
       halfDur: Math.min(0.48, Math.min(prevDur, curDur) * 0.35),
       kind,
+      strength: nextOv.light === 'none' || (!nextOv.light && (nextOv.transition === 'none' || nextOv.transitionFrames === 0)) ? 0 : nextOv.strength,
       tintRgb: customTint ?? (nextVar === 'E' ? '100,226,255' : kind === 'warm-bloom' ? '255,228,176' : '240,204,138'),
     };
   });
@@ -1266,12 +1315,13 @@ export const MainComposition: React.FC<MainCompositionProps> = ({
         const scAccentRgb = scOv.accentColor ? parseCssColorToRgb01(scOv.accentColor) : undefined;
         const scPace = resolveScenePacing(scOv);
         const scDur = Math.max(0.05, sc.endSec - sc.startSec);
-        const effInDur = Math.min(scDur * 0.35, 0.85 / scPace.elementPace);
+        const effInDur = Math.min(scDur * 0.35, scOv.transitionFrames === undefined ? 0.85 / scPace.elementPace : Math.min(3.4, scOv.transitionFrames / fps));
         const effOutDur = Math.min(scDur * 0.35, 0.85);
         const nextSc = idx < scenes.length - 1 ? scenes[idx + 1] : null;
         const nextPace = nextSc ? resolveScenePacing(getEffOverride(nextSc.id)) : null;
         const nextDur = nextSc ? Math.max(0.05, nextSc.endSec - nextSc.startSec) : 0;
-        const nextInDur = nextSc && nextPace ? Math.min(nextDur * 0.35, 0.85 / nextPace.elementPace) : 0;
+        const nx=nextSc ? getEffOverride(nextSc.id) : {};
+        const nextInDur = nextSc && nextPace ? Math.min(nextDur * 0.35, nx.transitionFrames === undefined ? 0.85 / nextPace.elementPace : Math.min(3.4,nx.transitionFrames/fps)) : 0;
         const figKey = \`\${scVar}:\${scFid ?? 'balanced'}\`;
         const figBuf = idx % 4 === 0 ? figureBufMap.get(figKey) ?? null : null;
         return (
@@ -1281,13 +1331,14 @@ export const MainComposition: React.FC<MainCompositionProps> = ({
             startSec={sc.startSec}
             endSec={sc.endSec}
             inDur={effInDur}
-            outDur={effOutDur}
+            outDur={nx.transitionFrames === undefined ? effOutDur : nextInDur}
             outLingerDur={nextInDur}
-            inType={idx === 0 ? 'ink-dip' : transitionCycle[idx % transitionCycle.length]}
-            outType={idx === scenes.length - 1 ? 'sun-bloom' : transitionCycle[(idx + 1) % transitionCycle.length]}
-            outOverlap={idx < scenes.length - 1}
+            inType={idx === 0 ? 'ink-dip' : scOv.transition ?? transitionCycle[idx % transitionCycle.length]}
+            outType={idx === scenes.length - 1 ? 'sun-bloom' : nx.transition ?? transitionCycle[(idx + 1) % transitionCycle.length]}
+            outOverlap={idx < scenes.length - 1 && nx.transition !== 'none' && nx.transitionFrames !== 0}
             zIndex={10 + idx}
           >
+            <CinemaFrameProvider scene={sc} profile={autoLayout?.profile}>
             <DynamicSceneShot
               sc={sc}
               idx={idx}
@@ -1305,6 +1356,7 @@ export const MainComposition: React.FC<MainCompositionProps> = ({
               figureBuf={figBuf}
               ascendRibbonBuf={idx % 4 === 3 ? ascendRibbonBuf : null}
             />
+            </CinemaFrameProvider>
           </CinemaShot>
         );
       })}
@@ -1329,7 +1381,7 @@ export const MainComposition: React.FC<MainCompositionProps> = ({
         />
       )}
 
-      {!isPortrait && (activeVar === 'B' || ${isRed}) && sec < effectiveContentDur && (
+      {!autoLayout && !isPortrait && (activeVar === 'B' || ${isRed}) && sec < effectiveContentDur && (
         <CinemaLetterbox aspectRatio={2.35} zIndex={overlayBaseZ + 24} />
       )}
 
@@ -1523,13 +1575,17 @@ function commitStageTransactionally(stageDir, absDir, targetExistedBefore, insta
 }
 function scaffoldProject(targetDir, opts) {
   const absDir = path.resolve(targetDir);
+  if (['scripts/classroom.mjs', 'scripts/story-cast.mjs', 'src/engine/CourseFilm.tsx'].some((key) =>
+      fs.lstatSync(path.join(absDir,key),{throwIfNoEntry:false}))) {
+    throw new Error('目标目录含其他发行版的专属模块，请另选空目录。');
+  }
   const template = opts.template || 'general';
   if (!['general', 'red-microcourse'].includes(template)) {
     throw new Error(`Unsupported --template '${template}'. Use general or red-microcourse.`);
   }
   const aspectSpec = Object.prototype.hasOwnProperty.call(ASPECT_MAP, opts.aspect) ? ASPECT_MAP[opts.aspect] : undefined;
   if (!aspectSpec) {
-    throw new Error(`Unsupported --aspect '${opts.aspect}'. Use 16:9, 9:16, 1:1, or 21:9.`);
+    throw new Error(`Unsupported --aspect '${opts.aspect}'. Use 16:9, 9:16, 3:4, 1:1, or 21:9.`);
   }
 
   let effectiveEngines = opts.engines || 'all';
@@ -1593,10 +1649,16 @@ function scaffoldProject(targetDir, opts) {
     'skills/remotion-cinema-pipeline/scripts/render-variants.mjs',
     'skills/remotion-cinema-pipeline/scripts/project-pack.mjs',
     'skills/remotion-cinema-pipeline/scripts/jianying-pack.mjs',
-    'skills/remotion-cinema-pipeline/scripts/cinema-voice.mjs',
     'skills/remotion-cinema-pipeline/scripts/review-studio.mjs',
+    'skills/remotion-cinema-pipeline/scripts/batch-review.mjs',
     'skills/remotion-cinema-pipeline/scripts/layout-audit.mjs',
     'skills/remotion-cinema-pipeline/scripts/render-diagnostics.mjs',
+    'skills/remotion-cinema-pipeline/scripts/incremental-render.mjs',
+    'skills/remotion-cinema-pipeline/scripts/production.mjs',
+    'skills/remotion-cinema-pipeline/scripts/focus-studio.mjs',
+    'skills/remotion-cinema-pipeline/scripts/focus-board.mjs',
+    'skills/remotion-cinema-pipeline/scripts/bundle-cache.mjs',
+    'skills/remotion-cinema-pipeline/scripts/content-audit.cjs',
   ];
   if (effectiveEngines === '3d' || effectiveEngines === 'all' || includeThree) {
     scriptsToCopy.push('skills/webgl2-sdf-particle-sculpture/scripts/bake-stardust-cloud.py');
@@ -1661,11 +1723,15 @@ function scaffoldProject(targetDir, opts) {
       'render:variants': 'node scripts/render-variants.mjs --project .',
       'pack:project': 'node scripts/project-pack.mjs --project .',
       'pack:jianying': 'node scripts/jianying-pack.mjs --project .',
-      'voice:bailian': 'node scripts/cinema-voice.mjs',
       review: 'node scripts/review-studio.mjs --project .',
       'qa:layout': 'node scripts/qa-stills-template.mjs --project . --layout-audit',
       'render:diagnose': 'node scripts/qa-gate-runner.mjs render MainComposition --out out/output.mp4 --project . --diagnostics',
       'render:fast:diagnose': 'node scripts/qa-gate-runner.mjs render-segments MainComposition --out out/output.mp4 --project . --diagnostics',
+      'render:smart': 'node scripts/qa-gate-runner.mjs render-segments MainComposition --out out/output.mp4 --project . --smart',
+      'render:plan': 'node scripts/qa-gate-runner.mjs render-segments MainComposition --out out/output.mp4 --project . --smart --dry-run',
+      animatic: 'node scripts/production.mjs animatic --project .',
+      platforms: 'node scripts/production.mjs platforms --project .',
+      focus: 'node scripts/qa-gate-runner.mjs focus --project .',
     },
     cinemaScaffold: {
       schema: 1,
@@ -1885,6 +1951,12 @@ export type VariantId = 'A' | 'B' | 'C' | 'D' | 'E' | 'F';
 export type FidelityId = 'abstract' | 'balanced' | 'sculptural' | 'photoreal';
 
 export interface SceneOverrideSpec {
+  transition?: import('../engine/CinemaTransitions').CinemaCutType;
+  light?: import('../engine/CinemaTransitions').CreativeTransitionKind | 'none';
+  transitionFrames?: number;
+  strength?: number;
+  frameFocus?: import('../engine/TimelineSync').FrameFocus;
+  frameFocusByProfile?: import('../engine/TimelineSync').FrameFocusProfiles;
   variant?: VariantId;
   fidelity?: FidelityId;
   fontPreset?: TypographyPairingPreset;
@@ -1938,10 +2010,19 @@ export const DEFAULT_COMPOSITION_PROPS: MainCompositionProps = {
   fontPreset: '${isRed ? 'epic-serif' : 'editorial-light-serif'}',
   previewQuality: 'final',
   showCredit: false,
-  creditText: '${isRed ? '制作：思政教研室' : '制作：Studio'}',
+  creditText: '${isRed ? '' : '制作：Studio'}',
 };
 
 export interface StoryScene extends TimelineScene {
+  /** 仅供内容质检识别事先安排的黑场或定帧，单帧闪烁检查始终独立执行。 */
+  allowDark?: boolean;
+  allowStill?: boolean;
+  pins?: {x:number;z:number;label:string;sublabel?:string;appearSec?:number}[];
+  routes?: {from:readonly [number,number];control:readonly [number,number];to:readonly [number,number]}[];
+  takeaways?: {badge:string;title:string;subtitle:string}[];
+  /** 相对于 public 的主体图片，可声明 0–1 焦点及分镜运镜。 */
+  visual?: string | { src: string; focusX?: number; focusY?: number };
+  motion?: 'push' | 'pull' | 'pan-left' | 'pan-right';
   title: string;
   subtitle: string;
   eyebrow: string;
@@ -1952,33 +2033,33 @@ export const SCENES: readonly StoryScene[] = [
     id: 'act-1',
     startSec: 0,
     endSec: ${t1},
-    eyebrow: '${isRed ? 'ACT 01 · LUMINOUS MONUMENT' : 'ACT 01 · OPENING CONCEPT'}',
-    title: '${isRed ? '山河铭刻 · 星海序章' : '第一幕 · 光点凝魂与开篇定调'}',
-    subtitle: '${isRed ? '6-DOF 运镜、丁达尔圣光与写意光点人物' : '6-DOF 运镜、空间光影与核心意象亮相'}',
+    eyebrow: '${isRed ? '第一幕 · 追问' : 'ACT 01 · OPENING CONCEPT'}',
+    title: '${isRed ? '从一件旧物说起' : '第一幕 · 光点凝魂与开篇定调'}',
+    subtitle: '${isRed ? '它曾经属于谁，又为什么被留下？' : '6-DOF 运镜、空间光影与核心意象亮相'}',
   },
   {
     id: 'act-2',
     startSec: ${t1},
     endSec: ${t2},
-    eyebrow: '${isRed ? 'ACT 02 · 3D TERRAIN SANDBOX' : 'ACT 02 · 3D DATA & MAP SANDBOX'}',
-    title: '${isRed ? '第二幕 · 三维地形路线推演' : '第二幕 · 3D 高程沙盘与路径推演'}',
-    subtitle: '${isRed ? 'TS/GLSL 同源亚像素 3D 标牌与动态行进路线' : '环绕俯拍运镜与三维数据热力峰直观对照'}',
+    eyebrow: '${isRed ? '第二幕 · 寻访' : 'ACT 02 · 3D DATA & MAP SANDBOX'}',
+    title: '${isRed ? '回到故事发生的地方' : '第二幕 · 3D 高程沙盘与路径推演'}',
+    subtitle: '${isRed ? '对照年代与地点，寻找当事人的记述。' : '环绕俯拍运镜与三维数据热力峰直观对照'}',
   },
   {
     id: 'act-3',
     startSec: ${t2},
     endSec: ${t3},
-    eyebrow: '${isRed ? 'ACT 03 · ENGRAVED TRIBUTE' : 'ACT 03 · KINETIC FOCUS'}',
-    title: '${isRed ? '生死相托，使命必达' : '第三幕 · 聚焦运镜与动态排印'}',
-    subtitle: '${isRed ? '掠射聚光灯阴刻铭文与三栏精神要点' : '2D 虚拟推拉聚焦、平滑计数与 SVG 路径生长'}',
+    eyebrow: '${isRed ? '第三幕 · 抉择' : 'ACT 03 · KINETIC FOCUS'}',
+    title: '${isRed ? '当时的人做了什么选择？' : '第三幕 · 聚焦运镜与动态排印'}',
+    subtitle: '${isRed ? '从一个具体的动作，理解彼此的信任。' : '2D 虚拟推拉聚焦、平滑计数与 SVG 路径生长'}',
   },
   {
     id: 'act-4',
     startSec: ${t3},
     endSec: CONTENT_DURATION_SEC,
-    eyebrow: '${isRed ? 'ACT 04 · STARLIGHT ASCENSION' : 'ACT 04 · FINALE & ASCENSION'}',
-    title: '${isRed ? '第四幕 · 星河升腾，破晓传薪' : '第四幕 · 星河升腾与余韵留白'}',
-    subtitle: '${isRed ? '3D 体积云海与多股丝带光流衔接独立光点尾屏' : '穿云视界升腾收束，静待可选独立尾屏切入'}',
+    eyebrow: '${isRed ? '第四幕 · 今天' : 'ACT 04 · FINALE & ASCENSION'}',
+    title: '${isRed ? '把故事带回课堂' : '第四幕 · 星河升腾与余韵留白'}',
+    subtitle: '${isRed ? '如果是我们，可以从哪件小事做起？' : '穿云视界升腾收束，静待可选独立尾屏切入'}',
   },
 ];
 
@@ -1986,8 +2067,8 @@ export const SUBTITLE_CUES: readonly TimelineSubtitleCue[] = [
   {
     startSec: ${cueStart},
     endSec: ${cueEnd},
-    text: '${isRed ? '请导入微课台本或 .srt 字幕（自动同步避让）。' : '请替换为真实旁白或导入 .srt 字幕（一源多用）。'}',
-    secondaryText: 'Replace with real narration or parse .srt via TimelineSync.',
+    text: '${isRed ? '一件旧物，能留下怎样的记忆？' : '请替换为真实旁白或导入 .srt 字幕（一源多用）。'}',
+    ${isRed ? '' : "secondaryText: 'Replace with real narration or parse .srt via TimelineSync.',"}
   },
 ];
 `;
@@ -2001,9 +2082,12 @@ export const SUBTITLE_CUES: readonly TimelineSubtitleCue[] = [
 export const SAVED_CHOICE_PROPS: Partial<MainCompositionProps> = {};
 `;
 
+  const useFullComposition = template === 'red-microcourse' || effectiveEngines === '3d' || effectiveEngines === 'all' || includeThree;
   const rootTsx = `import React from 'react';
-import { Composition } from 'remotion';
+import { Composition, useVideoConfig } from 'remotion';
 import { MainComposition } from './MainComposition';
+import { CinemaFrameProvider, CinemaStoryboard, inferFrameProfile, StudioOptions } from './engine/CinemaComposition';
+import { FontLoader } from './components/FontLoader';
 import { resolveEffectiveScenes } from './engine/TimelineSync';
 import { SAVED_CHOICE_PROPS } from './data/projectChoices';
 import {
@@ -2014,7 +2098,8 @@ import {
   HEIGHT,
   MainCompositionProps,
   SceneOverrideSpec,
-  SCENES,
+  SCENES as DEFAULT_SCENES,
+  SUBTITLE_CUES,
   WIDTH,
 } from './data/timeline';
 
@@ -2045,7 +2130,33 @@ const EFFECTIVE_DEFAULT_PROPS: MainCompositionProps = {
   ),
 };
 
-const resolveMeta = ({ props }: { props: MainCompositionProps }) => {
+// 内部输入不依赖用户时间线里的类型声明，便于直接复用已有剧本。
+type StudioProps = MainCompositionProps & StudioOptions & { cinemaScenes?: typeof DEFAULT_SCENES };
+type FilmInput = StudioProps & { __cinemaInput?: StudioProps };
+
+const StudioFilm: React.FC<FilmInput> = (input) => {
+  const props = input.__cinemaInput ?? input;
+  const SCENES = props.cinemaScenes ?? DEFAULT_SCENES;
+  const { id, width, height } = useVideoConfig();
+  // 轻量模板依靠构图层绘制主体，完整模板的默认合成保留专用运镜和排版。
+  const defaultFraming = ${!useFullComposition};
+  const profile = props.cinemaFrame ?? (defaultFraming || id !== 'MainComposition' || SCENES.some((scene) => scene.visual)
+    ? inferFrameProfile(width, height) : undefined);
+  if (!props.cinemaBoard) {
+    return <CinemaFrameProvider profile={profile}><MainComposition {...props} /></CinemaFrameProvider>;
+  }
+  const timing = resolveEffectiveScenes(SCENES, props.sceneOverrides, CONTENT_DURATION_SEC);
+  return <CinemaFrameProvider profile={profile}>
+    <FontLoader />
+    <CinemaStoryboard scenes={timing.scenes} contentDurationSec={timing.contentDurationSec}
+      cues={props.cinemaDraftCues ?? timing.remapCues(SUBTITLE_CUES)}
+      showCredit={props.showCredit} creditText={props.creditText} />
+  </CinemaFrameProvider>;
+};
+
+const resolveMeta = ({ props: input }: { props: FilmInput }) => {
+  const props = input.__cinemaInput ?? input;
+  const SCENES = props.cinemaScenes ?? DEFAULT_SCENES;
   const { contentDurationSec } = (
     resolveEffectiveScenes as (
       s: typeof SCENES,
@@ -2062,7 +2173,9 @@ const resolveMeta = ({ props }: { props: MainCompositionProps }) => {
  * - MainComposition           : 立项首选画幅 (${aspectSpec.width}x${aspectSpec.height})
  * - MainComposition-Landscape : 16:9 横屏版 (1920x1080)
  * - MainComposition-Vertical  : 9:16 竖屏版 (1080x1920)
+ * - MainComposition-Feed      : 3:4  信息流版 (1080x1440)
  * - MainComposition-Square    : 1:1  方屏版 (1080x1080)
+ * - MainComposition-Cinema    : 21:9 宽银幕版 (2520x1080)
  */
 export const RemotionRoot: React.FC = () => {
   const baseFrames = Math.round(CONTENT_DURATION_SEC * FPS);
@@ -2070,7 +2183,7 @@ export const RemotionRoot: React.FC = () => {
     <>
       <Composition
         id="MainComposition"
-        component={MainComposition}
+        component={StudioFilm}
         durationInFrames={baseFrames}
         fps={FPS}
         width={WIDTH}
@@ -2080,7 +2193,7 @@ export const RemotionRoot: React.FC = () => {
       />
       <Composition
         id="MainComposition-Landscape"
-        component={MainComposition}
+        component={StudioFilm}
         durationInFrames={baseFrames}
         fps={FPS}
         width={1920}
@@ -2090,7 +2203,7 @@ export const RemotionRoot: React.FC = () => {
       />
       <Composition
         id="MainComposition-Vertical"
-        component={MainComposition}
+        component={StudioFilm}
         durationInFrames={baseFrames}
         fps={FPS}
         width={1080}
@@ -2100,7 +2213,7 @@ export const RemotionRoot: React.FC = () => {
       />
       <Composition
         id="MainComposition-Square"
-        component={MainComposition}
+        component={StudioFilm}
         durationInFrames={baseFrames}
         fps={FPS}
         width={1080}
@@ -2108,12 +2221,15 @@ export const RemotionRoot: React.FC = () => {
         defaultProps={EFFECTIVE_DEFAULT_PROPS}
         calculateMetadata={resolveMeta}
       />
+      <Composition id="MainComposition-Feed" component={StudioFilm} durationInFrames={baseFrames}
+        fps={FPS} width={1080} height={1440} defaultProps={EFFECTIVE_DEFAULT_PROPS} calculateMetadata={resolveMeta} />
+      <Composition id="MainComposition-Cinema" component={StudioFilm} durationInFrames={baseFrames}
+        fps={FPS} width={2520} height={1080} defaultProps={EFFECTIVE_DEFAULT_PROPS} calculateMetadata={resolveMeta} />
     </>
   );
 };
 `;
 
-  const useFullComposition = template === 'red-microcourse' || effectiveEngines === '3d' || effectiveEngines === 'all' || includeThree;
   const mainCompTsx = useFullComposition ? buildMainCompositionFull(template, includeThree) : buildMainCompositionLight(template);
 
   // Stage on the target volume so a new project can be published with one rename.
@@ -2142,6 +2258,13 @@ export const RemotionRoot: React.FC = () => {
       fs.mkdirSync(path.dirname(destPath), { recursive: true });
       fs.copyFileSync(ac.src, destPath);
     }
+
+    const template = Object.fromEntries(['src/index.ts','src/Root.tsx','src/MainComposition.tsx','src/components/FontLoader.tsx','remotion.config.ts',
+      ...Object.keys(packageJson.cinemaScaffold.managed).filter((key) => key.startsWith('src/engine/'))]
+      .map((key) => [key, crypto.createHash('sha256').update(fs.readFileSync(path.join(stageDir, key))).digest('hex')]));
+    writeTextFile(path.join(stageDir, 'src/data/cinema-deps.json'),
+      JSON.stringify({ schema: 1, mode: 'scaffold', template, scenes: {},
+        framePolicy: useFullComposition ? 'cinema-1' : 'light-1' }, null, 2) + '\n');
 
     commitStageTransactionally(stageDir, absDir, Boolean(existingTarget), opts.installDependencies);
   } finally {
@@ -2244,9 +2367,9 @@ function testSingleCase(caseOpts, typeRoot) {
         throw new Error('Generated workflow is missing: ' + alias);
       }
     }
-    if (pkg.scripts['voice:bailian'] !== 'node scripts/cinema-voice.mjs' ||
-        !fs.statSync(path.join(tempProj, 'scripts', 'cinema-voice.mjs'), { throwIfNoEntry: false })?.isFile()) {
-      throw new Error('Generated optional Bailian voice script is missing');
+    if (Object.keys(pkg.scripts).some((k) => /^(?:voice:|classroom(?::|$))/.test(k)) ||
+        Object.keys(pkg.cinemaScaffold.managed).some((name) => /\/(?:cinema-voice|classroom|story-[^/]+)\.mjs$|\/(?:CourseFilm|StoryStage)\./i.test(name))) {
+      throw new Error('生成工程含未公开的入口或不受支持的工具');
     }
     const rootCmdFiles = fs.readdirSync(tempProj).filter((name) => /\.(?:cmd|bat|html)$/i.test(name));
     if (rootCmdFiles.length > 0) {
@@ -2255,7 +2378,8 @@ function testSingleCase(caseOpts, typeRoot) {
     const actualScripts = fs.readdirSync(path.join(tempProj, 'scripts')).sort();
     const expectedScripts = [...info.scriptsCopied].sort();
     if (JSON.stringify(actualScripts) !== JSON.stringify(expectedScripts) ||
-        actualScripts.some((name) => !/\.(?:mjs|py)$/i.test(name))) {
+        !actualScripts.includes('content-audit.cjs') ||
+        actualScripts.some((name) => name !== 'content-audit.cjs' && !/\.(?:mjs|py)$/i.test(name))) {
       throw new Error(`Unexpected scripts directory contents: actual=${actualScripts.join(',')} expected=${expectedScripts.join(',')}`);
     }
     const pnpmWs = fs.readFileSync(path.join(tempProj, 'pnpm-workspace.yaml'), 'utf8');
@@ -2933,7 +3057,7 @@ if (flags.help === true || !pos[0]) {
   console.log(`纯码影业 · 跨平台一键 Remotion 新项目起盘脚手架 (v${readPluginVersion()})`);
   console.log('用法:');
   console.log('  node init-project.mjs <target-dir> [--template general|red-microcourse] [--name my-video]');
-  console.log('                                     [--aspect 16:9|9:16|1:1|21:9] [--fps 30] [--duration 60]');
+  console.log('                                     [--aspect 16:9|9:16|3:4|1:1|21:9] [--fps 30] [--duration 60]');
   console.log('                                     [--engines minimal|2d|3d|all|three] [--with-three] [--fonts all|core|none] [--force]');
   console.log('                                     [--install] [--pm auto|pnpm|npm]');
   console.log('  node init-project.mjs --check-env [--type-root <remotion-project-with-node_modules>]');
@@ -2941,7 +3065,7 @@ if (flags.help === true || !pos[0]) {
   process.exit(0);
 }
 
-for (const reqKey of ['pm', 'name', 'template', 'aspect', 'engines', 'fonts']) {
+for (const reqKey of ['pm', 'name', 'template','story', 'aspect', 'engines', 'fonts']) {
   if (Object.prototype.hasOwnProperty.call(flags, reqKey)) {
     const val = flags[reqKey];
     if (val === true || typeof val !== 'string' || !val.trim()) {
@@ -2955,6 +3079,7 @@ const pm = detectPackageManager(typeof flags.pm === 'string' ? flags.pm : 'auto'
 const result = scaffoldProject(pos[0], {
   name: typeof flags.name === 'string' ? flags.name : undefined,
   template: typeof flags.template === 'string' ? flags.template : 'general',
+  story: flags.story,
   aspect: typeof flags.aspect === 'string' ? flags.aspect : '16:9',
   fps: flags.fps,
   duration: flags.duration,
@@ -2967,7 +3092,7 @@ const result = scaffoldProject(pos[0], {
 const hostEnv = detectHostEnvironmentSummary();
 console.log(`PROJECT_INITIALIZED=${result.dir} (template=${result.template})`);
 console.log(`  Resolution: ${result.width}x${result.height} @ ${result.fps}fps (${result.durationSec}s + optional credit)`);
-console.log(`  MultiAspect: MainComposition, MainComposition-Landscape, MainComposition-Vertical, MainComposition-Square`);
+console.log(`  MultiAspect: MainComposition, MainComposition-Landscape, MainComposition-Vertical, MainComposition-Square, MainComposition-Feed, MainComposition-Cinema`);
 console.log(`  Engines (${result.enginesCopied.length}): ${result.enginesCopied.join(', ')}`);
 console.log(`  Scripts (${result.scriptsCopied.length}): ${result.scriptsCopied.join(', ')}`);
 console.log(`  Fonts (${result.fontsCopied.length}, mode=${result.fontMode}): ${result.fontsCopied.length ? result.fontsCopied.join(', ') : '(none)'}`);

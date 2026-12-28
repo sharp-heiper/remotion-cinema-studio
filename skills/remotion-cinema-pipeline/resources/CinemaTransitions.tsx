@@ -54,6 +54,8 @@ export interface CinemaShotProps {
   outType?: CinemaCutType;
   inDur?: number;
   outDur?: number;
+  /** 窄画幅可按主体到平台边界的余量收窄摇镜距离。 */
+  panPixels?: number;
   /** 当下一镜头入场时长大于本镜 outDur 时，可选延长离场垫底时长以杜绝遮罩未扫完提前卸载闪黑 */
   outLingerDur?: number;
   /**
@@ -84,6 +86,7 @@ export const CinemaShot: React.FC<CinemaShotProps> = ({
   outDur = 0.85,
   outLingerDur,
   outOverlap,
+  panPixels = 64,
   zIndex = 10,
   children,
 }) => {
@@ -224,7 +227,7 @@ export const CinemaShot: React.FC<CinemaShotProps> = ({
         const front = -2 + eIO * 144;
         const back = front - 40;
         maskImage = `linear-gradient(90deg, #000 ${Math.max(0, back).toFixed(1)}%, transparent ${Math.min(100, front).toFixed(1)}%)`;
-        tx = (1 - eIO) * 64;
+        tx = (1 - eIO) * panPixels;
         break;
       }
       case 'sun-bloom': {
@@ -337,7 +340,7 @@ export const CinemaShot: React.FC<CinemaShotProps> = ({
       }
       case 'river-pan': {
         opacity *= prog > 0.90 ? 1 - (prog - 0.90) / 0.10 : 1;
-        tx -= eIO * 64;
+        tx -= eIO * panPixels;
         break;
       }
       case 'sun-bloom': {
@@ -411,6 +414,8 @@ export interface OpticalSeamEvent {
   /** 半时长（秒），总持续时间为 2 * halfDur */
   halfDur: number;
   kind: CreativeTransitionKind;
+  /** 可选光效强度，0 表示关闭。 */
+  strength?: number;
   /** 可选光缝/光晕主色 RGB 字符串（如 "110,226,255" 赛博青或 "255,112,96" 绯红，默认暖光向下兼容） */
   tintRgb?: string;
   /** 可选流光起点归一化坐标 [x0..1, y0..1]（用于 ribbon-stream / stardust-to-torch，默认 [0.56, 0.72]） */
@@ -441,7 +446,7 @@ export const CinemaTransitionDirector: React.FC<{
       silentEdgeFade = Math.min(silentEdgeFade, (sec - w1) / 0.18);
     }
   }
-  const silentFade = silentEdgeFade < 1 ? silentEdgeFade * silentEdgeFade * (3 - 2 * silentEdgeFade) : 1;
+  const edge = silentEdgeFade < 1 ? silentEdgeFade * silentEdgeFade * (3 - 2 * silentEdgeFade) : 1;
 
   let activeEvt: OpticalSeamEvent | null = null;
   let rel = 0;
@@ -456,6 +461,8 @@ export const CinemaTransitionDirector: React.FC<{
     }
   }
   if (!activeEvt) return null;
+  const silentFade=edge*Math.min(1,Math.max(0,activeEvt.strength??1));
+  if (silentFade===0) return null;
 
   const hasExplicitViewport = typeof width === 'number' && width > 0 && typeof height === 'number' && height > 0;
   const vw = hasExplicitViewport ? width : 1920;

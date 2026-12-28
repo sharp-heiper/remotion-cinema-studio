@@ -378,7 +378,23 @@ export function getActiveScene<T extends TimelineScene>(
   return null;
 }
 
+export interface FrameFocus {
+  imageKey: string;
+  digest: string;
+  baseX: number | null;
+  baseY: number | null;
+  x: number;
+  y: number;
+  locked: boolean;
+  origin: 'manual' | 'auto';
+  keyframes?: readonly { t:number; x:number; y:number }[];
+}
+
+export type FrameFocusProfiles = Partial<Record<'landscape' | 'vertical' | 'feed' | 'square' | 'cinema', FrameFocus>>;
+
 export interface ScenePacingSpec {
+  frameFocus?: FrameFocus;
+  frameFocusByProfile?: FrameFocusProfiles;
   paceMultiplier?: number;
   cameraPace?: number;
   elementPace?: number;
@@ -393,7 +409,8 @@ export interface ResolvedScenePacing {
 
 /** 统一解析单镜头调速配置（cameraPace / elementPace 默认回退 paceMultiplier，全部安全钳制至 [0.25, 4.0]） */
 export function resolveScenePacing(spec?: ScenePacingSpec): ResolvedScenePacing {
-  const clampVal = (v: number | undefined, fallback: number): number => {
+  const clampVal = (input: unknown, fallback: number): number => {
+    const v = typeof input === 'string' && input.trim() ? Number(input) : input;
     if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) return fallback;
     return Math.max(0.25, Math.min(4.0, v));
   };
@@ -437,6 +454,17 @@ export function resolveEffectiveSceneOverride<T extends object>(
   return Object.assign({}, globalPatch ?? {}, scenePatch ?? {}) as T;
 }
 
+function assertSceneIds(scenes: readonly { id: string }[]): void {
+  const ids = new Set<string>();
+  for (const { id } of scenes) {
+    if (typeof id !== 'string' || !id.trim() || ids.has(id)) throw new Error('SCENES 需要唯一、非空的镜头 ID');
+    if (id === 'credit' || id === '__global' || Object.prototype.hasOwnProperty.call(Object.prototype, id)) {
+      throw new Error(`SCENES 不能使用保留镜头 ID '${id}'`);
+    }
+    ids.add(id);
+  }
+}
+
 /**
  * 根据每幕 durationScale 计算伸缩后的真实连续切点与正文总时长，并提供字幕/事件时间戳重映射。
  * 支持 __global.durationScale、未缩放时 Math.max(lastSceneEnd, baseContentDurationSec) 与缩放时末尾 tailHold。
@@ -446,6 +474,27 @@ export function resolveEffectiveScenes<T extends TimelineScene>(
   overrides?: Partial<Record<string, ScenePacingSpec>>,
   baseContentDurationSec?: number
 ): EffectiveTimelineResult<T> {
+  assertSceneIds(baseScenes);
+  // 调度器和裸 Studio 使用同一镜头级选片记录，切换图片或重设源焦点后不能沿用旧坐标。
+  if (overrides) {
+    baseScenes = baseScenes.map((scene) => {
+      const point = overrides[scene.id]?.frameFocus;
+      const profiles = overrides[scene.id]?.frameFocusByProfile;
+      if (!point && !profiles) return scene;
+      const raw = (scene as T & { visual?: string | { src:string; focusX?:number; focusY?:number } }).visual;
+      const visual = typeof raw === 'string' ? {src:raw} : raw;
+      const matches = (p: FrameFocus) => visual && p && visual.src === p.imageKey && (visual.focusX ?? null) === p.baseX &&
+        (visual.focusY ?? null) === p.baseY && [p.x,p.y].every((v) => Number.isFinite(v) && v >= 0 && v <= 1);
+      if (!visual || (point && !matches(point)) || (profiles && Object.entries(profiles).some(([name,p]) =>
+          !['landscape','vertical','feed','square','cinema'].includes(name) || !matches(p)))) {
+        throw new Error('取景记录与镜头不一致，请重新运行 pnpm focus 核对');
+      }
+      // 裸 Studio 在计算时长时还没有画幅上下文，由构图器和素材图层按实际画幅选择同一焦点。
+      return { ...scene, visual:{...visual, ...(point && {focusX:point.x, focusY:point.y}),
+        ...(point?.keyframes && {__cinemaPath:point.keyframes}),
+        ...(profiles && {__cinemaProfiles:profiles})} };
+    });
+  }
   const hasExplicitBaseDur =
     typeof baseContentDurationSec === 'number' && Number.isFinite(baseContentDurationSec) && baseContentDurationSec >= 0;
   if (baseScenes.length === 0) {
@@ -712,6 +761,7 @@ export function exportShotSheetJson(
   fps = 30,
   options: ShotSheetExportOptions = {}
 ): string {
+  assertSceneIds(scenes);
   const safeFps = fps > 0 ? fps : 30;
   const baseContentSec =
     options.contentDurationSec ?? scenes.reduce((acc, s) => Math.max(acc, s.endSec), 0);
@@ -773,6 +823,7 @@ export function exportShotSheetCsv(
   fps = 30,
   options: ShotSheetExportOptions = {}
 ): string {
+  assertSceneIds(scenes);
   const safeFps = fps > 0 ? fps : 30;
   const header = ['index', 'id', 'title', 'startSec', 'endSec', 'durationSec', 'startFrame', 'endFrame', 'variant', 'cameraHint', 'notes'].join(',');
   const effectiveScenes = [...scenes];
@@ -1028,6 +1079,7 @@ const VALID_CHOICE_FONT_PRESETS = new Set([
 ]);
 const VALID_CHOICE_PREVIEW_QUALITY = new Set(['final', 'preview']);
 const VALID_CHOICE_SCENE_OVERRIDE_KEYS = new Set([
+  'transition', 'light', 'transitionFrames', 'strength',
   'variant',
   'fidelity',
   'fontPreset',
@@ -1106,6 +1158,19 @@ function validateAndSetSceneOverrideProp(
     return;
   }
   const strVal = typeof rawVal === 'string' ? unquoteChoiceVal(rawVal) : String(rawVal ?? '').trim();
+  if (prop === 'transition' || prop === 'light') {
+    const values = prop === 'transition' ? ["none", "ink-dip", "rack-push", "rack-pull", "wipe-left", "wipe-right", "wipe-up", "iris-warm", "reverse-iris", "horizon-split", "shutter-cut", "whip-push", "whip-dive", "river-pan", "sun-bloom", "ribbon-sweep"] : ["none", "obsidian", "gold-wipe-l", "gold-wipe-r", "warm-bloom", "cloud-dive", "dawn-part", "stardust-veil", "ribbon-stream", "ink-scroll", "stardust-to-torch", "hearth-ignite", "searchlight-slash", "contour-dive", "cliff-mist-lift", "dawn-slit", "golden-converge", "silk-sweep", "radar-scan"];
+    if (typeof rawVal !== 'string' || !values.includes(strVal)) errors.push('Invalid '+sid+'.'+prop);
+    else target[prop] = strVal;
+    return;
+  }
+  if (prop === 'transitionFrames' || prop === 'strength') {
+    const value = typeof rawVal === 'number' ? rawVal : typeof rawVal === 'string' && strVal ? Number(strVal) : NaN;
+    if (!Number.isFinite(value) || value < 0 || (prop === 'strength' ? value > 1 : !Number.isSafeInteger(value) || value > 480)) {
+      errors.push('Invalid '+sid+'.'+prop);
+    } else target[prop] = value;
+    return;
+  }
   if (prop === 'variant') {
     if (typeof rawVal !== 'string') {
       errors.push(`Invalid variant '${String(rawVal)}' for '${sid}.variant' (expected string)`);
@@ -1143,7 +1208,7 @@ function validateAndSetSceneOverrideProp(
     target[prop] = strVal;
     return;
   }
-  if (typeof rawVal !== 'number' && strVal.length === 0) {
+  if (typeof rawVal !== 'number' && (typeof rawVal !== 'string' || strVal.length === 0)) {
     errors.push(`Empty numeric value for '${sid}.${prop}'`);
     return;
   }
@@ -1375,6 +1440,22 @@ export function parseCsvDataset(csvText: string): Record<string, string>[] {
   let row: string[] = [];
   let cell = '';
   let inQuotes = false;
+  let closed = false;
+  const invalid = (why: string): never => {
+    throw new Error('CSV 第 '+(table.length+1)+' 条记录，第 '+(row.length+1)+' 列'+why);
+  };
+  const finishRow = () => {
+    row.push(cell);
+    if (row.some((c) => c.trim().length > 0) || row.length > 1 || closed) {
+      if (table.length && row.length !== table[0].length) {
+        throw new Error('CSV 第 '+(table.length+1)+' 条记录有 '+row.length+' 列，表头为 '+table[0].length+' 列。含逗号的数字或文字请加双引号');
+      }
+      table.push(row);
+    }
+    row = [];
+    cell = '';
+    closed = false;
+  };
 
   for (let i = 0; i < clean.length; i++) {
     const ch = clean[i];
@@ -1385,6 +1466,7 @@ export function parseCsvDataset(csvText: string): Record<string, string>[] {
           i++;
         } else {
           inQuotes = false;
+          closed = true;
         }
       } else {
         cell += ch;
@@ -1392,26 +1474,29 @@ export function parseCsvDataset(csvText: string): Record<string, string>[] {
       continue;
     }
     if (ch === '"') {
+      if (closed || cell.trim()) invalid('存在未转义的双引号');
       inQuotes = true;
     } else if (ch === ',') {
       row.push(cell);
       cell = '';
+      closed = false;
     } else if (ch === '\r' || ch === '\n') {
       if (ch === '\r' && clean[i + 1] === '\n') i++;
-      row.push(cell);
-      if (row.some((c) => c.trim().length > 0)) table.push(row);
-      row = [];
-      cell = '';
+      finishRow();
     } else {
+      if (closed && ch.trim()) invalid('在闭合引号后有多余字符');
       cell += ch;
     }
   }
-  if (cell.length > 0 || row.length > 0) {
-    row.push(cell);
-    if (row.some((c) => c.trim().length > 0)) table.push(row);
-  }
-  if (table.length < 2) return [];
+  if (inQuotes) invalid('双引号未闭合');
+  if (cell.length > 0 || row.length > 0 || closed) finishRow();
+  if (!table.length) return [];
   const headers = table[0].map((h) => h.trim());
+  const seen = new Set<string>();
+  headers.forEach((name, i) => {
+    if (!name || seen.has(name) || name === '__proto__') throw new Error('CSV 表头第 '+(i+1)+' 列为空、重复或保留字段');
+    seen.add(name);
+  });
   const out: Record<string, string>[] = [];
   for (let r = 1; r < table.length; r++) {
     const obj: Record<string, string> = {};

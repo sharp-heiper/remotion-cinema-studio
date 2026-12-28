@@ -1,6 +1,55 @@
-# 纯码影业（remotion-cinema-studio）v3.30.1
+# 纯码影业（remotion-cinema-studio）v4.0.0
 
 纯代码 Remotion 程序化视频创作、WebGL2 / Three.js 视听引擎与自动化工程质检插件。
+
+## v4.0.0 开源版
+
+用一份剧本检查节奏，分别调整五种画幅，改稿后只重绘受影响的镜头。可继续使用 `general` 通用模板与 `red-microcourse` 红色微课模板。插件使用根目录的 `plugin.json`。现有的离线审片页与取景页均可使用。
+
+### 开始一部作品
+
+~~~sh
+node skills/remotion-cinema-pipeline/scripts/init-project.mjs my-video --template general --duration 30 --fps 24
+cd my-video
+pnpm install --prefer-offline
+pnpm animatic --mode proof
+pnpm platforms --stills-only
+pnpm render:plan --precise
+~~~
+
+开源版提供本地音频导入、分轨混音、字幕和交付检查。课堂工作台、代制作和声音复刻接入不在本版范围内。旧版的可选云端配音工具已停止随开源包分发。已有项目请先看[升级与回滚](skills/remotion-cinema-pipeline/references/production-workflows.md#5-预演升级与回滚)。
+
+- **逐镜转场** 通过 `sceneOverrides` 选择 16 种切换方式（含直接切换）和 18 种光效，可分别设置帧数与光效强度。详见[转场与本地音频](skills/remotion-cinema-pipeline/references/production-workflows.md#4-转场与本地音频)。
+- **内容复查** 在 `gate4` 使用 `--content-audit` 记录持续黑场、异常定帧和静音时段。严格模式 `--content-strict` 会阻止未声明的异常通过。
+
+### 时间线与多平台工具
+
+精确到帧的镜头边界保留小数精度。高保真预演分组抽取长镜头表。临时字幕保留不等式，解码单层常见 HTML 实体。CSV 输入拒绝缺列、多列、重复列名与不完整引号。逐镜参数校验统一识别数字字符串。
+
+本版可在取景台设置焦点关键帧，从多平台成片生成同帧审片页，按画幅导回意见。智能出片会核验并直接复用未变的成片。遇到部分画幅失败，可以从原批次补跑，保留成功版本。旧工程请先预演升级并核对模板接线。
+
+给镜头设置相对 `public/` 的 `visual` 图片后，执行 `pnpm focus`，打开生成的本地页面。默认调整共用焦点。要让竖屏单独运镜，选“竖屏”，点“启用关键帧”，分别设置首尾焦点。拖到中间帧调整位置即可加点。检查运镜和双语字幕，导出后在工程中导入。详见[离线取景与调整](skills/remotion-cinema-pipeline/references/production-workflows.md#13-离线取景与调整)。
+
+| 要做的事 | 命令 | 查看结果 |
+| --- | --- | --- |
+| 生成取景页 | `pnpm focus` | `out/focus/index.html`，无需服务器 |
+| 直接采用未锁定的建议 | `pnpm focus --apply --dry-run`，核对后去掉 `--dry-run` | 跳过锁定、过期或难以判断的画面 |
+| 恢复竖屏跟随共用焦点 | `pnpm focus --clear act-2 --profile vertical` | 仅清除第二镜的竖屏覆盖 |
+| 导入页面的调整 | `pnpm focus --import edits.json` | 同步 Studio 选片，保留回滚历史 |
+| 预演剪辑节奏 | `pnpm animatic` | `out/animatic/animatic.mp4` 和逐镜帧范围 |
+| 低成本查看实际场景 | `pnpm animatic --mode live --profile vertical --out-dir out/draft` | 竖屏动态样片 |
+| 检查真实转场 | `pnpm animatic --mode proof --out-dir out/proof` | 正式质量参数、原帧率视频和切点前后 PNG |
+| 确认静音样片并按工程规格出片 | `pnpm animatic --approve out/draft/animatic.json --allow-silent` | `out/confirmed/output.mp4` 与 Gate 4 报告 |
+| 预查五种画幅 | `pnpm platforms --stills-only` | `out/platforms/platforms.json` 和各画幅标注帧 |
+| 按画幅查看增量计划 | `pnpm platforms --smart --precise --dry-run` | 各画幅的重绘区间和汇总帧数 |
+| 多平台增量出片 | `pnpm platforms --smart --precise --allow-silent` | 预期无声的项目可用此命令。各版分别检查排版和交付，查看 `platforms.json` 的耗时与复用量 |
+| 生成多画幅审片页 | `pnpm review --batch out/platforms/platforms.json` | 也可在多平台出片时加 `--review`，在交付目录的 `review/index.html` 切换画幅和标记意见 |
+| 预检批注 | `node scripts/qa-gate-runner.mjs feedback --batch out/platforms/platforms.json --import-review notes.json --dry-run` | 核对原批次及变更条数，确认后去掉 `--dry-run` |
+| 补跑失败画幅 | `pnpm platforms --retry-from out/platforms/platforms.json --allow-silent --dry-run` | 针对原智能出片批次。核对 `retryTargets`，确认后去掉 `--dry-run` |
+| 检查增量计划、渲染 | `pnpm render:plan`，核对后执行 `pnpm render:smart` | 逐镜重渲原因、预计耗时及分片缓存 |
+| 逐帧更新 | `pnpm render:plan --precise`，核对后执行 `pnpm render:smart --precise` | 重绘区间、打包命中原因和实测耗时 |
+
+使用已有旁白、按平台批量交付或配置自定义镜头依赖时，参见[生产工具指南](skills/remotion-cinema-pipeline/references/production-workflows.md#10-动态分镜与确认出片)。旧工程升级保留创作文件，接入新构图时要核对入口与时间线。
 
 ## v3.30.1 更新说明
 
@@ -60,14 +109,14 @@
 
 4. **音频母带、分轨重混与经验沉淀**
    - **音画分轨重混、抗抽吸、实录底噪净化与防沙沙声（v3.29.0 强化）**：[audio-mastering-template.py](./skills/cinema-foley-audio-mastering/scripts/audio-mastering-template.py) 使用共享总母线限幅包络的 `export_audio_stems()`（支持单声道与保留中置的 ITU 多声道下混）与 `reconstruct_master_from_stems()`（双字段增益交叉核验）验证分轨重混一致性，内置既有配乐保原曲强化套件（`cinema_hall_reflections()` / `make_sub_impact_thump()` / `enhance_bgm_stem_cinema()` / `tame_spectral_band_windows()`）、**v3.27.0 抗抽吸及实录风声净化套件**（`depump_bgm_short_gaps()` / `audit_bgm_pumping()` / `scan_ambient_anomalies()` / `shape_real_ambient_bed()`）与 **v3.28.0 裸露静默防沙沙声及独奏去嘶声套件**（`audit_hiss_and_rustle()` / `shape_clean_solo_bed()`），并用 `float64` 防溢出 `run_gate3_audit()` 与严格 RIFF/WAV 块头校验直接核查磁盘 WAV 真峰值。
-   - **生产交付工具链（v3.29.0 新增）**：内置 [cinema-voice.mjs](./skills/remotion-cinema-pipeline/scripts/cinema-voice.mjs)（角色 1:1 绑定与 NFC 发音词典守卫）、[jianying-pack.mjs](./skills/remotion-cinema-pipeline/scripts/jianying-pack.mjs)（逐包音视频解码时序/VFR/帧数与分轨增益核验）、[project-pack.mjs](./skills/remotion-cinema-pipeline/scripts/project-pack.mjs)（本地依赖打包、`.obj`/`.glb` 隐私与外部 URI 扫描及 `--verify` 完整性核验）与 [render-variants.mjs](./skills/remotion-cinema-pipeline/scripts/render-variants.mjs)（多版本批量出片）。
+   - **生产交付工具**　[jianying-pack.mjs](./skills/remotion-cinema-pipeline/scripts/jianying-pack.mjs) 核对视频、字幕和分轨。[project-pack.mjs](./skills/remotion-cinema-pipeline/scripts/project-pack.mjs) 检查媒体引用和工程可移植性。[render-variants.mjs](./skills/remotion-cinema-pipeline/scripts/render-variants.mjs) 按版本出片。
    - **回归自检与经验台账**：[verify-plugin.mjs](./skills/remotion-cinema-pipeline/scripts/verify-plugin.mjs) 覆盖全量编译、Chromium WebGL2 与 FFmpeg 陷阱复现；[experience-distillation.md](./skills/remotion-cinema-pipeline/references/experience-distillation.md) 按「根治范围 + 独立实证状态」拆条追踪。
 
 ## 环境要求与依赖清单
 
 ### 1. 插件已内置（离线自包含）
 - **全部自研视听引擎源码**：WebGL2 4-Pass HDR 着色器与预设、微米星尘雕塑/粒子/景深柔环/视频转星尘、按需 Three.js 舞台、6-DOF 运镜、16 种转场、多轨字幕与光点署名等全部 `.ts/.tsx` 组件。
-- **零第三方 npm 依赖的工程与质检脚本**：[init-project.mjs](./skills/remotion-cinema-pipeline/scripts/init-project.mjs)、[qa-gate-runner.mjs](./skills/remotion-cinema-pipeline/scripts/qa-gate-runner.mjs)、[qa-stills-template.mjs](./skills/remotion-cinema-pipeline/scripts/qa-stills-template.mjs)、[render-variants.mjs](./skills/remotion-cinema-pipeline/scripts/render-variants.mjs)、[project-pack.mjs](./skills/remotion-cinema-pipeline/scripts/project-pack.mjs)、[jianying-pack.mjs](./skills/remotion-cinema-pipeline/scripts/jianying-pack.mjs)、[cinema-voice.mjs](./skills/remotion-cinema-pipeline/scripts/cinema-voice.mjs) 与 [verify-plugin.mjs](./skills/remotion-cinema-pipeline/scripts/verify-plugin.mjs) 均仅使用 Node.js 原生内置模块。
+- **零第三方 npm 依赖的工程与质检脚本**：[init-project.mjs](./skills/remotion-cinema-pipeline/scripts/init-project.mjs)、[qa-gate-runner.mjs](./skills/remotion-cinema-pipeline/scripts/qa-gate-runner.mjs)、[qa-stills-template.mjs](./skills/remotion-cinema-pipeline/scripts/qa-stills-template.mjs)、[render-variants.mjs](./skills/remotion-cinema-pipeline/scripts/render-variants.mjs)、[project-pack.mjs](./skills/remotion-cinema-pipeline/scripts/project-pack.mjs)、[jianying-pack.mjs](./skills/remotion-cinema-pipeline/scripts/jianying-pack.mjs) 与 [verify-plugin.mjs](./skills/remotion-cinema-pipeline/scripts/verify-plugin.mjs) 均仅使用 Node.js 原生内置模块。
 - **6 款开源中文艺术字体**：内置于 `skills/remotion-cinema-pipeline/resources/fonts/`（SIL OFL 1.1 免费可商用，新建工程时自动拷入 `public/fonts/`）。
 - **Python 离线脚本**：[audio-mastering-template.py](./skills/cinema-foley-audio-mastering/scripts/audio-mastering-template.py)、[bake-mesh-to-stardust.py](./skills/webgl2-sdf-particle-sculpture/scripts/bake-mesh-to-stardust.py) 与 [bake-stardust-cloud.py](./skills/webgl2-sdf-particle-sculpture/scripts/bake-stardust-cloud.py)。
 
@@ -92,7 +141,7 @@
 
 ### 5. 能力边界说明
 - **全流程本机离线处理**：脚手架初始化、剧本/分镜代码编制、多版本渲染、工程搬家打包、剪映交付素材打包与多道质检门禁均在本机运行；剪映交付包仅整理媒体素材与导入说明（不生成原生草稿），正式二剪需在剪映等软件中完成。
-- **配音按需询问（兼容自有干声、可选内置阿里百炼 CLI 与宿主语音工具）**：插件不内置本地 TTS / 作曲模型；AI 会在立项或分镜阶段主动询问是否需要配音——支持「无需配音（纯配乐/拟音）」「导入真人录音/已有干声」「经逐次授权使用内置可选阿里云百炼 CLI [cinema-voice.mjs](./skills/remotion-cinema-pipeline/scripts/cinema-voice.mjs)（`npm run voice:bailian`，须本机环境变量 `DASHSCOPE_API_KEY` 与显式 `--confirm-cloud --authorized-voice`，可能产生费用）」或「调用宿主其他语音合成工具」。所有配音干声落地后统一进入 **48 kHz 离线母带混音、人声避让（Ducking）与 Gate 3 声学门禁**。
+- **本地音频** 可导入有使用许可的现成人声、环境声和拟音。通过字幕时窗调节人声避让，输出 48 kHz 母带和独立分轨，再查验真峰值与音画同步。
 
 ## 快速开始
 
@@ -133,14 +182,14 @@ cd ../cinema-first-render
 
 ### 多版本、可选配音、工程搬家与剪映交付
 
-新工程内置可直接运行的交付与可选语音脚本入口：`npm run render:variants`（多版本批量出片）、`npm run voice:bailian`（按需授权调用阿里云百炼复刻与配音）、`npm run pack:project`（可验证工程搬家包）与 `npm run pack:jianying`（剪映媒体交付包），详细用法与授权约束见[生产工具指南](skills/remotion-cinema-pipeline/references/production-workflows.md)。
+新工程提供 `npm run render:variants` 批量出片、`npm run pack:project` 工程搬家与 `npm run pack:jianying` 剪映媒体包。用法见[生产工具指南](skills/remotion-cinema-pipeline/references/production-workflows.md)。
 
 ### 验证顺序
 
 在**插件根目录**运行。快速检查不是发布结论。
 
 1. 快速检查：`node skills/remotion-cinema-pipeline/scripts/verify-plugin.mjs --mode quick`。检查宿主、文档代码一致性和内置脚本基础自检；未运行的工作流、TypeScript 和 Chromium 会明确标为未验证。
-2. 生产工具离线回归：`node skills/remotion-cinema-pipeline/scripts/verify-plugin.mjs --mode workflow`。验证 `cinema-voice`（剥离云密钥后的离线模拟自测，不联网不耗额度）、`project-pack`、`render-variants` 和 `jianying-pack` 完整回归（需要本机 `ffmpeg` / `ffprobe`）。需同时看到 `CINEMA_VOICE_SELFTEST_OK=1` 与 `WORKFLOW_TOOLS_REGRESSION_OK=1`；这一步不替代发布验证。
+2. 生产工具回归执行 `node skills/remotion-cinema-pipeline/scripts/verify-plugin.mjs --mode workflow`。本机需有 FFmpeg 与 ffprobe。确认 `PUBLIC_DISTRIBUTION_OK=1`、`PUBLIC_CONTENT_AUDIT_OK=1` 和 `WORKFLOW_TOOLS_REGRESSION_STATUS=passed`。
 3. 完整发布验证：创建独立的依赖工程，再跑生产工具工作流回归、TypeScript 严格编译、Chromium WebGL2 实际渲染和短样片交付回归。
 
 ```sh

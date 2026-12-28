@@ -10,6 +10,8 @@ import { fileURLToPath } from 'node:url';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const legacy = JSON.parse(fs.readFileSync(path.join(here, 'scaffold-v3.29.2.json'), 'utf8'));
 const previous = JSON.parse(fs.readFileSync(path.join(here, 'scaffold-v3.30.0.json'), 'utf8'));
+const published = JSON.parse(fs.readFileSync(path.join(here, 'scaffold-v3.30.1.json'), 'utf8'));
+const ancestors = [legacy, previous, published];
 // 兼容已经应用候选补丁的工程。只认可逐字节核对过的原件。
 const patched = new Map([
   ['scripts/qa-gate-runner.mjs', 'cc75ba3f497a1d0eb9abe392098d5556bfcb67114c574dd5a0e325b1699edc82'],
@@ -22,7 +24,8 @@ const decode = (b) => new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 const json = (b) => JSON.parse(decode(b).replace(/^\uFEFF/, ''));
 const stat = (p) => fs.lstatSync(p, { throwIfNoEntry: false });
 const uidPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
-const aliases = ['qa:layout', 'review', 'render:diagnose', 'render:fast:diagnose'];
+const aliases = ['qa:layout', 'review', 'render:diagnose', 'render:fast:diagnose',
+  'render:smart', 'render:plan', 'animatic', 'platforms', 'focus'];
 
 function options(argv) {
   const opts = Object.create(null);
@@ -98,8 +101,10 @@ function merge(local, ancestor, target, tmp) {
   return Buffer.from((original.startsWith('\uFEFF') ? '\uFEFF' : '') + (endings.has('\r\n') ? text.replace(/\n/g, '\r\n') : text));
 }
 
-// 只动脚本新增项和版本字段，保留用户字段、转义、空格和数字原文。拒绝重复键。
-function editPackage(raw, pkg, additions, marker) {
+// 移除已退役的原厂命令和受管记录，保留本地文件及用户字段的原始字节。
+const oldCommand = 'voice:bailian';
+const oldTool = 'scripts/cinema-voice.mjs';
+function editPackage(raw, pkg, additions, marker, retire) {
   const text = decode(raw);
   const tokens = Array.from(text.matchAll(/"(?:\\.|[^"\\])*"|[{}\[\],:]|[^\s{}\[\],:"]+/g));
   const changes = [];
@@ -116,6 +121,7 @@ function editPackage(raw, pkg, additions, marker) {
     const hashes = level === 2 && parent === 'cinemaScaffold' && field === 'managed';
     while (tokens[i][0] !== closing) {
       let key;
+      const keyIndex = i;
       if (object) {
         key = JSON.parse(tokens[i++][0]);
         if (keys.has(key)) throw new Error('package.json 含重复键');
@@ -124,6 +130,13 @@ function editPackage(raw, pkg, additions, marker) {
       }
       const from = tokens[i].index;
       parse(level + 1, key, field);
+      if (retire && ((level === 1 && field === 'scripts' && key === oldCommand) || (hashes && key === oldTool))) {
+        const commaAfter = tokens[i][0] === ',';
+        const commaBefore = tokens[keyIndex - 1][0] === ',';
+        const begin = keyIndex - (!commaAfter && commaBefore ? 1 : 0);
+        const end = commaAfter ? tokens[i] : tokens[i-1];
+        changes.push([tokens[begin].index, end.index + end[0].length, '']);
+      }
       if ((scaffold && key === 'version' && pkg.cinemaScaffold.version !== marker.version) ||
           (hashes && Object.hasOwn(marker.managed, key) && pkg.cinemaScaffold.managed[key] !== marker.managed[key])) {
         const next = hashes ? marker.managed[key] : marker.version;
@@ -138,8 +151,10 @@ function editPackage(raw, pkg, additions, marker) {
       if (hashes) extra = Object.fromEntries(Object.entries(marker.managed).filter(([k]) => !keys.has(k)));
       if (Object.keys(extra).length) {
         const end = tokens[i - 1].index + tokens[i - 1][0].length;
+        const onlyRetired = retire && keys.size === 1 &&
+          ((level === 1 && field === 'scripts' && keys.has(oldCommand)) || (hashes && keys.has(oldTool)));
         const added = Object.entries(extra).map(([k, v]) => eol + indent.repeat(level + 1) + JSON.stringify(k) + ': ' + stringify(v, level + 1));
-        changes.push([end, end, (keys.size ? ',' : '') + added.join(',')]);
+        changes.push([end, end, (keys.size && !onlyRetired ? ',' : '') + added.join(',')]);
       }
     }
     i++;
@@ -154,6 +169,10 @@ function editPackage(raw, pkg, additions, marker) {
   const expected = { ...pkg, scripts: { ...pkg.scripts, ...additions }, cinemaScaffold: {
     ...pkg.cinemaScaffold, ...marker, managed: { ...pkg.cinemaScaffold?.managed, ...marker.managed },
   } };
+  if (retire) {
+    delete expected.scripts[oldCommand];
+    delete expected.cinemaScaffold.managed[oldTool];
+  }
   if (JSON.stringify(json(result)) !== JSON.stringify(expected)) throw new Error('无法无损更新 package.json');
   return result;
 }
@@ -187,6 +206,63 @@ function dependencies(pkg, target, three) {
   return issues;
 }
 
+// 只检查升级后的静态接线，不执行工程代码，也不为用户改动过的模板重签依赖。
+function inspectCompatibility(root, target, changes) {
+  const planned = new Map(changes.map(({ file, after }) => [file, after]));
+  function source(file) {
+    try { return planned.get(file) ?? read(root, file); }
+    catch { return null; } // 可选创作文件缺失、链接或过大时交由人工核对。
+  }
+  const normalize = (bytes) => bytes?.toString('utf8').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n')
+    .replace(/const defaultFraming = (true|false);/, 'const defaultFraming = true;')
+    .replace(/立项首选画幅 \(\d+x\d+\)/, '立项首选画幅');
+  const entry = ['src/index.ts', 'src/Root.tsx'].every((file) =>
+    normalize(source(file)) === normalize(read(target.root, file)));
+  const main = (normalize(source('src/MainComposition.tsx')) ?? '').replace(/\/\*[\s\S]*?\*\/|^\s*\/\/.*$/gm, '');
+  const globalFrame = entry && /\bconst\s+autoLayout\s*=\s*useCinemaFrame\(\)/.test(main);
+  const shot = main.match(/<CinemaShot\b[\s\S]*?<\/CinemaShot>/)?.[0] ?? '';
+  const perShot = globalFrame && /<CinemaFrameProvider\b[^>]*\bscene=\{\w+\}[^>]*>[\s\S]*?<\/CinemaFrameProvider>/.test(shot);
+  const report = (feature, detected, message) => ({ feature, status: detected ? 'detected' : 'manual', message });
+  const smart = () => {
+    const file = 'src/data/cinema-deps.json';
+    const manual = (reason) => report('smartRender', false, reason +
+      '。请按镜头核对 ' + file + ' 的依赖和转场范围，再用 pnpm render:plan 检查是否退回整片校验。');
+    const bytes = source(file);
+    if (!bytes) return manual('缺少或无法安全读取智能增量清单');
+    let config;
+    try { config = json(bytes); }
+    catch { return manual('智能增量清单不是有效 JSON'); }
+    if (config?.schema !== 1) return manual('无法识别智能增量清单版本');
+    if (config.mode === 'declared') return manual('检测到自定义镜头依赖，静态升级检查无法确认覆盖范围');
+    const scenes = config.scenes ?? {};
+    if (config.mode !== 'scaffold' || Object.keys(config).some((key) => !['schema', 'mode', 'template', 'scenes', 'overlap','framePolicy'].includes(key)) ||
+        typeof scenes !== 'object' || Array.isArray(scenes) || Object.keys(scenes).length) return manual('智能增量模板清单结构异常');
+    const required = ['src/index.ts', 'src/Root.tsx', 'src/MainComposition.tsx', 'src/components/FontLoader.tsx',
+      'src/engine/TimelineSync.ts', 'src/engine/CinemaTransitions.tsx', 'src/engine/CinemaComposition.tsx',
+      'src/engine/CinemaTypography.tsx'];
+    const hashes = config.template;
+    if (!hashes || !required.every((name) => Object.hasOwn(hashes, name)) ||
+        !source('src/data/projectChoices.ts') || !source('src/data/timeline.ts')) return manual('缺少模板接线文件或依赖摘要');
+    // 仅允许样板的固定文件名，绝不按外部清单提供的任意路径读盘。
+    for (const [name, hash] of Object.entries(hashes)) {
+      if (name!=='remotion.config.ts' && !required.includes(name) && !(name.startsWith('src/engine/') && Object.hasOwn(target.managed, name))) {
+        return manual('依赖清单包含非标准模板路径');
+      }
+      if (typeof hash !== 'string' || sha(source(name)) !== hash) return manual('升级后模板摘要不匹配 ' + name);
+    }
+    if (!['light-1','cinema-1'].includes(config.framePolicy)) return manual('未检测到精细重渲策略，仍可使用镜头级复用');
+    return report('smartRender', true, '智能增量模板摘要匹配，实际复用范围请用 pnpm render:plan --precise 核对。');
+  };
+  return [
+    report('storyboard', entry, entry ? '检测到分镜模板入口，请用 pnpm animatic --mode board --dry-run 验证。'
+      : '请对照新样板的 src/index.ts 和 src/Root.tsx，核对 registerRoot、StudioFilm 注册及 CinemaStoryboard 分支。'),
+    report('autoFrame', perShot, perShot ? '检测到逐镜头自动构图接线，请用 pnpm platforms --dry-run 核对画幅。'
+      : (globalFrame ? '仅检测到全局构图。' : '请核对 Root.tsx 的 CinemaFrameProvider 和主合成的 useCinemaFrame。') +
+        '请对照新样板，在 src/MainComposition.tsx 的 CinemaShot 内接入逐镜头 CinemaFrameProvider。'),
+    smart(),
+  ];
+}
+
 function planUpgrade(root, base, target, tmp) {
   const raw = read(root, 'package.json');
   if (!raw || !read(root, 'scripts/qa-gate-runner.mjs') || !read(root, 'src/engine/TimelineSync.ts')) {
@@ -195,7 +271,12 @@ function planUpgrade(root, base, target, tmp) {
   const pkg = json(raw);
   if (!pkg?.scripts || Array.isArray(pkg.scripts) || typeof pkg.scripts !== 'object') throw new Error('package.json scripts 格式异常');
   const marker = pkg.cinemaScaffold;
-  if (marker !== undefined && (marker?.schema !== 1 || ![target.version, previous.version, legacy.version].includes(marker.version) ||
+  if (Object.keys(pkg.scripts).some((key) => /^classroom(?::|$)/i.test(key)) ||
+      stat(path.join(root,'scripts','classroom.mjs')) || stat(path.join(root,'src','engine','CourseFilm.tsx')) ||
+      stat(path.join(root,'scripts','story-cast.mjs'))) {
+    throw new Error('工程使用其他发行版的专属模块，未修改。请用原发行版升级。');
+  }
+  if (marker !== undefined && (marker?.schema !== 1 || ![target.version, ...ancestors.map((a) => a.version)].includes(marker.version) ||
     !marker.managed || typeof marker.managed !== 'object' || Array.isArray(marker.managed))) throw new Error('未知脚手架版本，拒绝覆盖或降级');
   const issues = dependencies(pkg, target.pkg, !!read(root, 'src/engine/ThreeCinemaStage.tsx'));
   const managed = {};
@@ -209,10 +290,10 @@ function planUpgrade(root, base, target, tmp) {
   for (const [file, next] of Object.entries(target.managed)) {
     const before = read(root, file);
     // 初代工程没有标记。标记只用于选择基线，工程自报的摘要不能授权覆盖。
-    const old = !marker || marker.version === legacy.version ? legacy.managed[file] : previous.managed[file];
-    const trusted = new Set([legacy.managed[file], previous.managed[file], patched.get(file)].filter(Boolean));
+    const old = (!marker ? legacy : ancestors.find((a) => a.version === marker.version) ?? published).managed[file];
+    const trusted = new Set([...ancestors.map((a) => a.managed[file]), patched.get(file)].filter(Boolean));
     const current = sha(before);
-    const required = file.endsWith('.mjs') || file === 'LICENSE.remotion-cinema-studio' || coreEngines.has(file) || Object.hasOwn(marker?.managed ?? {}, file);
+    const required = file.endsWith('.mjs') || file === 'scripts/content-audit.cjs' || file === 'LICENSE.remotion-cinema-studio' || coreEngines.has(file) || Object.hasOwn(marker?.managed ?? {}, file);
     if (!before && old && !required) continue;
     managed[file] = next;
     if (current === next) {
@@ -241,9 +322,20 @@ function planUpgrade(root, base, target, tmp) {
     if (!Object.hasOwn(pkg.scripts, key)) additions[key] = command;
     else if (pkg.scripts[key] !== command) issues.push('脚本名已被自定义命令占用 ' + key);
   }
-  const updated = editPackage(raw, pkg, additions, { schema: 1, version: target.version, managed });
+  const oldAlias = pkg.scripts[oldCommand];
+  const legacyDigest = marker?.managed?.[oldTool];
+  const retire = oldAlias === 'node ' + oldTool || legacyDigest !== undefined;
+  if (retire && ((oldAlias !== undefined && oldAlias !== 'node ' + oldTool) ||
+      (legacyDigest !== undefined && legacyDigest !== published.managed[oldTool]) ||
+      (stat(path.join(root, oldTool)) && sha(read(root, oldTool)) !== published.managed[oldTool]))) {
+    issues.push('旧配音工具或命令已自定义，未覆盖。请先单独保存并核对相关扩展。');
+  }
+  const updated = editPackage(raw, pkg, additions, { schema: 1, version: target.version, managed }, retire);
   row('package.json', raw, updated, raw.equals(updated) ? 'unchanged' : 'migrate');
-  return { changes, files, issues, additions: Object.keys(additions), from: marker?.version ?? 'legacy-or-custom', to: target.version };
+  const compatibility = inspectCompatibility(root, target, changes);
+  if (retire) compatibility.push({feature:'legacyAudioTool',status:'manual',
+    message:'停止登记旧配音命令。原脚本与声音文件保留在本机，不再随插件提供。'});
+  return { changes, files, issues, compatibility, additions: Object.keys(additions), from: marker?.version ?? 'legacy-or-custom', to: target.version };
 }
 
 function backupId(data) {
@@ -320,7 +412,7 @@ function apply(root, plan, rollback) {
     for (const change of plan.changes) check(change, 'after');
     if (!rollback) {
       for (const { file } of plan.files) {
-        if (!file.endsWith('.mjs')) continue;
+        if (!file.endsWith('.mjs') && !file.endsWith('.cjs')) continue;
         // 检查语法，不执行项目脚本或安装钩子。
         const syntax = spawnSync(process.execPath, ['--check', '--input-type=module'], {
           input: read(root, file), cwd: here, windowsHide: true, timeout: 20000,
@@ -395,6 +487,7 @@ function main() {
       }
       for (const reason of plan.issues) console.error('[冲突] ' + reason);
       if (plan.additions?.length) console.log('补充命令 ' + plan.additions.join(', '));
+      for (const item of plan.compatibility ?? []) console.log('[兼容性] ' + item.feature + ' ' + item.status + ' ' + item.message);
       console.log(`UPGRADE=${status} files=${count} target=${target.version}`);
       if (plan.backupId) console.log('BACKUP_ID=' + plan.backupId);
     }

@@ -3,7 +3,15 @@ name: remotion-cinema-pipeline
 description: 通用纯代码 Remotion 视频全流程工程与质检规范（全题材/全画幅）：坚持剧本驱动与纯代码/真 3D 优先（严禁默认推静态底图），按需调度 Three.js 混合舞台、真 3D 网格星尘雕塑、6-DOF 运镜、3D 地形沙盘、动机化切境、真 HDR 着色器与红色微课模板；强制分镜确认、4–6+ 套跨流派样片比选及五道硬质检门禁（2× 审片、分段热修补、闪帧与 True-Peak 验收）。
 ---
 
-# 通用纯代码 Remotion 视频制片与质检规范（v3.30.1）
+# 通用纯代码 Remotion 视频制片与质检规范（v4.0.0）
+
+## 通用创作与多画幅交付
+
+选择 `general` 或 `red-microcourse`。旁白使用现成的本地录音，依据字幕时窗混音。先用 `pnpm animatic --mode proof` 预演，再检查转场前后帧。可在 `sceneOverrides` 指定 `transition`、`transitionFrames`、`light` 和 `strength`。成片用 [content-audit.cjs](./scripts/content-audit.cjs) 配合 `gate4 --content-strict` 检查持续黑场、异常定帧与缺声。
+
+用 `pnpm focus` 生成[离线取景页](./scripts/focus-board.mjs)，播放或拖动时间轴核对五个画幅的构图、运镜和双语字幕。已有图片的镜头可设固定焦点、首尾与中间关键帧，按画幅调整或恢复跟随。[focus-studio.mjs](./scripts/focus-studio.mjs) 在本地分析、核对锁定与版本、导入调整。取景页和渲染器共用 [CinemaGeometry.cjs](./resources/CinemaGeometry.cjs) 及[类型声明](./resources/CinemaGeometry.d.cts)。[bundle-cache.mjs](./scripts/bundle-cache.mjs) 验证分段打包产物。多平台出片先执行 `pnpm platforms --smart --precise --dry-run`。确认后执行实际渲染，可加 `--review` 生成[多画幅审片页](./scripts/batch-review.mjs)。在 `platforms.json` 核对每版交付状态和成片复用结果。详见[取景与复用指南](./references/production-workflows.md#13-离线取景与调整)。
+
+新工程的 [CinemaComposition.tsx](./resources/CinemaComposition.tsx) 统一分镜、画幅安全区、标题和主体焦点。[production.mjs](./scripts/production.mjs) 支持先用 `pnpm animatic` 检查镜头节奏，再按已确认记录出片。用 `pnpm platforms --stills-only` 抽查五种构图，阅读排版报告后再批量出片。[incremental-render.mjs](./scripts/incremental-render.mjs) 为 `pnpm render:plan` 和 `pnpm render:smart` 计算镜头与转场依赖。细节见[生产指南](./references/production-workflows.md)。
 
 > 全局跨题材创作与工程底线见 [rules/AGENTS.md](../../rules/AGENTS.md)。
 
@@ -12,7 +20,7 @@ description: 通用纯代码 Remotion 视频全流程工程与质检规范（全
 > **「能用尽用 + 纯代码/真 3D 优先（不默认推荐静态底图）」核心导向**：拒绝“静态图文配字幕”的廉价 PPT 做法，也**严禁默认向用户推荐用单张静态底图或 4 视图底图烘点云/拼切大幅度人物动作**！AI 应先根据剧本与受众确定专属美学方向，随后**按物理边界精准选型**：**真 6-DOF / 2D 推拉聚焦运镜**、**真 3D 地形/数据高程沙盘地图**、**多文法动机化切境与星河丝带散开转场**、**纯代码/真 3D 立体雕塑与动作留白分轨体系**（需 `>10°` 环绕运镜的立体雕塑优先走真 3D 网格 `.glb`/`.obj` → `bake-mesh-to-stardust.py --mesh` 或纯代码 WebGL2 几何/星河丝带；**大幅度人物动作严禁静态底图硬切、僵硬骨骼木偶或 4 帧硬 morph**，优先采用**空镜留白 + 纯代码独立 3D 飞体/尘浪 + 6-DOF 运镜**，或按需用连续动作视频走 `VideoStardustCanvas`；仅当用户主动提供照片/底稿并明确要求时才按需兼容单图烘焙脚本）、**纯净微米星尘默认规范**（深底/人物/雕塑/纪实默认启用**纯净细星点 `monument-stardust` / `stardust-only`（零大圆斑、零人物轮廓杂尘）**，仅在用户选样明确偏好梦幻大光圈散景时才开启 `'galaxy'` 50mm f/1.2 焦外大圆斑）、**15 套真 HDR 4-Pass 着色器**与**无框动态排印/叙事版式**；若剧本题材属于**红色微课、思政金课、人物传记纪实、纪念馆展陈或历史人文纪录片**，应主动推荐内置「红色/纪实微课成套高配模板」。
 
 ## 视听引擎与专项技能工具箱（能用尽用、可改可扩、允许自研）
-- **一键新项目起盘脚手架**：[scripts/init-project.mjs](./scripts/init-project.mjs)（`node init-project.mjs <dir> --template general|red-microcourse --aspect 16:9|9:16|1:1|21:9 --fonts all|core|none [--engines three|--with-three] [--install] [--pm auto|pnpm|npm]`，开箱预置 `pnpm-workspace.yaml` 全局硬链接秒装、`remotion.config.ts` 自动复用本机 Chrome/Edge（跳过每项目 ~130 MB 无头浏览器下载）、系统 `PATH` `ffmpeg`/`ffprobe` 优先调用、4 幕全能力串联——含同源 6-DOF 运镜、3D 沙盘地图、动机化切境光缝、`4–6+` 套 `A..F` 跨流派候选样片并支持 `sceneVariants`/`sceneOverrides` 按镜头混搭、全 4 幕统一步调与布局缩放（`cameraPace`/`elementPace`/`durationScale`/`subtitleBottomPx`）与多画幅同源合成、**离线内置 6 款 SIL OFL 1.1 免费可商用开源中文艺术字体自动拷入与注册**、独立尾屏时长豁免、事务性 `--force` 预检回滚与 `export:deliverables`）。
+- **一键新项目起盘脚手架**：[scripts/init-project.mjs](./scripts/init-project.mjs)（`node init-project.mjs <dir> --template general|red-microcourse --aspect 16:9|9:16|3:4|1:1|21:9 --fonts all|core|none [--engines three|--with-three] [--install] [--pm auto|pnpm|npm]`，开箱预置 `pnpm-workspace.yaml` 全局硬链接秒装、`remotion.config.ts` 自动复用本机 Chrome/Edge（跳过每项目 ~130 MB 无头浏览器下载）、系统 `PATH` `ffmpeg`/`ffprobe` 优先调用、4 幕全能力串联——含同源 6-DOF 运镜、3D 沙盘地图、动机化切境光缝、`4–6+` 套 `A..F` 跨流派候选样片并支持 `sceneVariants`/`sceneOverrides` 按镜头混搭、全 4 幕统一步调与布局缩放（`cameraPace`/`elementPace`/`durationScale`/`subtitleBottomPx`）与多画幅同源合成、**离线内置 6 款 SIL OFL 1.1 免费可商用开源中文艺术字体自动拷入与注册**、独立尾屏时长豁免、事务性 `--force` 预检回滚与 `export:deliverables`）。
 - **2D 动效、动态排印、2.5D 视差与数据可视化指南**：[motion-graphics-and-data-viz](../motion-graphics-and-data-viz/SKILL.md)（内置 [KineticMotionKit.tsx](../motion-graphics-and-data-viz/resources/KineticMotionKit.tsx) 与 [EditorialOverlays.tsx](../motion-graphics-and-data-viz/resources/EditorialOverlays.tsx)：`FocusCamera2D` 2D 虚拟聚焦运镜、`<ParallaxStage25D>` 2.5D 照片/插画分层视差舞台（内置 `delayRender` 资源锁）、`KineticText` 动态排印、`AnimatedCounter` 数据计数、`SvgPathReveal` SVG 路径演进及 6 款无框电影叙事版式）。
 - **跨平台自动化质检门禁、小样预演、意见驱动迭代、真局部重做与 NLE 交接脚本**：[scripts/qa-gate-runner.mjs](./scripts/qa-gate-runner.mjs)（零外部依赖，以 `resolveRenderManifest()` 作为唯一事实源，一键跑 `manifest`、`choice <show|apply|rollback>`（持久化 `project_choices.json`，支持 `"B+C"` 速写混搭与按幕回滚）、`feedback --at <timecode> --note <text>`、`preview --scene` 局部动态小样、`render-segments` 分段并行渲染（默认缓存持久化至 `out/.segments_<CompId>` 零污染 `scratch/`；未显式指定 `--workers`/`--concurrency` 且空闲内存 `< 4.8 GB` 时自动收敛至 `1×≤2` 页、单分片入缓存前白闪/骤黑自动拦截与 WebGL2/GPU 故障 `4→2→1`/`3→2→1` 阶梯降档重试；支持 `--only-scenes <id1,id2>` 跨改代码/素材真局部重做复用未改动分片、`--patch-from <已有成片.mp4>` 单遍精准切片热修补与 `--clean-cache`）、`deliverables` 导出 4 轨 SRT（`bilingual`/`primary`/`secondary`/`sdh`，含 `speaker` 与 `soundCue`）+ `shot_sheet.json/.csv`、`export-nle` 导出 `FCPXML v1.9`（`.fcpxml`）与 `CMX3600 EDL`（`.edl`）并用 `validateNleTimelineRoundTrip()` 校验回读（挂载独立分轨时默认静音视频内嵌音轨 `<adjust-volume amount="-96dB"/>` 防混音 `+6 dB` 叠加，传 `--keep-video-audio` 可保留）、`gate1` 静检含 OpenType `cmap` 缺字审计与反向 `smoothstep` 拦截，以及 `gate4` `ffprobe` + **`loudnorm`-first True-Peak (`dBTP`)** 终验及全片单帧白闪/WebGL 瞬黑自动扫描（`Frame Glitch Audit`）与 `--report` JSON 归档）。
 - **全景 + 镜头交接对照 + 运动序列拼图 + HUD 审片与局部 2× 放大审片脚本**：[scripts/qa-stills-template.mjs](./scripts/qa-stills-template.mjs)（零外部 npm 依赖，纯 `node:zlib` 图像管线 + `--cut-pairs` 镜头交接叠加对照 + `--only-range` 核对画幅、源码、媒体、输入与 PNG 内容的增量缓存并输出 `qa_stills_report.json` + 单持久页面 `--check-order` 同帧顺序污染拦截 + `--stamp-hud` 烧录 `S# MM:SS.d R#` 审片角标 + 自动读取 `project_choices.json`）。
@@ -35,7 +43,7 @@ description: 通用纯代码 Remotion 视频全流程工程与质检规范（全
 - **五道门禁、导演分级路由与快修闭环清单**：[references/quality-gate-checklist.md](./references/quality-gate-checklist.md)（动工前同步扫读下方高危实战台账防重蹈覆辙）。
 - **插件一体化自验与经验沉淀闭环（双向自我进化）**：[references/experience-distillation.md](./references/experience-distillation.md) + [scripts/verify-plugin.mjs](./scripts/verify-plugin.mjs)（`L01`–`L14` 活台账**动工前必扫读防坑** + Gate 4 交付后按双落盘红线沉淀，并用 `verify-plugin.mjs --type-root <dir> --require-full` 一键实测入库）。
 
-- **多版本批量出片、可选百炼配音、工程搬家与剪映交付包（按需可选）**：[references/production-workflows.md](./references/production-workflows.md)（零外部依赖 CLI：[scripts/render-variants.mjs](./scripts/render-variants.mjs) 按 `variants.json` 批量渲染并结合 `--only-scenes`/`--patch-from` 安全复用未改镜头；[scripts/cinema-voice.mjs](./scripts/cinema-voice.mjs) 按需经用户逐次明确授权调用阿里云百炼做音色复刻、试听与多角色表演配音；[scripts/project-pack.mjs](./scripts/project-pack.mjs) 过滤敏感配置/依赖、扫描静态资源引用并校验打包迁移；[scripts/jianying-pack.mjs](./scripts/jianying-pack.mjs) 封装 `publish`/`edit` 通用媒体交付包，不冒充原生剪映草稿）。
+- **多版本与剪辑交接**　按[生产工具指南](./references/production-workflows.md)，通过 [render-variants.mjs](./scripts/render-variants.mjs) 按版本出片，[project-pack.mjs](./scripts/project-pack.mjs) 校验可移植工程，[jianying-pack.mjs](./scripts/jianying-pack.mjs) 生成发布或二剪媒体包。
 
 ## 0. 强制前置环节：高配能力调度 + 专项模板推荐 + 4–6+ 套样图必选（含独立光点风）
 
@@ -56,7 +64,7 @@ description: 通用纯代码 Remotion 视频全流程工程与质检规范（全
 
 | 阶段 | AI 协作与沟通原则 | 工程落盘命令 / 动作 |
 |---|---|---|
-| **1. 接到需求** | 先回显简短**立项卡**（用途、受众、时长、画幅、现有素材），只追问会改变成片的缺项，并主动询问是否需要配音（无配音纯配乐 / 自有干声 / 可选内置阿里百炼 `cinema-voice.mjs` / 宿主其他语音工具，未经授权绝不调用云服务）；若用户选定百炼声音复刻，须按选角名单主动向用户索要每位配音成员的 `16 kHz+ / 5–60s` PCM WAV 参考干声（或已有 `voiceId`）与逐人授权，经 `check-cast` 1 对 1 预检及逐人试听后再批量合成；字体、焦距与特效参数先给默认推荐；已答过的内容直接沿用。 | `init-project.mjs` + `qa-gate-runner.mjs manifest --project <dir>` |
+| **1. 接到需求** | 简述用途、受众、时长、画幅和已有素材。确认是否需要导入已授权的本地旁白与字幕，沿用已确定的要求。 | `init-project.mjs` + `qa-gate-runner.mjs manifest --project <dir>` |
 | **2. 分镜确认** | 每幕用**一句话**说清「观众看到什么、感受到什么」，再附运镜曲线、转场、星尘焦外与沙盘/真 3D/留白/动效看点（不主动推销静态底图）；主动确认是否需要配音及配音来源、以及是否追加独立署名尾屏。 | 真实数据先跑 `parseCsvDataset()` / `parseGeoJsonToSandbox()`，再锁定 `timeline.ts` |
 | **3. 定调选样** | 输出 `4–6+` 套流派差异明显的候选与一句创作理由；支持「按推荐做」、`"B+C"` 混搭或「更克制」；仅当在意运动/声音差异时，才并排试映同一段 `4–6s` 动效对比。 | `qa-gate-runner.mjs choice apply "<expr>" --project <dir>` 写入 `project_choices.json` |
 | **4. 自然语言/时间码改稿** | 接收自然语言或时间码意见（如「`00:05` 眼神挺好，字幕提一点，第三幕再紧凑些」），不反问像素/缓动系数，直接映射 `subtitleBottomPx`/`durationScale`/`cameraPace`。 | `feedback --at <timecode> --note <text>` 保存批注版本，`feedback --replay <编号>` 回看当时的合成与候选（预览默认落盘 `out/.previews/` 零污染 `scratch/`）。用 `qa-stills-template.mjs --stamp-hud --only-range` 制作对照图 |
@@ -64,7 +72,7 @@ description: 通用纯代码 Remotion 视频全流程工程与质检规范（全
 
 ### 0.3 分镜确认与核心关键帧 4–6+ 套跨流派样图必选
 
-1. **分镜与创意方案确认**：呈现分镜表——**明确标出每一幕的运镜曲线、转场文法、纯净微米星尘氛围与真 3D 舞台/沙盘/光点雕塑/动效看点**，如属红色微课或纪实类主动推荐内置成套模板，主动询问是否需要配音（兼容无配音纯配乐、自有录音干声、经确认调用内置阿里百炼 `cinema-voice.mjs` 或宿主其他语音工具，未经授权绝不调用云端；若选定百炼声音复刻，须按选角名单主动索要每位配音成员的 `16 kHz+ / 5–60s` PCM WAV 参考干声或已有 `voiceId` 与逐人授权，经 `check-cast` 1 对 1 预检及逐人试听后再批量合成）与是否追加独立署名尾屏（明确说明不计入正片时长要求）。
+1. **分镜与创意方案确认**　呈现分镜表，标出各幕运镜、转场、画面重点和适合的三维表现。红色微课可用 `red-microcourse`。确认旁白、字幕与署名安排，说明独立尾屏占用的时长。
 2. **核心关键帧多套（建议 `4–6` 套，可更多）跨流派样图必选（含纯净微米星尘 vs 大圆焦外对照、写意↔拟真梯度与多套字体样图）**：
    - 同帧渲染 **`4–6` 套（或更多）真正拉开流派、色调与技术差距的候选样图**（建议覆盖：推荐「真 3D/微米星尘雕塑 + 纯净细星点（零大圆斑）」、按需 Three.js 真 3D 鎏金浮雕/三维水墨、3D 地形沙盘/空间视角、宣纸水墨层峦、极简亮底排版、赛博/体积光影、可选大圆斑浅景深风格等）；
    - 将**「真 3D/微米星尘雕塑 + 纯净细星点」**列为常驻重点推荐候选项（有人物或核心意象时优先标 `(Recommended)`，严禁在未获用户确认前默认套满大圆焦外圆斑）；
@@ -75,7 +83,8 @@ description: 通用纯代码 Remotion 视频全流程工程与质检规范（全
 
 ### 0.4 维护已有工程与交接审片
 
-- 在插件目录运行 [upgrade-project.mjs](./scripts/upgrade-project.mjs) 预演升级。根据内置的 [v3.29.2](./scripts/scaffold-v3.29.2.json) 与 [v3.30.0](./scripts/scaffold-v3.30.0.json) 文件摘要识别原件，保留创作文件，冲突时停止写入。
+- 用 [upgrade-project.mjs](./scripts/upgrade-project.mjs) 预演升级。通过 [v3.29.2](./scripts/scaffold-v3.29.2.json)、[v3.30.0](./scripts/scaffold-v3.30.0.json) 和 [v3.30.1](./scripts/scaffold-v3.30.1.json) 的受管摘要识别原件。自定义入口、依赖和素材保留。遇到冲突先核对预演报告。
+- 需要确认运镜和转场时用 `pnpm animatic --mode proof`，检查原帧率预演和切点前后对照。以 `pnpm platforms --stills-only --layout-strict` 验证逐镜头文案与焦点避让。小改先看 `pnpm render:plan --precise`，再用同参数的 `pnpm render:smart --precise` 重绘受影响帧。
 - Gate 2 按需启用 [layout-audit.mjs](./scripts/layout-audit.mjs) 的 `--layout-audit`。检查标注帧，结合实际底图和文字行复核遮挡。渲染出错时启用 [render-diagnostics.mjs](./scripts/render-diagnostics.mjs) 的 `--diagnostics`，先看首错和失败分段，再调整并发。
 - 用 [review-studio.mjs](./scripts/review-studio.mjs) 导出离线审片包。收到 JSON 批注后先运行 `feedback --import-review notes.json --dry-run`。确认素材版本和意见后再导入，按原有反馈流程局部修订。
 - 参见[使用示例与限制](./references/production-workflows.md)。[verify-studio.mjs](./scripts/verify-studio.mjs) 随插件自检运行，发布模式额外验证真实浏览器、渲染、批注往返及重试。

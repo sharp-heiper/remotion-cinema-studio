@@ -1,5 +1,6 @@
 import React from 'react';
 import { AbsoluteFill, useCurrentFrame, useVideoConfig } from 'remotion';
+import { fitCaptions, fitTitleBlock, useCinemaFrame } from './CinemaComposition';
 
 function clamp01(v: number): number {
   return Math.max(0, Math.min(1, v));
@@ -209,6 +210,7 @@ export const CinemaTitle: React.FC<CinemaTitleProps> = ({
 }) => {
   const frame = useCurrentFrame();
   const { fps, width, height } = useVideoConfig();
+  const layout = useCinemaFrame();
   const sec = frame / fps;
 
   if (sec < startSec - 0.05 || sec > endSec + 0.05) return null;
@@ -224,7 +226,9 @@ export const CinemaTitle: React.FC<CinemaTitleProps> = ({
   const titleWeight = fontPreset ? pairing.titleWeight : 500;
   const baseTrack = fontPreset ? pairing.baseTrackingEm : 0.14;
 
-  const resScale = Math.min(width / 1920, height / 1080) * sizeScale;
+  const resScale = (layout?.scale ?? Math.min(width / 1920, height / 1080)) * sizeScale;
+  const fonts = layout && fitTitleBlock({title, eyebrow, subtitle}, layout.heading, resScale);
+  if (layout) align = layout.align;
   const blurPx = (1 - pIn) * 10 + (1 - pOut) * 6;
   const driftY = (1 - pIn) * 16 * resScale - (1 - pOut) * 8 * resScale;
   const trackingEm = baseTrack + 0.06 * pIn;
@@ -253,6 +257,7 @@ export const CinemaTitle: React.FC<CinemaTitleProps> = ({
         paddingLeft: padX,
         paddingRight: padX,
         paddingBottom: padBottom,
+        ...(layout && { ...layout.heading, paddingLeft: 0, paddingRight: 0, paddingBottom: 0 }),
       }}
     >
       <div
@@ -260,7 +265,8 @@ export const CinemaTitle: React.FC<CinemaTitleProps> = ({
         style={{
           opacity: op,
           textAlign,
-          maxWidth: align === 'center' ? '88%' : '52%',
+          maxWidth: layout ? '100%' : align === 'center' ? '88%' : '52%',
+          ...(layout && { width: '100%', overflowWrap: 'anywhere', textWrap: 'balance' }),
           transform: `translate3d(0, ${driftY.toFixed(1)}px, 0)`,
           filter: blurPx > 0.15 ? `blur(${blurPx.toFixed(2)}px)` : undefined,
         }}
@@ -269,12 +275,13 @@ export const CinemaTitle: React.FC<CinemaTitleProps> = ({
           <div
             style={{
               fontFamily: resolvedSubFont,
-              fontSize: Math.round(20 * resScale),
+              fontSize: fonts?.eyebrow ?? Math.round(20 * resScale),
+              lineHeight: fonts ? 1.4 : undefined,
               letterSpacing: '0.32em',
               paddingLeft: align === 'center' ? '0.32em' : undefined,
               textTransform: 'uppercase',
               color: accent,
-              marginBottom: Math.round(14 * resScale),
+              marginBottom: fonts?.gap ?? Math.round(14 * resScale),
               fontWeight: 500,
             }}
           >
@@ -284,7 +291,7 @@ export const CinemaTitle: React.FC<CinemaTitleProps> = ({
         <div
           style={{
             fontFamily: resolvedFont,
-            fontSize: Math.round((align === 'center' ? 74 : 60) * resScale),
+            fontSize: fonts?.title ?? Math.round((align === 'center' ? 74 : 60) * resScale),
             fontWeight: titleWeight,
             fontSynthesis: 'none',
             lineHeight: 1.24,
@@ -300,13 +307,13 @@ export const CinemaTitle: React.FC<CinemaTitleProps> = ({
           <div
             style={{
               fontFamily: resolvedSubFont,
-              fontSize: Math.round(26 * resScale),
+              fontSize: fonts?.subtitle ?? Math.round(26 * resScale),
               fontWeight: 300,
               lineHeight: 1.55,
               letterSpacing: '0.16em',
               paddingLeft: align === 'center' ? '0.16em' : undefined,
               color: subCol,
-              marginTop: Math.round(18 * resScale),
+              marginTop: fonts?.gap ?? Math.round(18 * resScale),
               textShadow: shadow,
             }}
           >
@@ -391,6 +398,7 @@ export const CinemaSubtitles: React.FC<CinemaSubtitlesProps> = ({
 }) => {
   const frame = useCurrentFrame();
   const { fps, width, height } = useVideoConfig();
+  const layout = useCinemaFrame();
   const sec = frame / fps;
   const resolvedFont = fontFamily ?? getTypographyPairing(fontPreset ?? 'editorial-light-serif').captionFontFamily;
 
@@ -408,15 +416,21 @@ export const CinemaSubtitles: React.FC<CinemaSubtitlesProps> = ({
   const op = Math.min(clamp01((sec - active.startSec) / fade), clamp01((active.endSec - sec) / fade));
   if (op <= 0.005) return null;
 
-  const resScale = Math.min(width / 1920, height / 1080);
+  const resScale = layout?.scale ?? Math.min(width / 1920, height / 1080);
   const isPortrait = height > width;
-  const resolvedBottomPx =
+  const bottom = layout ? height - layout.captions.top - layout.captions.height : 0;
+  const resolvedBottomPx = layout
+    ? Math.min(bottom + Math.round(layout.captions.height * .25), Math.max(bottom, Math.round((bottomSafePx ?? 0) * resScale))) :
     bottomSafePx !== undefined
       ? Math.round(bottomSafePx * resScale)
       : isPortrait
         ? Math.round(height * 0.225)
         : Math.round(92 * resScale);
-  const resolvedMaxWidthPct = maxWidthPct ?? (isPortrait ? 84 : 76);
+  const resolvedMaxWidthPct = layout ? 100 * layout.captions.width / width : maxWidthPct ?? (isPortrait ? 84 : 76);
+  const badgeText = active.showSpeaker && active.speaker ? active.speaker + '　　' : '';
+  const fonts = layout && fitCaptions(badgeText + active.text, active.secondaryText, {
+    ...layout.captions, height: layout.captions.height - (resolvedBottomPx - bottom),
+  }, resScale);
   const scrimHeight = Math.max(Math.round(210 * resScale), resolvedBottomPx + Math.round(135 * resScale));
 
   const isDark = tone === 'dark-bg';
@@ -445,7 +459,7 @@ export const CinemaSubtitles: React.FC<CinemaSubtitlesProps> = ({
       <div
         style={{
           position: 'absolute',
-          left: '50%',
+          left: layout ? layout.captions.left + layout.captions.width / 2 : '50%',
           bottom: resolvedBottomPx,
           transform: 'translateX(-50%)',
           width: `${resolvedMaxWidthPct}%`,
@@ -459,12 +473,12 @@ export const CinemaSubtitles: React.FC<CinemaSubtitlesProps> = ({
           data-cinema-end={active.endSec}
           style={{
             fontFamily: resolvedFont,
-            fontSize: Math.round(34 * resScale),
+            fontSize: fonts?.primary ?? Math.round(34 * resScale),
             fontWeight: 400,
             lineHeight: 1.45,
             letterSpacing: '0.06em',
             lineBreak: 'strict',
-            wordBreak: 'keep-all',
+            wordBreak: layout ? 'normal' : 'keep-all',
             overflowWrap: 'anywhere',
             textWrap: 'balance',
             color: primaryCol,
@@ -480,7 +494,7 @@ export const CinemaSubtitles: React.FC<CinemaSubtitlesProps> = ({
                   alignItems: 'center',
                   verticalAlign: 'middle',
                   fontFamily: '"NotoSansSC", sans-serif',
-                  fontSize: Math.round(23 * resScale),
+                  fontSize: fonts ? '.68em' : Math.round(23 * resScale),
                   fontWeight: 600,
                   lineHeight: 1.15,
                   letterSpacing: '0.08em',
@@ -508,7 +522,7 @@ export const CinemaSubtitles: React.FC<CinemaSubtitlesProps> = ({
             data-cinema-end={active.endSec}
             style={{
               fontFamily: secondaryFontFamily,
-              fontSize: Math.round(21 * resScale),
+              fontSize: fonts?.translation ?? Math.round(21 * resScale),
               fontWeight: 300,
               lineHeight: 1.4,
               letterSpacing: '0.04em',
@@ -517,7 +531,7 @@ export const CinemaSubtitles: React.FC<CinemaSubtitlesProps> = ({
               overflowWrap: 'break-word',
               textWrap: 'balance',
               color: secondaryCol,
-              marginTop: Math.round(6 * resScale),
+              marginTop: fonts?.gap ?? Math.round(6 * resScale),
               textShadow: shadow,
             }}
           >

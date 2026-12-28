@@ -82,6 +82,24 @@ function readPage(marker) {
     const bounds = el.getBoundingClientRect();
     if (visible(el) && bounds.width && bounds.height) groups.set(el, { role: 'subject', lines: [rect(bounds)] });
   }
+  // 纯装饰画布可声明 data-cinema-canvas="art"。字形画布使用自身像素坐标明确登记矩形。
+  let unknown=0;
+  for (const canvas of document.querySelectorAll('canvas')) {
+    if (!visible(canvas)||canvas.dataset.cinemaCanvas==='art') continue;
+    const r=canvas.getBoundingClientRect();
+    if (!r.width || !r.height) continue;
+    const raw=canvas.dataset.cinemaBoxes;
+    if (!raw) { unknown++; continue; }
+    const items=JSON.parse(raw);
+    if (!Array.isArray(items)||!items.length||items.length>500||!canvas.width||!canvas.height) throw new Error('画布矩形列表不合法');
+    for (const item of items) {
+      const {x,y,w,h,fontPx,role='text'}=item;
+      if (!['title','subtitle','secondary','text'].includes(role)||![x,y,w,h,fontPx].every(Number.isFinite)||w<=0||h<=0||fontPx<=0) throw new Error('画布文字矩形异常');
+      const sx=r.width/canvas.width,sy=r.height/canvas.height;
+      groups.set(item,{role,chars:0,latin:false,duration:null,canvas:true,lines:[{x:r.left+x*sx,y:r.top+y*sy,w:w*sx,h:h*sy,px:fontPx*sy,alpha:1,color:null,clipped:x<0||y<0||x+w>canvas.width||y+h>canvas.height}]});
+    }
+  }
+  if(unknown)groups.set(marker,{role:'unmeasured-canvas',count:unknown});
   const hide = document.createElement('style');
   hide.id = marker;
   hide.textContent = 'body,body *{-webkit-text-fill-color:transparent!important;-webkit-text-stroke-color:transparent!important;text-shadow:none!important}svg text,svg tspan{fill:transparent!important;stroke:transparent!important}';
@@ -140,7 +158,14 @@ export function analyzeLayout(groups, image, bg, safe, maxCps) {
     const target = names[role];
     const row = { role, x: round(l), y: round(t), w: round(box.w), h: round(box.h) };
     boxes.push(row);
-    if (role === 'subject') continue;
+    if (role === 'subject') {
+      if (l < -1 || t < -1 || r > image.w + 1 || b > image.h + 1) {
+        add(i, 'offscreen', '主体越出画面', '缩小主体或调整镜头焦点，将主体移回画面内');
+      } else if (l < safe.left - 1 || t < safe.top - 1 || r > safe.right + 1 || b > safe.bottom + 1) {
+        add(i, 'unsafe', '主体进入预留区', '按平台安全区调整主体位置与尺寸');
+      }
+      continue;
+    }
     const margin = Math.max(4, Math.round(image.h / 180));
     const px = Math.max(...lines.map((line) => line.px));
     const count = lines.map((line) => line.y).sort((a, b) => a - b).reduce((ys, y) => {
@@ -280,7 +305,10 @@ export function prepareLayout({ flags, layoutFile, guard }) {
         throw new Error('合成实际尺寸、帧率或帧数与时间线不匹配，无法可靠定位排版问题');
       }
       const source = Object.fromEntries(keys.map((k) => [k, manifest[k]]));
-      const safe = safeArea(platform, comp.width, comp.height);
+      // 3:4 信息流和 9:16 短视频分别使用多平台导出器的默认预留区。显式指定的平台始终优先。
+      const standard=comp.id==='MainComposition-Feed'&&comp.width===1080&&comp.height===1440?'generic':
+        comp.id==='MainComposition-Vertical'&&comp.width===1080&&comp.height===1920?'douyin':platform;
+      const safe = safeArea(platform==='auto'?standard:platform, comp.width, comp.height);
       const frames = new Set(targets);
       if (!flags.frames) {
         for (const row of [...manifest.scenes, ...manifest.cues]) {
@@ -308,14 +336,19 @@ export function prepareLayout({ flags, layoutFile, guard }) {
           }
           const image = tools.decodePngRgb(file);
           if (image.w !== comp.width || image.h !== comp.height) throw new Error('抽检画面尺寸异常');
-          const result = analyzeLayout(groups, image, tools.decodePngRgb(background), safe, limit);
+          const unknown=groups.find(g=>g.role==='unmeasured-canvas')?.count??0;
+          const measured=groups.filter(g=>g.role!=='unmeasured-canvas');
+          const result = analyzeLayout(measured, image, tools.decodePngRgb(background), safe, limit);
+          const textCount=measured.filter(g=>g.role!=='subject').length;
+          if (unknown && !textCount) report.issues.push({frame,kind:'canvas-unverified',label:'画布文字未测量',advice:'请登记 data-cinema-boxes 或核实无文字后标记为 art'});
           report.measuredText += result.boxes.filter((row) => row.role !== 'subject').length;
           const png = path.join(folder, 'f' + frame + '.png');
           guard(png);
           annotate(image, safe, frame, result, png, tools);
           const sha256 = tools.computeFileSha256(png);
           tools.recordVerifiedOutput(png, sha256, 'layout');
-          report.frames.push({ frame, boxes: result.boxes.map((box, i) => ({ number: i + 1, ...box })),
+          report.frames.push({ frame, textCount, unknownCanvases:unknown, registeredText:measured.filter(g=>g.canvas).length,
+            boxes: result.boxes.map((box, i) => ({ number: i + 1, ...box })),
             image: path.basename(folder) + '/' + path.basename(png), sha256 });
           report.issues.push(...result.issues.map(({ box, other, ...issue }) => ({
             frame, box: box + 1, ...(other !== undefined && { other: other + 1 }), ...issue,

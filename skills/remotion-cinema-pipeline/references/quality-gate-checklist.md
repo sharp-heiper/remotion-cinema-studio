@@ -1,4 +1,4 @@
-# 纯码影业 · 五道质检门禁、导演分级路由与快修闭环（v3.30.1）
+# 纯码影业 · 五道质检门禁、导演分级路由与快修闭环（v4.0.0）
 
 > **铁律**：全量渲染启动前，**必须依次通过 Gate 0 → Gate 1 → Gate 2 → Gate 3（有音轨时）**；成片落地后必须完成 **Gate 4** 才允许交付，且全程预览、分镜导出与验收均以 `qa-gate-runner.mjs manifest` 唯一清单为事实源。具体核查深度由 AI 按下方**导演分级路由**弹性适配片长与题材，杜绝“轻量片拖沓”或“大制作漏检”。
 
@@ -92,6 +92,8 @@ node qa-gate-runner.mjs gate1 --project <PROJECT_DIR>
 ---
 
 ## Gate 4：自动化 `ffprobe` + `loudnorm` 真峰值终验、分段恢复与 NLE 可编辑交付
+
+通过 `gate4 --from-manifest MainComposition --content-audit` 记录持续黑场、定帧和低能量时段。`--content-strict` 遇未声明的异常会返回失败。仅在有计划的镜头上显式设置 `allowStill` 或 `allowDark`，并核对开始和结束帧。保留单帧闪烁、解码、时长和真峰值检查。能量检测无法证明旁白内容正确，请回听关键段落。
 
 成片渲染与终验推荐统一走脚本链路，确保已确认选片、`durationScale` 与尾屏时长全程一致：
 ```bash

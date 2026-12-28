@@ -296,6 +296,14 @@ function findSources(root, opts = {}) {
       const rel = parent ? parent + '/' + name : name;
       const reason = reasonForName(name);
       if (reason) { exclude(rel, reason); continue; }
+      if (/^(?:scripts\/(?:classroom|story-(?:cast|audio|editor|core|workshop|preview|server))\.mjs|src\/engine\/(?:CourseFilm\.tsx|StoryStage\.(?:cjs|d\.cts))|public\/assets\/classroom)$/i.test(rel)) {
+        throw new Error('检测到其他发行版的专属工程文件，已停止打包。请在原发行版中核对。');
+      }
+      // 旧工程的可选配音客户端不属于当前分发范围。保留用户磁盘上的原文件。
+      if (/^scripts\/cinema-voice\.mjs$/i.test(rel)) {
+        exclude(rel, 'legacy-tool-excluded');
+        continue;
+      }
       if (!includeVoiceSamples && VOICE_SAMPLES_PATH.test(rel)) {
         exclude(rel, 'voice-samples-excluded');
         continue;
@@ -1045,6 +1053,51 @@ function detectEmbeddedLocalPath(rawStr) {
   return null;
 }
 
+// 只识别时间线中直接声明的镜头和图片对象，不执行用户代码。记录键的位置，
+// 避免带引号的 "src" 再被通用媒体扫描按 timeline.ts 所在目录解析一次。
+function sceneVisualKeys(tokens) {
+  const keys = new Set();
+  const stack = [];
+  let declaration = false;
+  let arrayStart = -1;
+  let visualStart = -1;
+  let visualKey = -1;
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    const prev = tokens[i - 1];
+    const parent = stack[stack.length - 1];
+    if (!stack.length && tok.type === 'word' && tok.value === 'SCENES' &&
+        prev?.type === 'word' && ['const', 'let', 'var'].includes(prev.value)) declaration = true;
+    if (tok.type === 'punct') {
+      if (declaration && (tok.value === '=' || tok.value === ';')) {
+        declaration = false;
+        if (tok.value === '=') {
+          arrayStart = i + 1;
+          while (tokens[arrayStart]?.type === 'punct' && tokens[arrayStart].value === '(') arrayStart++;
+        }
+      }
+      if (tok.value === '[' && i === arrayStart) stack.push('scenes');
+      else if (stack.length && tok.value === '{' && parent === 'scenes') stack.push('scene');
+      else if (stack.length && tok.value === '{' && i === visualStart) stack.push('visual');
+      else if (stack.length && ['(', '[', '{'].includes(tok.value)) stack.push('nested');
+      else if (stack.length && [')', ']', '}'].includes(tok.value)) stack.pop();
+      continue;
+    }
+    if (!((parent === 'scene' && tok.value === 'visual') || (parent === 'visual' && tok.value === 'src'))) continue;
+    if (prev?.type !== 'punct' || !['{', ','].includes(prev.value) ||
+        tokens[i + 1]?.type !== 'punct' || tokens[i + 1].value !== ':') continue;
+    // 若对象只包含展开或简写，保留 visual 作为待人工核查的动态引用。
+    keys.add(i);
+    if (parent === 'visual') keys.delete(visualKey);
+    else {
+      visualKey = i;
+      visualStart = i + 2;
+      while (tokens[visualStart]?.type === 'punct' && tokens[visualStart].value === '(') visualStart++;
+    }
+  }
+  return keys;
+}
+
 function scanRefs(root, packed) {
   const unresolved = new Map();
   const notes = new Map();
@@ -1125,8 +1178,10 @@ function scanRefs(root, packed) {
   const bundledTools = new Set([
     'scripts/qa-gate-runner.mjs', 'scripts/qa-stills-template.mjs',
     'scripts/project-pack.mjs', 'scripts/render-variants.mjs', 'scripts/jianying-pack.mjs',
-    'scripts/cinema-voice.mjs',
-    'scripts/review-studio.mjs', 'scripts/layout-audit.mjs', 'scripts/render-diagnostics.mjs',
+    'scripts/content-audit.cjs',
+    'scripts/review-studio.mjs', 'scripts/batch-review.mjs', 'scripts/layout-audit.mjs', 'scripts/render-diagnostics.mjs',
+    'scripts/incremental-render.mjs', 'scripts/production.mjs',
+    'scripts/focus-studio.mjs', 'scripts/focus-board.mjs', 'scripts/bundle-cache.mjs',
   ]);
   // v3.29.1 脚手架有两份工具内含固定的路径示例。只有原版完整文件可以豁免。
   const legacyExamples = new Map([
@@ -1212,6 +1267,7 @@ function scanRefs(root, packed) {
     if (isJsLike) {
       const isTool = bundledTools.has(file);
       const { tokens, jsxAttrs, extraStrings } = tokenizeAndAnalyzeJs(content, suffix);
+      const visualKeys = file === 'src/data/timeline.ts' ? sceneVisualKeys(tokens) : null;
       const locAt = (idx) => location(file, content, idx);
       for (const extra of extraStrings) {
         const extraKind = detectEmbeddedLocalPath(extra.value);
@@ -1325,6 +1381,30 @@ function scanRefs(root, packed) {
             } else {
               note(locAt(tok.index), 'computed-reference-not-statically-verifiable');
             }
+          }
+        } else if (visualKeys?.has(i)) {
+          let pos = i + 2;
+          while (tokens[pos]?.type === 'punct' && tokens[pos].value === '(') pos++;
+          let depth = pos - (i + 2);
+          const value = tokens[pos++];
+          while (pos < tokens.length) {
+            if (depth && tokens[pos].type === 'punct' && tokens[pos].value === ')') {
+              pos++;
+              depth--;
+            } else if (tokens[pos].type === 'word' && ['as','satisfies'].includes(tokens[pos].value) &&
+                tokens[pos + 1]?.type === 'word') pos += 2;
+            else break;
+          }
+          const after = tokens[pos];
+          if (depth || value?.type !== 'string' || after?.type !== 'punct' || ![',', '}'].includes(after.value)) {
+            note(locAt(tok.index), 'computed-reference-not-statically-verifiable');
+          } else if (/^(?:[a-z]:[\\/]|[\\/]|file:)/i.test(value.value.trim())) {
+            problem(locAt(tok.index), '[absolute path omitted]', 'non-portable-absolute-path');
+          } else if (!value.value.trim() || value.value !== value.value.trim() || /[\\:#?]/.test(value.value) ||
+              value.value.split('/').some((part) => ['', '.', '..'].includes(part))) {
+            problem(locAt(tok.index), '[invalid visual path omitted]', 'invalid-visual-path');
+          } else {
+            check(locAt(tok.index), value.value, 'public', { rawFs: true });
           }
         } else if (tok.type === 'string' && (tok.quote === '"' || tok.quote === "'") && MEDIA_JSON_KEYS.has(tok.value)) {
           const prev = tokens[i - 1];
@@ -1603,6 +1683,19 @@ function verify(dir, opts = {}) {
     return 1;
   }
   const isPartial = manifest.status === 'partial' || manifest.unresolved.length > 0;
+  // 旧工程包的文件摘要可能一致，但旧清单并未检查时间线里的镜头图片。
+  const timeline = 'src/data/timeline.ts';
+  if (requireComplete && !isPartial && expectedFiles.has(timeline)) {
+    const file = path.join(root, timeline);
+    if (stat(file).size > 12 * 1024 * 1024) throw new Error('Timeline exceeds the project text scan limit.');
+    const refs = scanRefs(root, {
+      files: expectedFiles, denied: new Map(), textCandidates: new Map([[timeline, fs.readFileSync(file, 'utf8')]]),
+    });
+    if (refs.unresolved.length) {
+      console.error('[FAIL] Timeline has unresolved references; rejected by --require-complete.');
+      return 1;
+    }
+  }
   const packageStatus = isPartial ? 'partial' : 'complete';
   if (!isPartial || !requireComplete) {
     console.log('PROJECT_PACK_VERIFY_OK=1 files=' + visited.size + ' unresolved=' + manifest.unresolved.length + ' mode=' + (allowInstalled ? 'allow-installed' : 'strict') + ' packageStatus=' + packageStatus);
@@ -1652,6 +1745,11 @@ function pack(opts) {
   const bundle = findSources(root, opts);
   if (!bundle.files.has('package.json') || ![...bundle.files.keys()].some((f) => /^src\//i.test(f) && /\.[cm]?[jt]sx?$/i.test(f))) {
     throw new Error('Source is not a supported project (requires shareable package.json and source under src/).');
+  }
+  const commands = JSON.parse(bundle.textCandidates.get('package.json').replace(/^\uFEFF/, '')).scripts ?? {};
+  if (Object.entries(commands).some(([name,value]) => /^classroom(?::|$)/i.test(name) ||
+      /\b(?:cinema-voice|classroom|story-cast)\.mjs\b/i.test(String(value)))) {
+    throw new Error('工程仍含当前发行版未提供的命令，请先预演升级并核对本地扩展。');
   }
   const { unresolved, uncertain } = scanRefs(root, bundle);
   const EMBEDDED_PATH_REASONS = new Set(['embedded-local-absolute-path', 'embedded-unc-share-path', 'non-portable-absolute-path']);

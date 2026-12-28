@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-纯码影业 · 离线 48kHz 电影音频母带混音、SRT 避让同步、去抽吸稳平、节拍包络提取、可编辑分轨与 Gate 3 自动质检引擎（v3.30.1）
+纯码影业 · 离线 48kHz 电影音频母带混音、SRT 避让同步、去抽吸稳平、节拍包络提取、可编辑分轨与 Gate 3 自动质检引擎（v4.0.0）
 
 核心能力（仅依赖 numpy + 标准库，scipy 可选增强）：
 1. 纯二进制 RIFF/WAVE 解析与高兼容读取（支持 PCM 8/16/24/32-bit、IEEE Float 32/64-bit、WAVE_FORMAT_EXTENSIBLE、
@@ -2698,7 +2698,7 @@ def run_gate3_audit(
         rep_valid_bits = int(hdr.get("validBitsPerSample", rep_bits)) if hdr is not None else (None if wav_path is not None else rep_bits)
         rep_valid_declared = bool(hdr.get("validBitsDeclared", (rep_valid_bits or 0) > 0)) if hdr is not None else (False if wav_path is not None else True)
         _write_audit_report({
-            "version": "3.30.1",
+            "version": "4.0.0",
             "wavPath": _sanitize_report_wav_path(wav_path_str, report_path_str),
             "wavSha256": fail_sha,
             "sampleRate": int(fail_sr) if _is_pos_int(fail_sr) else None,
@@ -3030,7 +3030,7 @@ def run_gate3_audit(
         rep_valid_bits = int(hdr.get("validBitsPerSample", rep_bits)) if hdr is not None else (None if wav_path_str is not None else rep_bits)
         rep_valid_declared = bool(hdr.get("validBitsDeclared", (rep_valid_bits or 0) > 0)) if hdr is not None else (False if wav_path_str is not None else True)
         _write_audit_report({
-            "version": "3.30.1",
+            "version": "4.0.0",
             "wavPath": _sanitize_report_wav_path(wav_path_str, report_path_str),
             "wavSha256": wav_sha256,
             "sampleRate": sr,
@@ -4307,8 +4307,9 @@ def run_self_test() -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="纯码影业离线 48kHz 音频母带、SRT 同步、节拍提取与分轨导出引擎 (v3.30.1)")
+    parser = argparse.ArgumentParser(description="纯码影业离线 48kHz 音频母带、SRT 同步、节拍提取与分轨导出引擎 (v4.0.0)")
     parser.add_argument("--self-test", action="store_true", help="运行端到端混音、真峰值、多声道、负例与分轨自测")
+    parser.add_argument("--audit-wav", type=str, help="对已写盘的 48 kHz 立体声 WAV 执行 8 倍真峰值检查，报告由 --out 指定")
     parser.add_argument("--extract-beats", type=str, help="输入 WAV 路径，离线提取逐帧双声道功率包络与重拍 JSON")
     parser.add_argument("--out", type=str, default="beats.json", help="节拍 JSON 输出路径（配合 --extract-beats）")
     parser.add_argument("--fps", type=float, default=30.0, help="目标视频帧率（支持小数帧率如 23.976 / 29.97，默认 30.0）")
@@ -4322,6 +4323,12 @@ def main() -> int:
     parser.add_argument("--ceiling-db", type=float, default=-1.0, help="True-Peak 峰值上限（默认 -1.0 dBTP）")
     args = parser.parse_args()
 
+    if args.audit_wav:
+        if args.self_test or args.extract_beats or args.export_stems:
+            parser.error("--audit-wav 不能与其他模式同时使用")
+        if args.out == "beats.json" or not args.out.lower().endswith(".json") or os.path.lexists(args.out):
+            parser.error("请用 --out 指定新的 JSON 报告路径")
+        return 0 if run_gate3_audit(wav_path=args.audit_wav, report_path=args.out, oversample=8) else 1
     if args.self_test:
         return run_self_test()
     if args.extract_beats:
@@ -4385,7 +4392,7 @@ def main() -> int:
         print(f"STEMS_EXPORTED={args.export_stems} ({len(stems)} stems, masterTP={manifest['master']['truePeakDbtp']} dBTP)")
         return 0
 
-    print("纯码影业离线 48kHz 音频母带与节拍提取引擎 (v3.30.1)")
+    print("纯码影业离线 48kHz 音频母带与节拍提取引擎 (v4.0.0)")
     print("  自测环境与全链路：python audio-mastering-template.py --self-test")
     print("  提取音频节拍包络：python audio-mastering-template.py --extract-beats score.wav --out src/beats.json --fps 30")
     print("  导出可编辑音频分轨：python audio-mastering-template.py --export-stems out/stems --dialogue voice.wav --music score.wav --foley sfx.wav")

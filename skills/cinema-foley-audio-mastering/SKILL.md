@@ -1,6 +1,6 @@
 ---
 name: cinema-foley-audio-mastering
-description: 通用纯代码 Remotion 视频的配音接入、原声配乐与拟音母带混音规范（不限题材，立项按需询问是否配音，支持自有干声、可选阿里百炼 CLI 或宿主语音工具）：写实物理声优先选用实录拟音，内置 Python 48kHz 离线母带混音、人声 Ducking、可编辑分轨与 Gate 3 真峰值自动质检模板。
+description: 通用纯代码 Remotion 视频的配音接入、原声配乐与拟音母带混音规范（不限题材，立项按需询问是否配音，支持本地录音和独立干声）：写实物理声优先选用实录拟音，内置 Python 48kHz 离线母带混音、人声 Ducking、可编辑分轨与 Gate 3 真峰值自动质检模板。
 ---
 
 # 通用原声配乐与实录拟音母带混音规范
@@ -11,13 +11,9 @@ description: 通用纯代码 Remotion 视频的配音接入、原声配乐与拟
 - **开箱即用 Python 离线母带、SRT 同步、去抽吸、节拍提取与 Gate 3 自动质检引擎**：[scripts/audio-mastering-template.py](./scripts/audio-mastering-template.py)（支持 `--self-test` 全链路自测，以及 `--extract-beats score.wav --out src/beats.json --fps 30` 离线提取逐帧 `energy/bass/mid/high` 包络与重拍时间戳供 Remotion 100% 确定性精准踩点；内置 `load_voice_windows_from_srt`、`loop_with_crossfade`、`place_clip`、`synth_dry_micro_impact`、`apply_voice_ducking`（支持 `merge_gap_sec` 长桥接）、`depump_bgm_short_gaps`、`audit_bgm_pumping`、`scan_ambient_anomalies`、`shape_real_ambient_bed`、`shape_clean_solo_bed`、`audit_hiss_and_rustle`、`apply_impact_ducking`、`apply_silent_windows`、`master_soft_limit` 与 `run_gate3_audit`）。
 - **频段响度表、推荐免登录 CC0 实录声源速查与多切片混音配方**：[references/mixing-cookbook.md](./references/mixing-cookbook.md)。
 
-## 0. 配音需求前置询问（不内置、不绑定单一 TTS 厂商）
+## 0. 本地配音与字幕
 
-立项或分镜确认阶段，主动向用户询问本片**是否需要配音及配音来源**（插件本身不内置本地模型、不强制绑定单一厂商）：
-1. **不需要配音**：纯画面 + 原声配乐 / 实录拟音 + 字幕（保留呼吸感与静默留白窗）；
-2. **用户自有配音 / 真人录音干声**：直接落地 `public/audio/`，按需配 `.srt` 字幕进入人声避让与 48 kHz 离线母带混音；
-3. **内置可选阿里云百炼配音 CLI**：调用 [cinema-voice.mjs](../remotion-cinema-pipeline/scripts/cinema-voice.mjs)（`npm run voice:bailian`），支持音色复刻登记、离线 1 对 1 选角预检（`check-cast`）、单句试听与多角色批量合成、单句表演提示（`instruction`）和发音词典；用户确认启用百炼声音复刻且成员尚无 `voiceId` 时，AI 须先输出「角色 ↔ 小组成员 ↔ 干声/音色」选角对照表，并**主动按成员名单向用户索要每人一份本地 `16-bit` 单/双声道 PCM `.wav` 参考干声（`≥ 16 kHz`、`5–60 秒`、`≤ 10 MB`、本人清晰连续朗读）及明确本人授权**（若成员已有已登记 `voiceId` 则索要 `voiceId` 与本人授权，不再重复要音频）；收齐后逐人 `enroll`、经 `check-cast` 默认严格 1 对 1 预检防串人并逐人 `preview` 试听确认后再 `batch` 批量合成；须本机环境变量 `DASHSCOPE_API_KEY` 就绪，且每次云端调用均须先向用户确认音色本人授权、地域/空间与付费边界（显式传入 `--confirm-cloud --authorized-voice`，未经确认绝不调用），生成的 24 kHz WAV 再导入本管线升采样至 48 kHz 混音与 Gate 3 真峰值验收；
-4. **宿主已接入的其他语音合成工具 / 外部配音服务**：由用户确认选用的工具、音色与台词后生成干声，再统一落地导入本管线处理。
+确认是否需要旁白。使用已有的授权录音时，按镜头和台词定位音频，核对文件时长与对应的 SRT 字幕。视频无需旁白时可保留环境声、拟音和字幕。输出前检查人声避让与 48 kHz 母带。
 
 ## 1. 声音与拟音设计原则（实录拟音优先 · 严禁白噪假枪石 · 必做多模态实听验真）
 

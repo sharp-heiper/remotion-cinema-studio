@@ -8,7 +8,7 @@ import { promisify } from 'node:util';
 
 const faults = [
   ['disk', /ENOSPC|no space left|disk full/i, '清理输出磁盘并检查临时目录剩余空间。'],
-  ['port', /EADDRINUSE|address already in use|port .{0,32}(?:busy|taken|in use|unavailable)/i, '换用空闲端口或调整 --base-port。'],
+  ['port', /EADDRINUSE|address already in use|no available (?:render )?ports|specified port \d+ to be used for the HTTP server, but it is not available|port .{0,32}(?:busy|taken|in use|unavailable)/i, '换用空闲端口或调整 --base-port。'],
   ['memory', /out of memory|heap limit|ENOMEM|oom[ -]kill|内存不足/i, '降低并发或画面分辨率，再检查内存峰值。'],
   ['gpu', /webgl|gl_context_lost|gpu process|context lost|ANGLE backend/i, '检查 WebGL 上下文和显存，尝试 --gl angle 与单路渲染。'],
   ['browser', /target closed|browser.*(?:closed|crash|launch|disconnect)|failed to (?:launch|open).*chrome|page crashed|ECONNRESET/i, '检查浏览器路径及崩溃日志，降低并发后复验。'],

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 纯码影业 · 跨平台自动化质检门禁、统一渲染清单、并行预打包分段续渲、真局部重做热修补与多轨交付导出脚本（qa-gate-runner.mjs v3.30.1）
+ * 纯码影业 · 跨平台自动化质检门禁、统一渲染清单、并行预打包分段续渲、真局部重做热修补与多轨交付导出脚本（qa-gate-runner.mjs v4.0.0）
  * 零外部 npm 依赖，支持 Windows / macOS / Linux，优先复用系统 PATH 的 ffprobe / ffmpeg 与本机 Chrome/Edge（chrome-for-testing），缺省再自动回退至 Remotion 内置二进制。
  *
  * 用法：
@@ -35,7 +35,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const RUNNER_PLUGIN_FALLBACK_VERSION = '3.30.1';
+const RUNNER_PLUGIN_FALLBACK_VERSION = '4.0.0';
 function resolveRuntimePluginVersion() {
   try {
     const dir = path.dirname(fileURLToPath(import.meta.url));
@@ -94,6 +94,10 @@ function validateNonEmptyStringFlag(flags, flagName) {
 }
 
 const BOOLEAN_FLAGS = new Set([
+  'review',
+  'apply',
+  'smart', 'precise',
+  'layout-strict', 'stills-only',
   'diagnostics',
   'self-test',
   'help',
@@ -112,6 +116,7 @@ const BOOLEAN_FLAGS = new Set([
   'allow-flash-frames',
   'skip-flash-scan',
   'allow-dirty-scratch',
+  'content-audit','content-strict',
   'live',
   'require-media',
   'no-overlap-expand',
@@ -182,17 +187,22 @@ function parseArgs(argv) {
   return { pos, flags };
 }
 
+const PRODUCTION_FLAGS = ['project','help','out-dir','entry','props','show-credit','dry-run','allow-silent','narration',
+  'ffmpeg-bin','ffprobe-bin','browser-executable','chrome-mode','gl','concurrency','timeout','process-timeout'];
 const ALLOWED_FLAGS_BY_CMD = {
+  focus: new Set(['project','help','out-dir','ffmpeg-bin','apply','import','clear','dry-run','profile']),
+  animatic: new Set([...PRODUCTION_FLAGS,'mode','comp','fps','scale','captions','approve','profile']),
+  platforms: new Set([...PRODUCTION_FLAGS,'platforms','stills-only','frames','layout-strict','max-cps','smart','precise','workers','base-port','retry-from','review']),
   'self-test': new Set(['self-test', 'help', 'project', 'ffmpeg-bin', 'ffprobe-bin']),
   gate1: new Set(['project', 'help', 'src', 'no-tsc', 'strict-angle', 'allow-system-font-fallback']),
   manifest: new Set(['project', 'help', 'comp', 'entry', 'props', 'show-credit', 'fps', 'out']),
   choice: new Set(['project', 'help', 'scene', 'note', 'spec']),
   review: new Set([
     'project', 'help', 'comp', 'entry', 'props', 'fps', 'show-credit', 'video', 'before',
-    'variants', 'report', 'layout', 'out-dir', 'ffmpeg-bin', 'ffprobe-bin',
+    'variants', 'report', 'layout', 'out-dir', 'ffmpeg-bin', 'ffprobe-bin', 'batch',
   ]),
   feedback: new Set([
-    'import-review', 'video',
+    'import-review', 'video', 'batch',
     'project', 'help', 'at', 'note', 'comp', 'entry', 'props', 'preview-file', 'replay', 'live',
     'out', 'dry-run', 'fps', 'scale', 'every-nth-frame', 'show-credit', 'gl', 'concurrency',
     'timeout', 'port', 'base-port', 'process-timeout', 'browser-executable', 'chrome-mode',
@@ -213,7 +223,7 @@ const ALLOWED_FLAGS_BY_CMD = {
   ]),
   deliverables: new Set(['project', 'help', 'comp', 'entry', 'props', 'show-credit', 'fps', 'out-dir', 'out']),
   'render-segments': new Set([
-    'diagnostics',
+    'diagnostics', 'smart', 'precise',
     'project', 'help', 'comp', 'entry', 'seg-dir', 'fps', 'workers', 'concurrency',
     'base-port', 'port', 'stagger-ms', 'timeout', 'process-timeout', 'retries', 'audio',
     'only-scenes', 'invalidate-transitions', 'no-overlap-expand', 'patch-from', 'clean-cache',
@@ -231,7 +241,7 @@ const ALLOWED_FLAGS_BY_CMD = {
     'expected-frames', 'expected-width', 'expected-height', 'expected-fps', 'min-bitrate-mbps',
     'max-true-peak-dbtp', 'allow-silent', 'allow-hot-audio', 'allow-short-audio',
     'allow-audio-offset', 'allow-vfr', 'allow-flash-frames', 'skip-flash-scan',
-    'allow-dirty-scratch', 'report', 'ffmpeg-bin', 'ffprobe-bin',
+    'allow-dirty-scratch', 'content-audit','content-strict', 'report', 'ffmpeg-bin', 'ffprobe-bin',
   ]),
 };
 
@@ -1163,6 +1173,17 @@ function stripTsAndRunTimeline(projectDir) {
 
   const exp = loadLocalModule(tlPath) || {};
   const scenes = Array.isArray(exp.SCENES) ? exp.SCENES : [];
+  const ids = new Set();
+  for (const scene of scenes) {
+    const id = scene?.id;
+    if (typeof id !== 'string' || !id.trim() || ids.has(id)) {
+      throw new ProjectChoicesError('SCENES 需要唯一、非空的镜头 ID');
+    }
+    if (id === 'credit' || id === '__global' || Object.hasOwn(Object.prototype, id)) {
+      throw new ProjectChoicesError(`SCENES 不能使用保留镜头 ID '${id}'`);
+    }
+    ids.add(id);
+  }
   const lastSceneEnd = scenes.reduce((acc, s) => Math.max(acc, Number(s?.endSec) || 0), 0);
   const rawContentDur = Number(exp.CONTENT_DURATION_SEC);
   return {
@@ -2106,7 +2127,7 @@ function collectRenderInputs(projectDir, dir, skipDirs) {
   return files;
 }
 
-function computeProjectAssetHash(projectDir, entryRel = null) {
+function computeProjectAssetHash(projectDir, entryRel = null, inputs) {
   const h = crypto.createHash('sha256');
   const resProj = path.resolve(projectDir);
   const srcFiles = collectRenderInputs(resProj, path.join(resProj, 'src'), INTERNAL_SKIP_DIRS);
@@ -2146,7 +2167,9 @@ function computeProjectAssetHash(projectDir, entryRel = null) {
     const rel = normalizeRelPosix(resProj, fp);
     const st = fs.statSync(fp);
     h.update(`${rel}:${st.size}:`);
-    h.update(sha256File(fp));
+    const fileHash = sha256File(fp);
+    inputs?.push([rel, fileHash]);
+    h.update(fileHash);
     h.update('\n');
   }
   return h.digest('hex').slice(0, 16);
@@ -2624,7 +2647,7 @@ function resolveEffectiveScenesNode(baseScenes, baseContentDur, sceneOverrides) 
   }
   const scales = baseScenes.map((s) => {
     const eff = resolveEffectiveSceneOverrideNode(sceneOverrides, s.id);
-    const raw = eff?.durationScale;
+    const raw = typeof eff?.durationScale === 'string' ? Number(eff.durationScale) : eff?.durationScale;
     return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? Math.max(0.25, Math.min(4.0, raw)) : 1;
   });
   const hasScaling = scales.some((sc) => Math.abs(sc - 1) > 1e-6);
@@ -2909,6 +2932,7 @@ const VALID_CHOICE_FONT_PRESETS_NODE = new Set([
 ]);
 const VALID_CHOICE_PREVIEW_QUALITY_NODE = new Set(['final', 'preview']);
 const VALID_CHOICE_SCENE_OVERRIDE_KEYS_NODE = new Set([
+  'transition', 'light', 'transitionFrames', 'strength',
   'variant',
   'fidelity',
   'fontPreset',
@@ -2981,6 +3005,19 @@ function validateSceneOverridePropNode(target, sid, prop, rawVal, errors) {
     return;
   }
   const strVal = typeof rawVal === 'string' ? unquoteChoiceValNode(rawVal) : String(rawVal ?? '').trim();
+  if (prop === 'transition' || prop === 'light') {
+    const values = prop === 'transition' ? ["none", "ink-dip", "rack-push", "rack-pull", "wipe-left", "wipe-right", "wipe-up", "iris-warm", "reverse-iris", "horizon-split", "shutter-cut", "whip-push", "whip-dive", "river-pan", "sun-bloom", "ribbon-sweep"] : ["none", "obsidian", "gold-wipe-l", "gold-wipe-r", "warm-bloom", "cloud-dive", "dawn-part", "stardust-veil", "ribbon-stream", "ink-scroll", "stardust-to-torch", "hearth-ignite", "searchlight-slash", "contour-dive", "cliff-mist-lift", "dawn-slit", "golden-converge", "silk-sweep", "radar-scan"];
+    if (typeof rawVal !== 'string' || !values.includes(strVal)) errors.push('Invalid '+sid+'.'+prop);
+    else target[prop] = strVal;
+    return;
+  }
+  if (prop === 'transitionFrames' || prop === 'strength') {
+    const value = typeof rawVal === 'number' ? rawVal : typeof rawVal === 'string' && strVal ? Number(strVal) : NaN;
+    if (!Number.isFinite(value) || value < 0 || (prop === 'strength' ? value > 1 : !Number.isSafeInteger(value) || value > 480)) {
+      errors.push('Invalid '+sid+'.'+prop);
+    } else target[prop] = value;
+    return;
+  }
   if (prop === 'variant') {
     if (typeof rawVal !== 'string') {
       errors.push(`Invalid variant '${String(rawVal)}' for '${sid}.variant' (expected string)`);
@@ -3018,7 +3055,7 @@ function validateSceneOverridePropNode(target, sid, prop, rawVal, errors) {
     target[prop] = strVal;
     return;
   }
-  if (typeof rawVal !== 'number' && strVal.length === 0) {
+  if (typeof rawVal !== 'number' && (typeof rawVal !== 'string' || strVal.length === 0)) {
     errors.push(`Empty numeric value for '${sid}.${prop}'`);
     return;
   }
@@ -3251,13 +3288,72 @@ function mergeSceneOverridesNode(...maps) {
   return merged;
 }
 
+function projectGeometry() {
+  const req = createRequire(import.meta.url);
+  return req(fs.existsSync(new URL('../resources/CinemaGeometry.cjs',import.meta.url))
+    ? '../resources/CinemaGeometry.cjs' : '../src/engine/CinemaGeometry.cjs').createGeometry();
+}
+
+// 只把当前画幅的有效取景送入渲染参数和镜头签名。保留其他选片字段及原始工程记录。
+function scopeFrameFocus(props, spec) {
+  const overrides = { ...props.sceneOverrides };
+  let profile;
+  for (const [id,row] of Object.entries(overrides)) {
+    if (row?.frameFocusByProfile === undefined) continue;
+    if (!profile) {
+      profile = props.cinemaFrame ?? projectGeometry().inferFrameProfile(spec.width,spec.height);
+    }
+    const { frameFocusByProfile:byProfile, ...local } = row;
+    const names = ['landscape','vertical','feed','square','cinema'];
+    if (!names.includes(profile) || ['__global','credit'].includes(id) || !isPlainJsonObject(byProfile) ||
+        Object.entries(byProfile).some(([name,p]) => !names.includes(name) || !isPlainJsonObject(p))) {
+      throw new ProjectChoicesError('取景记录存在无效画幅或镜头');
+    }
+    if (Object.hasOwn(byProfile,profile)) local.frameFocus=byProfile[profile];
+    if (Object.keys(local).length) overrides[id]=local;
+    else delete overrides[id];
+  }
+  if (profile) props.sceneOverrides=overrides;
+}
+
+function checkedSceneInput(props, scenes) {
+  const ids = new Set(scenes.map(s => s.id));
+  const clean = {...props};
+  const errors = [];
+  for (const field of ['sceneVariants','sceneOverrides']) {
+    const given = props[field];
+    if (given === undefined) continue;
+    if (!isPlainJsonObject(given)) throw new ProjectChoicesError(field+' must be an object');
+    const rows = {};
+    for (const [id, entry] of Object.entries(given)) {
+      if (!ids.has(id) && id!=='credit' && id!=='__global') throw new ProjectChoicesError("Unknown scene '"+id+"' in "+field);
+      if (field === 'sceneVariants') {
+        const variant = typeof entry === 'string' ? entry.trim().toUpperCase() : '';
+        if (!VALID_CHOICE_VARIANTS_NODE.has(variant)) throw new ProjectChoicesError('Invalid variant for '+id);
+        rows[id] = variant;
+      } else {
+        if (!isPlainJsonObject(entry)) throw new ProjectChoicesError('Invalid sceneOverrides for '+id);
+        const row = {};
+        for (const [prop,value] of Object.entries(entry)) {
+          if (prop === 'frameFocus' || prop === 'frameFocusByProfile') row[prop] = value;
+          else validateSceneOverridePropNode(row, id, prop, value, errors);
+        }
+        rows[id] = row;
+      }
+    }
+    clean[field] = rows;
+  }
+  if (errors.length) throw new ProjectChoicesError(errors.join(' / '));
+  return clean;
+}
+
 function resolveRenderManifest(projectDir, compId = 'MainComposition', flags = {}, choicesContext = {}) {
   const timeline = stripTsAndRunTimeline(projectDir);
   if (!timeline) return null;
 
   const { savedChoices = loadProjectChoices(projectDir), reviewedProps } = choicesContext;
   const savedProps = savedChoices?.current && typeof savedChoices.current === 'object' ? savedChoices.current : {};
-  const passedProps = reviewedProps ? {} : parsePropsInput(flags);
+  const passedProps = reviewedProps ? {} : checkedSceneInput(parsePropsInput(flags), timeline.scenes);
   const effectiveProps = reviewedProps ? { ...reviewedProps } : {
     ...(timeline.defaultProps || {}),
     ...savedProps,
@@ -3280,6 +3376,13 @@ function resolveRenderManifest(projectDir, compId = 'MainComposition', flags = {
       ? effectiveProps.showCredit
       : false;
   effectiveProps.showCredit = showCredit;
+  if (Object.hasOwn(effectiveProps,'__cinemaInput') || Object.hasOwn(effectiveProps,'cinemaScenes') ||
+      effectiveProps.sceneOverrides?.__global?.frameFocus !== undefined ||
+      effectiveProps.sceneOverrides?.__global?.frameFocusByProfile !== undefined ||
+      timeline.scenes.some((scene) => scene.visual?.__cinemaProfiles !== undefined || scene.visual?.__cinemaPath !== undefined)) {
+    throw new ProjectChoicesError('内部渲染参数不可覆盖，取景请按镜头设置');
+  }
+  if (choicesContext.bundleInput) choicesContext.bundleInput.scenes = timeline.scenes;
 
   const hasExplicitEntry = typeof flags?.entry === 'string' && flags.entry.trim().length > 0;
   const entryInfo = resolveProjectEntryInfo(projectDir, flags);
@@ -3291,6 +3394,7 @@ function resolveRenderManifest(projectDir, compId = 'MainComposition', flags = {
     );
   }
   const dimSpec = rootSpecs[compId] || rootSpecs.MainComposition || { width: timeline.width, height: timeline.height, fps: timeline.fps };
+  if (!choicesContext.inspectFocus) scopeFrameFocus(effectiveProps,dimSpec);
   const baseFps = dimSpec.fps ?? timeline.fps;
   const fps = flags.fps !== undefined ? Number(flags.fps) : baseFps;
   if (flags.fps !== undefined && (flags.fps === true || !Number.isFinite(fps) || fps <= 0)) {
@@ -3322,7 +3426,67 @@ function resolveRenderManifest(projectDir, compId = 'MainComposition', flags = {
     if (st >= contentDurationSec - 1e-6) continue;
     const clampedEn = Math.min(en, contentDurationSec);
     if (clampedEn <= st + 1e-6) continue;
-    finalScenes.push({ ...s, startSec: st, endSec: Number(clampedEn.toFixed(4)) });
+    // 相邻镜头保留同一精度，按原值取帧，不能只在结束侧提前舍入。
+    finalScenes.push({ ...s, startSec: st, endSec: clampedEn });
+  }
+
+  if (!choicesContext.inspectFocus) {
+    const checked = new Map();
+    for (const scene of finalScenes) {
+      const point = effectiveProps.sceneOverrides?.[scene.id]?.frameFocus;
+      if (!point) continue;
+      const raw = typeof scene.visual === 'string' ? {src:scene.visual} : scene.visual;
+      const src = raw?.src;
+      if (typeof src !== 'string' || !src || /[\\:#?]/.test(src) ||
+          src.split('/').some((part) => ['', '.', '..'].includes(part)) ||
+          src !== point.imageKey || (raw.focusX ?? null) !== point.baseX || (raw.focusY ?? null) !== point.baseY ||
+          ![point.x,point.y].every((v) => Number.isFinite(v) && v >= 0 && v <= 1)) {
+        throw new ProjectChoicesError('取景记录与镜头不一致，请重新运行 pnpm focus 核对');
+      }
+      if (!checked.has(src)) {
+        let file = projectDir;
+        for (const part of ['public', ...src.split('/')]) {
+          file = path.join(file,part);
+          const st = fs.lstatSync(file, {throwIfNoEntry:false});
+          if (!st || st.isSymbolicLink()) throw new ProjectChoicesError('取景图片缺失或经过链接');
+        }
+        if (!fs.lstatSync(file).isFile()) throw new ProjectChoicesError('取景图片无效');
+        checked.set(src,sha256File(file));
+      }
+      if (point.digest !== checked.get(src)) throw new ProjectChoicesError('取景图片已变化，请重新运行 pnpm focus 核对');
+      if (point.keyframes!==undefined && (point.origin!=='manual' || !projectGeometry().validPath(point.keyframes,point.x,point.y))) {
+        throw new ProjectChoicesError('焦点关键帧与镜头记录不一致，请核对取景页');
+      }
+      scene.visual = {...raw,focusX:point.x,focusY:point.y,...(point.keyframes&&{__cinemaPath:point.keyframes})};
+    }
+  }
+
+  if (choicesContext.requireContinuousShots) {
+    // 预演和智能分段必须覆盖正文。普通交付的时间码表仍允许显式的尾部留白。
+    const contentEnd = Math.min(durationInFrames, firstFrameAtOrAfter(contentDurationSec, fps));
+    let cursor = 0;
+    for (const scene of finalScenes) {
+      if (scene.visual !== undefined) {
+        const image = typeof scene.visual === 'string' ? { src:scene.visual } : scene.visual;
+        const src = image?.src;
+        if (typeof src !== 'string' || !src || src !== src.trim() || /[\\:#?]/.test(src) ||
+            src.split('/').some((part) => ['', '.', '..'].includes(part)) ||
+            !fs.statSync(path.join(projectDir,'public',src), { throwIfNoEntry:false })?.isFile()) {
+          throw new ProjectChoicesError('镜头图片缺失或不是 public 下的有效相对路径');
+        }
+        if ([image.focusX,image.focusY].some((n) => n !== undefined && (!Number.isFinite(n) || n < 0 || n > 1))) {
+          throw new ProjectChoicesError('镜头焦点坐标应在 0 到 1 之间');
+        }
+      }
+      const start = firstFrameAtOrAfter(scene.startSec, fps);
+      const end = Math.min(contentEnd, firstFrameAtOrAfter(scene.endSec, fps));
+      if (start !== cursor || end <= start) throw new ProjectChoicesError('分镜需要连续且至少一帧的镜头');
+      cursor = end;
+    }
+    if (!cursor || cursor !== contentEnd || finalScenes.length !== timeline.scenes.length ||
+        (effectiveCreditDurationSec > 0 && contentEnd === durationInFrames)) {
+      throw new ProjectChoicesError('分镜无法覆盖正片或尾屏不足一帧，请检查末镜结束时间与帧率');
+    }
   }
 
   const effCues = [];
@@ -3337,7 +3501,7 @@ function resolveRenderManifest(projectDir, compId = 'MainComposition', flags = {
 
   const lastFrame = Math.max(0, durationInFrames - 1);
   const propsHash = crypto.createHash('sha256').update(JSON.stringify(effectiveProps)).digest('hex').slice(0, 16);
-  const assetHash = computeProjectAssetHash(projectDir, entryInfo.entryRel);
+  const assetHash = computeProjectAssetHash(projectDir, entryInfo.entryRel, choicesContext.inputHashes);
 
   return {
     version: resolveRuntimePluginVersion(),
@@ -3529,6 +3693,14 @@ function parseStrictSrtToken(tok) {
   return h * 3600 + min * 60 + sec + ms / 1000;
 }
 
+// 与 TimelineSync.sanitizeCueLine 保持一致，只去掉已知标记，再将实体解码一层。
+function captionLine(text) {
+  const entities = {nbsp:' ',amp:'&',lt:'<',gt:'>',quot:'"',apos:"'",'#39':"'"};
+  return text.replace(/<\/?(?:i|b|u|s|em|strong|font|span|ruby|rt|c|v|lang)\b[^>]*>|<\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3}>/gi, '')
+    .replace(/&(nbsp|amp|lt|gt|quot|apos|#39);/gi, (_, name) => entities[name.toLowerCase()])
+    .replace(/\s+/g,' ').trim();
+}
+
 function parseSrtFileStrict(raw, relPath, subErrors) {
   const normalized = raw.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   const cues = [];
@@ -3568,7 +3740,7 @@ function parseSrtFileStrict(raw, relPath, subErrors) {
         continue;
       }
       const nextArrow = k + 1 < arrowIndices.length ? arrowIndices[k + 1] : lines.length;
-      const text = lines.slice(idx + 1, nextArrow).join('\n').replace(/<[^>]+>/g, '');
+      const text = lines.slice(idx + 1, nextArrow).map(captionLine).filter(Boolean).join('\n');
       cues.push({ startSec: s, endSec: e, text });
     }
   }
@@ -6621,6 +6793,14 @@ function analyzeGate4Probe(absVideo, sizeMiB, probe, projectDir, flags) {
     }
   }
 
+  let contentAudit;
+  if (flags['content-audit'] || flags['content-strict']) {
+    const {scan}=createRequire(import.meta.url)('./content-audit.cjs');
+    contentAudit=scan({ffmpeg,file:absVideo,duration:dur,videoMap:vStreamIdx!==null?'0:'+vStreamIdx:'0:v:0',
+      audioMap:aStream?audioMap:null,manifest:flags.contentManifest,allowSilent:!!flags['allow-silent']});
+    if (flags['content-strict'] && contentAudit.issues.length) ok=false;
+    console.log('CONTENT_AUDIT='+contentAudit.status+' issues='+contentAudit.issues.length);
+  }
   const scratchExists = fs.existsSync(path.join(projectDir, 'scratch'));
   console.log(`  Scratch Dir Clean: ${!scratchExists} (SCRATCH_EXISTS=${scratchExists})`);
   if (scratchExists && !flags['allow-dirty-scratch']) {
@@ -6663,6 +6843,7 @@ function analyzeGate4Probe(absVideo, sizeMiB, probe, projectDir, flags) {
             },
             audio: audioAuditSummary,
             frameGlitchAudit,
+            ...(contentAudit && {contentAudit}),
             scratchClean: !scratchExists,
             auditedAtIso: new Date().toISOString(),
           },
@@ -6820,6 +7001,7 @@ function runGate4(videoPath, projectDir, flags) {
       if (effectiveFlags['expected-height'] === undefined) effectiveFlags['expected-height'] = String(mf.height);
       if (effectiveFlags['expected-fps'] === undefined) effectiveFlags['expected-fps'] = String(mf.fps);
       if (effectiveFlags['expected-frames'] === undefined) effectiveFlags['expected-frames'] = String(mf.durationInFrames);
+      effectiveFlags.contentManifest = mf;
     }
     return analyzeGate4Probe(absVideo, sizeMiB, probe, projectDir, effectiveFlags);
   } catch (err) {
@@ -7532,6 +7714,11 @@ function isOomOrConnResetError(err) {
   return /got no response|ECONNRESET|ECONNREFUSED|Target closed|Session closed|out of memory|Out of Memory|Protocol error|Navigation timeout|socket hang up|WebGL2?|context lost|GL_|ANGLE|GPU process|Frame Glitch Audit|commitPassiveMountOnFiber|timed out after/i.test(msg);
 }
 
+function isRenderPortConflict(err) {
+  return /\bEADDRINUSE\b|address already in use|specified port \d+ to be used for the HTTP server, but it is not available/i
+    .test(String(err?.message ?? err));
+}
+
 function isDeterministicCancelRenderError(err) {
   const msg = String(err && err.message ? err.message : err || '');
   if (!/\bcancelRender\b/i.test(msg)) return false;
@@ -7587,19 +7774,18 @@ function checkPortFree(port, host = '127.0.0.1') {
 
 async function allocateFreePorts(startPort, count, exclude = new Set()) {
   const ports = [];
+  const ipv6=Object.values(os.networkInterfaces()).flat().some((item)=>item?.internal && item.address==='::1');
   let cand = Math.max(1024, Math.min(65000, Math.round(startPort)));
   let guard = 0;
   while (ports.length < count && guard < 200 && cand <= 65400) {
     guard++;
-    if (!exclude.has(cand) && await checkPortFree(cand)) {
+    if (!exclude.has(cand) && await checkPortFree(cand) && (!ipv6 || await checkPortFree(cand,'::1'))) {
       ports.push(cand);
       exclude.add(cand);
     }
     cand++;
   }
-  while (ports.length < count) {
-    ports.push(startPort + ports.length);
-  }
+  if (ports.length<count) throw new Error('No available render ports. 请调整 --base-port 后重试。');
   return ports;
 }
 
@@ -7719,12 +7905,13 @@ function resolveParallelSegmentOptions(flags, pendingCount, memStats = null) {
 }
 
 function buildSegmentRenderArgs(seg, opts) {
+  const range = seg.preciseRange ?? seg;
   const args = [
     'render',
     opts.serveSource,
     opts.compId,
     seg.segFile,
-    `--frames=${seg.startFrame}-${seg.endFrame}`,
+    `--frames=${range.startFrame}-${range.endFrame}`,
     '--codec=h264',
     `--video-bitrate=${opts.bitrate}`,
     '--pixel-format=yuv420p',
@@ -8483,6 +8670,34 @@ function fitSegmentAudio(samples) {
   return `aresample=48000,apad=whole_len=${samples},atrim=end_sample=${samples},asetpts=N/SR/TB`;
 }
 
+// 不同 H.264 参数集不能共用 concat 解复用器的解码器。先独立解码，再按帧序拼接。
+// 分批限制同时打开的文件和命令行长度；中间层只在镜头较多时落盘。
+function decodedVideoInputs(plan, manifest, stageDir, ffmpeg) {
+  const {frameNum,frameDen} = resolveRationalFrameRateNode(manifest.fps);
+  const rate = frameDen + '/' + frameNum;
+  const join = (files) => {
+    const inputs = files.flatMap((file) => ['-threads','2','-i',file]);
+    const parts = files.map((_,i) => `[${i}:v:0]setsar=1,setpts=PTS-STARTPTS[v${i}]`);
+    const labels = files.map((_,i) => `[v${i}]`).join('');
+    parts.push(labels + `concat=n=${files.length}:v=1:a=0,settb=expr=${frameNum}/${frameDen},setpts=N[joined]`);
+    return { inputs, output:['-filter_complex',parts.join(';'),'-map','[joined]','-fps_mode','cfr','-r',rate] };
+  };
+  const limit = 12;
+  let files = plan.map((seg) => seg.segFile);
+  for (let level = 0; files.length > limit; level++) {
+    const next = [];
+    for (let i = 0; i < files.length; i += limit) {
+      const chunk = join(files.slice(i,i+limit));
+      const file = path.join(stageDir,`decoded-${level}-${i}.mkv`);
+      runFfmpegStrictSync(ffmpeg,['-nostdin','-v','error','-xerror',...chunk.inputs,...chunk.output,
+        '-an','-c:v','ffv1','-n',file],'独立解码分段');
+      next.push(file);
+    }
+    files = next;
+  }
+  return {...join(files),audioIndex:files.length};
+}
+
 function assembleSegmentOutput({
   plan,
   manifest,
@@ -8514,11 +8729,17 @@ function assembleSegmentOutput({
   const stageDir = fs.mkdtempSync(path.join(outputDir, '.cinema-segments-'));
   try {
     const stagedOutput = path.join(stageDir, path.basename(finalOut));
-    const videoList = path.join(stageDir, 'video.ffconcat');
-    writeSegmentConcatList(videoList, plan.map((seg) => ({ file: seg.segFile, duration: seg.frameCount / manifest.fps })));
-
-    // Assemble the timeline from video lengths, independently of any AAC stream or encoder padding.
-    const args = ['-y', '-v', 'error', '-xerror', '-f', 'concat', '-safe', '0', '-i', videoList];
+    const streamCopyVideo = canStreamCopySegments(segmentProbes, segmentSources, manifest.fps);
+    const args = ['-y', '-v', 'error', '-xerror'];
+    let decoded = null;
+    if (streamCopyVideo) {
+      const videoList = path.join(stageDir, 'video.ffconcat');
+      writeSegmentConcatList(videoList, plan.map((seg) => ({ file: seg.segFile, duration: seg.frameCount / manifest.fps })));
+      args.push('-f','concat','-safe','0','-i',videoList);
+    } else {
+      decoded = decodedVideoInputs(plan,manifest,stageDir,ffmpeg);
+      args.push(...decoded.inputs);
+    }
     const withSegmentAudio = !mutedSegments && segmentProbes.some((probe) => probe.audio);
     const samplesAt = (frame) => Math.round(frame * 48000 / manifest.fps);
     if (withSegmentAudio) {
@@ -8543,16 +8764,12 @@ function assembleSegmentOutput({
     } else if (audioMuxPath) {
       args.push('-i', audioMuxPath);
     }
-    const streamCopyVideo = canStreamCopySegments(segmentProbes, segmentSources, manifest.fps);
     if (streamCopyVideo) {
       args.push('-map', '0:v:0', '-c:v', 'copy');
     } else {
       console.log('【编码归一化】检测到分片来自混合编码来源或参数差异，自动安全重编码视频轨防 SPS/PPS 花屏...');
-      const { frameNum, frameDen } = resolveRationalFrameRateNode(manifest.fps);
       args.push(
-        '-map', '0:v:0',
-        '-vf', `settb=expr=${frameNum}/${frameDen},setpts=N,fps=${frameDen}/${frameNum}`,
-        '-fps_mode', 'passthrough',
+        ...decoded.output,
         '-c:v', 'libx264',
         '-preset', 'fast',
         '-b:v', bitrate || '12M',
@@ -8562,7 +8779,7 @@ function assembleSegmentOutput({
     const withAudio = Boolean(audioMuxPath) || withSegmentAudio;
     const audioSamples = samplesAt(manifest.durationInFrames);
     if (withAudio) {
-      args.push('-map', '1:a:0', '-af', fitSegmentAudio(audioSamples), '-c:a', 'aac',
+      args.push('-map', (decoded?.audioIndex ?? 1) + ':a:0', '-af', fitSegmentAudio(audioSamples), '-c:a', 'aac',
         '-b:a', audioBitrate, '-ar', '48000', '-ac', '2');
     }
     runFfmpegStrictSync(ffmpeg, [...args, '-movflags', '+faststart', stagedOutput], 'Segment stitch/mux');
@@ -8867,7 +9084,58 @@ function detectProjectSceneOverlapConfig(projectDir) {
   };
 }
 
-function runRenderSegments(compId, projectDir, flags, monitor = null) {
+function canPatchRange(seg, file, previous, state, ffprobe, manifest) {
+  if (!ffprobe || seg.forceRebuild || !isVerifiedCompletedSegment(state,previous) ||
+      !fs.lstatSync(file,{throwIfNoEntry:false})?.isFile() || previous.sha256 !== sha256File(file)) return false;
+  try {
+    const media = probeSegmentMedia(ffprobe,file,true);
+    return !media.decodeError && media.video?.width === manifest.width && media.video.height === manifest.height &&
+      Math.abs(media.video.fps-manifest.fps) < .01 && media.frames === seg.frameCount && media.audioStreams.length === 0 &&
+      ['yuv420p','yuvj420p'].includes(media.video.pixFmt);
+  } catch (err) {
+    console.warn('旧分片无法解码，将整段重渲：' + err.message);
+    return false;
+  }
+}
+
+// 保留原分段边界和文件名，避免影响断点续渲、NLE 与后续手动修补。
+// 对已解码的旧帧进行无损拼接，不在反复修订时对未改画面累积有损编码。
+function spliceRenderedRange(seg, windowFile, output, ffmpeg, ffprobe, manifest) {
+  const range = seg.preciseRange;
+  const incoming = probeSegmentMedia(ffprobe,windowFile,true);
+  const old = probeSegmentMedia(ffprobe,seg.segFile,true);
+  if (incoming.decodeError || !incoming.video || incoming.frames !== range.endFrame - range.startFrame + 1 ||
+      incoming.audioStreams.length || old.audioStreams.length || old.decodeError || !old.video ||
+      incoming.video.width !== manifest.width || incoming.video.height !== manifest.height ||
+      Math.abs(incoming.video.fps-manifest.fps) > .01 || incoming.video.pixFmt !== old.video.pixFmt ||
+      sha256File(seg.segFile) !== seg.baseDigest) throw new Error('分片来源或渲染窗口不匹配，不能复用旧帧');
+  const before = range.startFrame-seg.startFrame;
+  const after = range.endFrame-seg.startFrame+1;
+  const parts = [];
+  if (before) parts.push('[0:v]trim=end_frame=' + before);
+  parts.push('[1:v]trim=end_frame=' + incoming.frames);
+  if (after < seg.frameCount) parts.push('[0:v]trim=start_frame=' + after);
+  const {frameNum,frameDen} = resolveRationalFrameRateNode(manifest.fps);
+  const slices = parts.map((part,i) => part + ',setpts=PTS-STARTPTS[v' + i + ']').join(';');
+  const concat = parts.map((_,i) => '[v' + i + ']').join('') + 'concat=n=' + parts.length +
+    ':v=1:a=0,settb=expr=' + frameNum + '/' + frameDen + ',setpts=N[out]';
+  runFfmpegStrictSync(ffmpeg,['-nostdin','-v','error','-xerror','-i',seg.segFile,'-i',windowFile,
+    '-filter_complex',slices+';'+concat,'-map','[out]','-an','-fps_mode','cfr','-r',frameDen+'/'+frameNum,
+    '-c:v','libx264','-preset','fast','-qp','0','-pix_fmt',old.video.pixFmt,'-n',output],'智能帧区间拼接');
+  if (sha256File(seg.segFile) !== seg.baseDigest) throw new Error('拼接时旧分片变化，停止写入');
+}
+
+function runRenderSegments(compId, projectDir, flags, monitor = null, smart = null) {
+  const runStarted = Date.now();
+  if (flags.precise && !flags.smart) {
+    console.error('[FAIL] --precise 必须与 --smart 一起使用');
+    return 1;
+  }
+  if (flags.smart && (flags['only-scenes'] !== undefined || flags['patch-from'] !== undefined ||
+      flags['invalidate-transitions'] !== undefined || flags['no-overlap-expand'])) {
+    console.error('[FAIL] --smart 自动判定修改范围，不能与手动修补或禁用转场扩展的选项混用');
+    return 1;
+  }
   if (!compId || String(compId).startsWith('--')) {
     console.error('Usage: node qa-gate-runner.mjs render-segments <CompId> [--project <dir>] [--seg-dir <dir>] [--out <out.mp4>] [--workers auto|N] [--concurrency N] [--base-port 3110] [--stagger-ms 2500] [--audio <master.wav>] [--only-scenes <id1,id2>] [--patch-from <existing.mp4>] [--clean-cache] [--dry-run]');
     return 1;
@@ -8898,11 +9166,16 @@ function runRenderSegments(compId, projectDir, flags, monitor = null) {
       return 1;
     }
   }
-  const manifest = resolveRenderManifest(projectDir, compId, flags);
+  const inputHashes = smart ? [] : undefined;
+  const bundleInput = smart ? {} : undefined;
+  const savedChoices = smart ? loadProjectChoices(projectDir) : undefined;
+  const manifest = resolveRenderManifest(projectDir, compId, flags, { savedChoices, inputHashes, bundleInput, requireContinuousShots: Boolean(smart) });
   if (!manifest) {
     console.error(`[FAIL] Cannot plan segments: missing src/data/timeline.ts in ${projectDir}`);
     return 1;
   }
+  const images = smart && { projectDir, ffmpeg:resolveFfmpegBin(projectDir,flags), sha256File, decodedImages:new Set() };
+  const visualHash = smart?.visualInputs(images,manifest);
   const hasFpsOverride = flags.fps !== undefined || Math.abs(manifest.fps - manifest.timelineFps) > 1e-6;
   if (hasFpsOverride && !checkRemotionCliMinVersionForFpsOverride(projectDir, 'render-segments')) {
     return 1;
@@ -8999,6 +9272,7 @@ function runRenderSegments(compId, projectDir, flags, monitor = null) {
     ...(hasFpsOverride ? { fps: manifest.fps, durationInFrames: manifest.durationInFrames } : {}),
   };
   const renderCacheKey = { entry, entryHash, preBundle, ...renderOptions };
+  if (smart) renderCacheKey.environment=smart.bundleEnvironment(projectDir,sha256File);
   if (mutedSegments) renderCacheKey.audioBitrate = null;
   const bundleDir = path.join(segDir, '_bundle');
 
@@ -9076,9 +9350,30 @@ function runRenderSegments(compId, projectDir, flags, monitor = null) {
     }
   }
 
+  const incremental = smart?.prepareIncremental({
+    manifest, projectDir, rawPlan, prevState, inputHashes, renderCacheKey, flags, savedChoices, bundleInput,
+    overlap: detectProjectSceneOverlapConfig(projectDir), isManagedProjectChoicesTs,
+    resolveRelativeImportTarget, extractRelativeImportSpecs,
+  });
   const plan = rawPlan.map((seg) => {
     const segFile = path.join(segDir, seg.fileName);
     const previous = isPlainJsonObject(prevState.segments) ? prevState.segments[seg.id] : undefined;
+    if (incremental && previous && (previous.source !== 'rendered' || previous.fileName !== seg.fileName ||
+        !isStructurallyCompatibleSegment(seg, previous, prevState.manifest, manifest, mutedSegments) ||
+        (!isVerifiedCompletedSegment(prevState, previous) && !(isVerifiedResumableSegment(prevState, previous) &&
+          prevState.manifest?.assetHash === manifest.assetHash && prevState.manifest?.propsHash === manifest.propsHash)))) {
+      seg.forceRebuild = true;
+      seg.smartReason = 'manual-or-incomplete';
+    }
+    if (seg.preciseRange) {
+      if (canPatchRange(seg,segFile,previous,prevState,resolveFfprobeBin(projectDir,flags),manifest)) {
+        seg.baseDigest = previous.sha256;
+        seg.smartReason = seg.smartReason === 'transition' ? 'overlap-window' : 'text-window';
+      } else {
+        delete seg.preciseRange;
+        seg.smartReason = seg.forceRebuild ? 'manual-or-incomplete' : 'media-changed';
+      }
+    }
     const action = evaluateSegmentReuseDecision({
       seg,
       segFile,
@@ -9104,6 +9399,12 @@ function runRenderSegments(compId, projectDir, flags, monitor = null) {
   });
 
   const pending = plan.filter((p) => p.action === 'RENDER');
+  // 传递变速前的场景，由元数据和合成统一执行一次变速。
+  if (bundleInput?.key && preBundle) {
+    renderOptions.propsJson = JSON.stringify({__cinemaInput:{...manifest.effectiveProps,cinemaScenes:bundleInput.scenes}});
+  }
+  const checkBundle = () => smart?.inspectBundle({ projectDir,bundleDir,digest:sha256File,previous:prevState,
+    input:bundleInput.key,flags,needed:pending.length>0,environment:renderCacheKey.environment });
   const extractPatchSegs = plan.filter((p) => p.action === 'EXTRACT_PATCH');
   let reusedCount = plan.length - pending.length;
   const uncachedUntouchedCount = surgicalMode
@@ -9113,6 +9414,10 @@ function runRenderSegments(compId, projectDir, flags, monitor = null) {
   try {
     par = resolveParallelSegmentOptions(flags, pending.length);
     monitor?.plan(par.workers, par.concurrency, plan.length, pending.length);
+    if (incremental && flags['dry-run']) {
+      const preview = smart.describeIncremental(plan, prevState, incremental, par.workers, manifest.fps, checkBundle().plan);
+      smart.onPlan?.(preview,incremental,prevState);
+    }
   } catch (err) {
     console.error(`[FAIL] ${err.message || err}`);
     return 1;
@@ -9193,7 +9498,7 @@ function runRenderSegments(compId, projectDir, flags, monitor = null) {
           serveSource: preBundle ? bundleDir : entry,
           concurrency: par.concurrency,
           timeoutMs: par.timeoutMs,
-          port: par.basePort,
+          port: flags['base-port']===undefined ? undefined : par.basePort,
         })
       : [];
     console.log(`SEGMENTS_DRY_RUN_WORKERS=${par.workers}`);
@@ -9201,7 +9506,8 @@ function runRenderSegments(compId, projectDir, flags, monitor = null) {
     console.log(`SEGMENTS_DRY_RUN_PREBUNDLE=${preBundle ? 1 : 0}`);
     console.log(`SEGMENTS_DRY_RUN_SURGICAL=${surgicalMode ? 1 : 0}`);
     console.log(`SEGMENTS_DRY_RUN_SEG_DIR=${toSafeReportPath(segDir, projectDir)}`);
-    console.log(`SEGMENTS_DRY_RUN_SAMPLE_ARGS=${sampleArgs.join(' ')}`);
+    const displayArgs = bundleInput?.key ? sampleArgs.map((arg)=>arg.startsWith('--props=')?'--props=<当前分镜与选片>':arg) : sampleArgs;
+    console.log(`SEGMENTS_DRY_RUN_SAMPLE_ARGS=${displayArgs.join(' ')}`);
     console.log(
       `SEGMENTS_DRY_RUN_OK=1 (count=${plan.length}, durationInFrames=${manifest.durationInFrames}, renderCount=${pending.length}, reusedCount=${reusedCount}, patchExtractCount=${extractPatchSegs.length}, workers=${par.workers})`
     );
@@ -9221,7 +9527,7 @@ function runRenderSegments(compId, projectDir, flags, monitor = null) {
 
     // 实时落盘分段缓存状态，任意单段完成即持久化断点（支持随时断点续渲与局部重做零返工！）
     const renderRunId = crypto.randomUUID();
-    const completedMap = {};
+    const completedMap = Object.create(null);
     for (const seg of plan) {
       const prevRec = isPlainJsonObject(prevState.segments) ? prevState.segments[seg.id] : undefined;
       const canReuseExact = seg.action === 'REUSED' && isVerifiedResumableSegment(prevState, prevRec);
@@ -9252,6 +9558,7 @@ function runRenderSegments(compId, projectDir, flags, monitor = null) {
       }
     }
     const renderedProbes = new Map();
+    let bundleRecord, timing, platformAudit;
     const saveStateCheckpoint = (runStatus = 'in_progress') => {
       const pendingSegments = plan
         .filter((s) => completedMap[s.id]?.status !== 'ready' || completedMap[s.id]?.renderRunId !== renderRunId)
@@ -9265,6 +9572,10 @@ function runRenderSegments(compId, projectDir, flags, monitor = null) {
         version: resolveRuntimePluginVersion(),
         status: runStatus,
         renderRunId,
+        ...(incremental && { incremental }),
+        ...(bundleRecord && { bundle:bundleRecord }),
+        ...(timing && runStatus==='completed' && { timing }),
+        ...(platformAudit && runStatus==='completed' && { platformAudit }),
         manifest: {
           compId: manifest.compId,
           entry: manifest.entry,
@@ -9348,6 +9659,7 @@ function runRenderSegments(compId, projectDir, flags, monitor = null) {
           );
           seg.action = 'RENDER';
           seg.renderReason = 'cache_failed_flash_audit';
+          if (incremental) seg.smartReason = 'media-changed';
           completedMap[seg.id] = {
             fileName: seg.fileName,
             compId: manifest.compId,
@@ -9365,6 +9677,16 @@ function runRenderSegments(compId, projectDir, flags, monitor = null) {
         }
       }
     }
+    const pack = checkBundle();
+    bundleRecord = pack?.record;
+    const actualPlan = incremental && smart.describeIncremental(plan,prevState,incremental,par.workers,manifest.fps,pack.plan);
+    let reusableMaster;
+    if (actualPlan) {
+      reusableMaster=smart.onPlan?.(actualPlan,incremental,prevState);
+      if (reusableMaster && (pending.length || extractPatchSegs.length || actualPlan.renderFrames)) throw new Error('重绘任务不能复用整片');
+      platformAudit=smart.checkLayout?.(incremental,prevState);
+    }
+    const metrics = {verifyMs:pack?.verifiedMs??0,bundleMs:0,renderMs:0,stitchMs:0};
     if (extractPatchSegs.length > 0 || pending.length > 0) {
       monitor?.plan(par.workers, par.concurrency, plan.length, pending.length);
       monitor?.phase('prepare');
@@ -9434,17 +9756,26 @@ function runRenderSegments(compId, projectDir, flags, monitor = null) {
     const segHostTimeoutMs = resolveProcessTimeoutMs(flags, Math.max(900_000, par.timeoutMs * 4));
     let serveSource = entry;
     if (pending.length > 0 && preBundle) {
-      const bT0 = Date.now();
-      console.log('【准备环境】正在一次性打包工程资源（仅需打包一次，所有分段共用）...');
-      const bundleArgs = ['bundle', entry, `--out-dir=${bundleDir}`];
-      await spawnRemotionAsync(localRemotionCli, bundleArgs, projectDir, {}, null, segHostTimeoutMs);
-      console.log(`【准备完成】耗时 ${fmtEta((Date.now() - bT0) / 1000)}，开始并行渲染各段...`);
+      if (pack?.plan.status==='hit') {
+        console.log('【复用打包】已核对输入和打包文件，直接渲染变更镜头');
+      } else {
+        const bT0 = Date.now();
+        console.log('【准备环境】正在一次性打包工程资源（仅需打包一次，所有分段共用）...');
+        const bundleArgs = ['bundle', entry, `--out-dir=${bundleDir}`];
+        await spawnRemotionAsync(localRemotionCli, bundleArgs, projectDir, {}, null, segHostTimeoutMs);
+        metrics.bundleMs = Date.now() - bT0;
+        const verifyStart = Date.now();
+        bundleRecord = pack?.seal();
+        metrics.verifyMs += Date.now() - verifyStart;
+        console.log(`【准备完成】耗时 ${fmtEta(metrics.bundleMs / 1000)}，开始并行渲染各段...`);
+      }
       serveSource = bundleDir;
     }
 
     // 2. 多进程错峰并行渲染池（每 worker 独立 --port 与独立 TEMP/TMP，每 15 秒实时中文播报总进度与剩余时间）
     if (pending.length > 0) {
-      const totalRenderFrames = pending.reduce((acc, s) => acc + s.frameCount, 0);
+      const frameWork = (s) => s.preciseRange ? s.preciseRange.endFrame - s.preciseRange.startFrame + 1 : s.frameCount;
+      const totalRenderFrames = pending.reduce((acc, s) => acc + frameWork(s), 0);
       let doneRenderFrames = 0;
       let doneSegCount = plan.length - pending.length;
       const activeFrames = new Map();
@@ -9484,7 +9815,8 @@ function runRenderSegments(compId, projectDir, flags, monitor = null) {
       let workerError = null;
       const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       const claimedPorts = new Set();
-      const workerPorts = await allocateFreePorts(par.basePort, par.workers, claimedPorts);
+      // 默认由 Remotion 在真正启动 HTTP 服务时选端口，避免多个工程提前探测到同一空闲端口。
+      const workerPorts = flags['base-port']===undefined ? [] : await allocateFreePorts(par.basePort, par.workers, claimedPorts);
       const runWorker = async (slot) => {
         if (slot > 0 && par.staggerMs > 0) {
           await sleep(slot * par.staggerMs);
@@ -9514,7 +9846,8 @@ function runRenderSegments(compId, projectDir, flags, monitor = null) {
           const maxRetries = Math.max(par.retries, workerConcurrency > 2 ? 2 : par.retries);
           while (true) {
             attempt++;
-            const args = buildSegmentRenderArgs({ ...seg, segFile: stagedSegment }, {
+            const windowFile = seg.preciseRange ? path.join(workerTmp,crypto.randomUUID()+'.mp4') : stagedSegment;
+            const args = buildSegmentRenderArgs({ ...seg, segFile: windowFile }, {
               ...renderOptions,
               serveSource,
               concurrency: workerConcurrency,
@@ -9534,11 +9867,15 @@ function runRenderSegments(compId, projectDir, flags, monitor = null) {
                 { TEMP: workerTmp, TMP: workerTmp },
                 (rendered) => {
                   const prev = activeFrames.get(seg.id) || 0;
-                  const clamped = Math.min(seg.frameCount, Math.max(prev, rendered));
+                  const clamped = Math.min(frameWork(seg), Math.max(prev, rendered));
                   activeFrames.set(seg.id, clamped);
                 },
                 segHostTimeoutMs
               );
+              if (seg.preciseRange) {
+                spliceRenderedRange(seg,windowFile,stagedSegment,ffmpeg,ffprobe,manifest);
+                fs.rmSync(windowFile,{force:true});
+              }
               const rendered = probeSegmentMedia(ffprobe, stagedSegment, true);
               if (!rendered.video) {
                 throw new Error(`Segment ${seg.id} has no valid video stream`);
@@ -9594,6 +9931,8 @@ function runRenderSegments(compId, projectDir, flags, monitor = null) {
                       skippedReason: flags['skip-flash-scan'] ? 'skip-flash-scan' : 'allow-flash-frames',
                     },
                 source: 'rendered',
+                ...(incremental && { renderMs: Math.max(1, Date.now() - segT0) }),
+                ...(seg.preciseRange && { renderedRange:seg.preciseRange, reusedFromSha256:seg.baseDigest }),
                 provenance: { kind: 'rendered', reason: seg.renderReason },
                 renderRunId,
                 status: 'ready',
@@ -9602,7 +9941,7 @@ function runRenderSegments(compId, projectDir, flags, monitor = null) {
               renderedProbes.set(seg.id, rendered);
               const dtSec = (Date.now() - segT0) / 1000;
               activeFrames.delete(seg.id);
-              doneRenderFrames += seg.frameCount;
+              doneRenderFrames += frameWork(seg);
               doneSegCount += 1;
               const { pct, remSec } = getLiveProgress();
               const isAllDone = doneSegCount >= plan.length;
@@ -9610,22 +9949,27 @@ function runRenderSegments(compId, projectDir, flags, monitor = null) {
                 `【已完成】第 ${planPos}/${plan.length} 段：${segLabel(seg)}（用时 ${fmtEta(dtSec)}）｜ 总进度 ${pct.toFixed(1)}%（${doneSegCount}/${plan.length} 段）${formatEtaSuffix(remSec, isAllDone)}`
               );
               lastProgressLogMs = Date.now();
-              monitor?.record(planPos, attempt, segT0, seg.frameCount, workerConcurrency);
+              monitor?.record(planPos, attempt, segT0, frameWork(seg), workerConcurrency);
               break;
             } catch (err) {
-              monitor?.record(planPos, attempt, segT0, seg.frameCount, workerConcurrency, err);
+              monitor?.record(planPos, attempt, segT0, frameWork(seg), workerConcurrency, err);
+              if (seg.preciseRange) fs.rmSync(windowFile,{force:true});
               activeFrames.delete(seg.id);
               fs.rmSync(stagedSegment, { force: true });
               if (isDeterministicCancelRenderError(err) || /dimensions mismatch|fps mismatch/i.test(String(err?.message || err || ''))) {
                 throw err;
               }
               if (attempt <= maxRetries && !workerError) {
-                if (isOomOrConnResetError(err)) {
+                if (isRenderPortConflict(err)) {
+                  // 探测与进程绑定之间仍可能被占用。只切换端口，保留用户的渲染并发。
+                  [workerPort]=await allocateFreePorts((workerPort??par.basePort)+par.workers+attempt*4,1,claimedPorts);
+                  console.warn('【端口冲突】改用空闲端口 '+workerPort+' 重试（'+attempt+'/'+maxRetries+'）');
+                } else if (isOomOrConnResetError(err)) {
                   const prevConc = workerConcurrency;
                   if (workerConcurrency > 1) {
                     workerConcurrency = workerConcurrency > 3 ? Math.max(2, workerConcurrency - 2) : workerConcurrency - 1;
                   }
-                  const [freshPort] = await allocateFreePorts(workerPort + par.workers + attempt * 4, 1, claimedPorts);
+                  const [freshPort] = await allocateFreePorts((workerPort??par.basePort) + par.workers + attempt * 4, 1, claimedPorts);
                   workerPort = freshPort;
                   const reasonHint = /Frame Glitch Audit/i.test(String(err && err.message ? err.message : err))
                     ? '检测到单段白闪/骤黑异常（已拦截丢弃、未污染缓存）'
@@ -9656,12 +10000,13 @@ function runRenderSegments(compId, projectDir, flags, monitor = null) {
         if (workerError) throw workerError;
       } finally {
         clearInterval(progressTimer);
+        metrics.renderMs = Date.now()-renderPoolT0;
       }
     }
 
     monitor?.phase('stitch');
-    console.log('【合成成片】全部分段就绪，正在拼接画面并合成音轨...');
-    const segmentProbes = plan.map((seg) => {
+    console.log(reusableMaster ? '【复用成片】核对通过，复制成片并复检交付规格' : '【合成成片】全部分段就绪，正在拼接画面并合成音轨...');
+    const segmentProbes = reusableMaster ? [] : plan.map((seg) => {
       const probe = renderedProbes.get(seg.id) ?? probeSegmentMedia(ffprobe, seg.segFile, true);
       if (!probe.video) {
         throw new Error(`Segment ${seg.id} has no valid video stream`);
@@ -9688,7 +10033,27 @@ function runRenderSegments(compId, projectDir, flags, monitor = null) {
       return probe;
     });
     const segmentSources = plan.map((seg) => completedMap[seg.id]?.source || 'rendered');
-    assembleSegmentOutput({
+    if (incremental) {
+      const verifyStart = Date.now();
+      try {
+        if (pending.length) pack.validate(bundleRecord);
+        const fresh = resolveRenderManifest(projectDir, compId, flags, {requireContinuousShots:true});
+        if (!fresh || fresh.assetHash !== manifest.assetHash || fresh.propsHash !== manifest.propsHash ||
+            smart.visualInputs(images,fresh) !== visualHash ||
+            smart.bundleEnvironment(projectDir,sha256File)!==renderCacheKey.environment) {
+          throw new Error('智能渲染期间工程输入已变化，停止合成，请重新生成计划');
+        }
+      } catch (error) {
+        saveStateCheckpoint('failed');
+        throw error;
+      }
+      metrics.verifyMs += Date.now()-verifyStart;
+    }
+    const stitchStart=Date.now();
+    if (reusableMaster) {
+      fs.copyFileSync(reusableMaster.file,finalOut,fs.constants.COPYFILE_EXCL);
+      if (sha256File(finalOut)!==reusableMaster.digest) throw new Error('复制期间成片变化，已停止交付');
+    } else assembleSegmentOutput({
       plan,
       manifest,
       segmentProbes,
@@ -9702,8 +10067,23 @@ function runRenderSegments(compId, projectDir, flags, monitor = null) {
       mutedSegments,
       allowShortAudio: Boolean(flags['allow-short-audio']),
     });
+    if (incremental) {
+      if (smart.onPlan) {
+        metrics.reusedMaster=!!reusableMaster;
+        metrics.copyMs=reusableMaster ? Date.now()-stitchStart : 0;
+      }
+      metrics.stitchMs=reusableMaster ? 0 : Date.now()-stitchStart;
+      timing={...metrics,totalMs:Date.now()-runStarted,renderFrames:actualPlan.renderFrames,
+        reusedFrames:actualPlan.reusedFrames,bundle:pack.plan};
+    }
+    const mediaSha256=sha256File(finalOut);
+    if (platformAudit) platformAudit.videoSha256=mediaSha256;
     saveStateCheckpoint('completed');
-    markSegMasterState('completed', sha256File(finalOut));
+    markSegMasterState('completed', mediaSha256);
+    if (timing) {
+      smart.reportBundle(timing.bundle,timing);
+      smart.onTiming?.(timing);
+    }
     } catch (err) {
       markSegMasterState('failed');
       throw err;
@@ -11678,7 +12058,7 @@ function validateNleTimelineRoundTrip(fcpxml, edl, expected) {
 }
 
 const SEGMENT_PROVENANCE_REASONS = new Map([
-  ['rendered', new Set(['requested_or_required_rerender', 'cache_reset', 'untrusted_prior_batch', 'no_matching_cache'])],
+  ['rendered', new Set(['requested_or_required_rerender', 'cache_reset', 'untrusted_prior_batch', 'no_matching_cache', 'cache_failed_flash_audit'])],
   ['verified_cache', new Set(['verified_partial_cache', 'matching_segment_signature'])],
   ['patch_master_slice', new Set(['sliced_patch_master'])],
 ]);
@@ -12602,6 +12982,23 @@ async function runSelfTest() {
       `export const ${cuesKey} = [\n  { startSec: 0.5, endSec: 3.0, text: '首句合规字幕' },\n  { startSec: 3.2, endSec: 6.0, text: '第二句合规字幕' },\n];`,
     ].join('\n');
     fs.writeFileSync(path.join(dataDir, 'timeline.ts'), goodTl, 'utf8');
+    {
+      const errors=[];
+      const cues=parseSrtFileStrict('1\n00:00:00,000 --> 00:00:01,000\n1 < 2，3 > 2\n<i>守纪 &amp; 互助</i>\n\n2\n00:00:02,000 --> 00:00:03,000\n&amp;lt;b&amp;gt;\n','test.srt',errors);
+      if (errors.length || cues[0]?.text!=='1 < 2，3 > 2\n守纪 & 互助' || cues[1]?.text!=='&lt;b&gt;') throw new Error('SRT 正文被误删或二次解码');
+      const prop=(v)=>({props:JSON.stringify({customFlag:true,sceneOverrides:{'act-1':{durationScale:v}}})});
+      for (const scale of [1.8,'1.8']) {
+        const m=resolveRenderManifest(td,'MainComposition',prop(scale));
+        if (m.durationInFrames!==336 || m.effectiveProps.sceneOverrides['act-1'].durationScale!==1.8 ||
+            !m.effectiveProps.customFlag) throw new Error('倍率或扩展参数不一致');
+      }
+      for (const value of [true,[2],null,'','invalid',0,-1]) {
+        let caught=false;
+        try { resolveRenderManifest(td,'MainComposition',prop(value)); }
+        catch(e) { caught=e instanceof ProjectChoicesError && /durationScale/.test(e.message); }
+        if (!caught) throw new Error('应拒绝非法倍率');
+      }
+    }
     fs.writeFileSync(path.join(pubDir, 'ok.srt'), '1\n00:00:00,500 --> 00:00:02,000\n第一行\n\n2\n00:00:02,200 --> 00:00:04,500\n第二行\n', 'utf8');
     if (runGate1(td, { 'no-tsc': true }) !== 0) {
       throw new Error('Expected compliant fixture to pass Gate 1');
@@ -17525,6 +17922,9 @@ if (!projectFlagChk.ok) {
 const projectDir = path.resolve(projectFlagChk.value || process.cwd());
 
 const MAX_POS_BY_CMD = {
+  focus: 1,
+  animatic: 1,
+  platforms: 1,
   gate1: 1,
   manifest: flags.comp !== undefined ? 1 : 2,
   preview: (flags.scene !== undefined || flags.cut !== undefined) ? 2 : 3,
@@ -17565,8 +17965,14 @@ if (cmd !== 'gate4') {
   }
 }
 
+async function smartTools() {
+  return flags.smart ? { ...await import('./incremental-render.mjs'), ...await import('./bundle-cache.mjs'),
+    visualInputs:(await import('./production.mjs')).visualInputs } : null;
+}
+
 async function runWithDiagnostics(run) {
-  const invoke = (monitor) => run(pos[1], projectDir, flags, monitor);
+  const smart = await smartTools();
+  const invoke = (monitor) => run(pos[1], projectDir, flags, monitor, smart);
   if (flags.diagnostics === false || flags['dry-run']) return invoke(null);
   if (flags.diagnostics === undefined && (!fs.existsSync(path.join(projectDir, 'package.json')) ||
       !fs.existsSync(fileURLToPath(new URL('./render-diagnostics.mjs', import.meta.url))))) return invoke(null);
@@ -17574,16 +17980,61 @@ async function runWithDiagnostics(run) {
   return diagnose(projectDir, cmd, invoke, { onFailureOnly: flags.diagnostics === undefined });
 }
 
+async function focusCommand() {
+  if (pos.length !== 1) throw new ProjectChoicesError('focus 只接受命名参数');
+  for (const key of ['out-dir','import','clear','ffmpeg-bin','profile']) {
+    const chk = validateNonEmptyStringFlag(flags,key);
+    if (!chk.ok) throw new ProjectChoicesError(chk.error);
+  }
+  try {
+    const { runFocus } = await import('./focus-studio.mjs');
+    const saved = loadProjectChoices(projectDir);
+    const inspect = () => {
+      const inputHashes = [];
+      const manifest = resolveRenderManifest(projectDir,'MainComposition',{},{
+        savedChoices:saved, inspectFocus:true, requireContinuousShots:!flags.clear, inputHashes,
+      });
+      if (!manifest?.entryHash) throw new Error('缺少工程入口或时间线');
+      return { manifest, inputHashes };
+    };
+    return await runFocus({projectDir,flags,saved,inspect,saveProjectChoices,sha256File,firstFrameAtOrAfter,
+      ffmpeg:resolveFfmpegBin(projectDir,flags),isManagedProjectChoicesTs});
+  } catch (err) { throw new ProjectChoicesError(err.message); }
+}
+
+async function productionCommand() {
+  if (pos.length !== 1) throw new Error('预演与多平台命令只接受命名参数');
+  for (const key of Object.keys(flags)) {
+    if (BOOLEAN_FLAGS.has(key) || key.startsWith('__')) continue;
+    const valid = validateNonEmptyStringFlag(flags, key);
+    if (!valid.ok) throw new Error(valid.error);
+  }
+  if (flags['retry-from']) {
+    if (flags.smart===false) throw new ProjectChoicesError('重试批次不能禁用智能分段');
+    flags.smart=true;
+  }
+  const { runProduction } = await import('./production.mjs');
+  return runProduction({ cmd, projectDir, flags, smart:await smartTools(), parsePropsInput, parseSrtFileStrict, sha256File, probeSegmentMedia,
+    readMasterOutput, writeMasterRenderStateEntry, isAssetContainedInProjectDir, probeVideoVfrTimestamps, loadProjectChoices,
+    manifest: (id, opts) => resolveRenderManifest(projectDir, id, opts, { requireContinuousShots: true }),
+    firstFrameAtOrAfter, resolveProjectEntryInfo, resolveRelativeImportTarget, stripCommentsPreservingStrings,
+    extractJsxCompositionTags, readJsxAttributeList, collectNamedSpecifiers,
+    ffmpeg: resolveFfmpegBin(projectDir, flags), ffprobe: resolveFfprobeBin(projectDir, flags),
+    render: runRenderMaster, renderSegments: runRenderSegments, preview: runPreview, gate4: runGate4 })
+    .catch((err) => { throw new ProjectChoicesError(err.message); });
+}
+
 async function runReview(projectDir, flags, importing = false) {
   if (flags.help) {
     console.log('review --project . [--video out/output.mp4] [--before old.mp4] [--variants a.mp4,b.mp4] [--report gate4.json] [--layout layout.json] [--out-dir out/review]');
-    console.log('feedback --import-review notes.json [--video out/output.mp4] [--dry-run]');
+    console.log('review --batch out/platforms/platforms.json [--out-dir out/batch-review]');
+    console.log('feedback --import-review notes.json [--video out/output.mp4 | --batch out/platforms/platforms.json] [--dry-run]');
     return 0;
   }
   if (pos.length !== 1) throw new Error('审片只接受命名参数');
   for (const key of Object.keys(flags)) {
     if (key.startsWith('__') || ['show-credit', 'dry-run'].includes(key)) continue;
-    if (importing && !['project', 'comp', 'entry', 'props', 'fps', 'video', 'import-review', 'ffprobe-bin'].includes(key)) {
+    if (importing && !['project', 'comp', 'entry', 'props', 'fps', 'video', 'import-review', 'ffprobe-bin','batch'].includes(key)) {
       throw new Error('导入审片意见不能混用 --' + key);
     }
     const chk = validateNonEmptyStringFlag(flags, key);
@@ -17591,13 +18042,20 @@ async function runReview(projectDir, flags, importing = false) {
   }
   const { publishReview, importReview } = await import('./review-studio.mjs');
   const saved = loadProjectChoices(projectDir);
-  const manifest = resolveRenderManifest(projectDir, flags.comp?.trim() || 'MainComposition', flags, { savedChoices: saved });
-  if (!manifest) throw new Error('缺少工程时间线');
+  const resolve=(id,opts)=>resolveRenderManifest(projectDir,id,opts,{savedChoices:saved,requireContinuousShots:true});
+  const manifest = flags.batch ? null : resolveRenderManifest(projectDir, flags.comp?.trim() || 'MainComposition', flags, { savedChoices: saved });
+  if (!manifest && !flags.batch) throw new Error('缺少工程时间线');
   const ctx = { projectDir, manifest, flags, sha256File, readMasterOutput, isAssetContainedInProjectDir,
     ffprobe: resolveFfprobeBin(projectDir, flags), probeSegmentMedia, probeVideoVfrTimestamps };
+  const batch = flags.batch && await import('./batch-review.mjs');
+  if (batch) {
+    if (['video','before','variants','layout','report','comp','fps'].some((k)=>flags[k]!==undefined)) throw new Error('--batch 不可混用单片参数');
+    ctx.manifest=resolve;
+    ctx.parsePropsInput=parsePropsInput;
+  }
   if (importing) {
-    const state = saved ?? { version: manifest.version, revision: 0, current: {}, history: [], feedbackLog: [] };
-    const result = importReview(ctx, state.feedbackLog || [], formatReviewTimecodeNode);
+    const state = saved ?? { version: resolveRuntimePluginVersion(), revision: 0, current: {}, history: [], feedbackLog: [] };
+    const result = (batch ? batch.importBatchReview : importReview)(ctx, state.feedbackLog || [], formatReviewTimecodeNode);
     if (result.changed && !flags['dry-run']) {
       state.feedbackLog = result.log;
       state.updatedAtIso = new Date().toISOString();
@@ -17605,7 +18063,7 @@ async function runReview(projectDir, flags, importing = false) {
     }
     console.log(`REVIEW_IMPORT=${flags['dry-run'] ? 'dry-run' : 'ok'} changed=${result.changed} total=${result.log.length}`);
   } else {
-    publishReview(ctx, {
+    (batch ? batch.publishBatchReview : publishReview)(ctx, {
       ffmpeg: resolveFfmpegBin(projectDir, flags),
       existing: saved?.feedbackLog || [],
     });
@@ -17631,7 +18089,12 @@ if (flags['self-test'] || cmd === 'self-test') {
   exitWithChoiceDiagnostics(() => runChoiceCommand(pos[1], pos[2], projectDir, flags));
 } else if (cmd === 'review') {
   exitWithChoiceDiagnostics(() => runReview(projectDir, flags));
+} else if (cmd === 'focus') {
+  exitWithChoiceDiagnostics(focusCommand);
+} else if (cmd === 'animatic' || cmd === 'platforms') {
+  exitWithChoiceDiagnostics(productionCommand);
 } else if (cmd === 'feedback') {
+  if (flags.batch && !flags['import-review']) { console.error('[FAIL] --batch 需要 --import-review');process.exit(1); }
   exitWithChoiceDiagnostics(() => runFeedbackCommand(projectDir, flags));
 } else if (cmd === 'export-nle') {
   exitWithChoiceDiagnostics(() => runExportNle(pos[1], projectDir, flags));
@@ -17640,9 +18103,16 @@ if (flags['self-test'] || cmd === 'self-test') {
 } else {
   console.log(`纯码影业自动化质检与统一调度脚本 (v${resolveRuntimePluginVersion()})`);
   console.log('  render / render-segments --diagnostics  输出脱敏资源、首错、每次尝试和并发建议到 out/diagnostics/');
+  console.log('  render-segments MainComposition --smart [--precise] [--dry-run]  镜头依赖、转场影响帧、复用原因及预计耗时');
+  console.log('  animatic | platforms --help  动态分镜预演、确认出片与多平台智能构图');
+  console.log('  platforms --smart [--precise] [--review] [--dry-run]  按画幅复用成片并生成审片页');
+  console.log('  platforms --retry-from out/failed/platforms.json [--dry-run]  补跑失败画幅');
+  console.log('  focus [--apply | --import edits.json | --clear id] [--profile vertical] [--dry-run]  动态预览与分画幅取景');
   console.log('  review          [--video out/output.mp4] [--before old.mp4] [--variants a.mp4,b.mp4] [--report gate4.json] [--layout layout.json]');
-  console.log('  feedback        --import-review <notes.json> [--video out/output.mp4] [--dry-run]');
+  console.log('  review --batch out/platforms/platforms.json  生成多画幅同帧审片页');
+  console.log('  feedback        --import-review <notes.json> [--video out/output.mp4 | --batch out/platforms/platforms.json] [--dry-run]');
   console.log('  gate1           [--project <dir>] [--src <relDir>] [--no-tsc] [--strict-angle] [--allow-system-font-fallback]');
+  console.log('  gate4 <video.mp4> --from-manifest MainComposition [--content-audit | --content-strict]  检查持续黑场、异常定帧和静音。严格模式会阻止未声明的异常。');
   console.log('  manifest        [<CompId>] [--project <dir>] [--props <jsonOrFile>] [--show-credit <true|false>] [--out <file.json>]');
   console.log('  choice          <show|apply|rollback> [B+C|act-2=D|json] [--scene <id>] [--note <text>] [--project <dir>]');
   console.log('  feedback        --at <00:14|14.5> --note <text> [--comp <CompId>] [--preview-file <mp4>] [--props <jsonOrFile>] [--project <dir>]');

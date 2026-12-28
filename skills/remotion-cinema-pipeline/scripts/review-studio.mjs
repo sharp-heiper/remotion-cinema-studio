@@ -30,7 +30,7 @@ function master(ctx) {
       rec.entry !== ctx.manifest.entry || manifestKeys.some((k) => rec[k] !== ctx.manifest[k])))) {
     throw new Error('母版记录与当前工程或视频不一致，请重新渲染后审片');
   }
-  return { ...current, tracked: !!rec, source: identity(ctx.manifest, current.hash) };
+  return { ...current, tracked: !!rec, renderRunId:rec?.renderRunId, source: identity(ctx.manifest, current.hash) };
 }
 function redactInternalText(str) {
   // 凭据可能含空格，尤其是 Authorization 方案名后面的值。不能只遮住第一个单词。
@@ -38,7 +38,7 @@ function redactInternalText(str) {
     .replace(/\bBearer\s+[a-z0-9._~+/-]+=*/gi, '…')
     .replace(/(?:file:\/\/|\\\\|\b[a-z]:[\\/]|(?:^|[\s"'(=,|：])(?:\.\.?[\\/]|~[\\/]|\/(?=\S)))[^\r\n]*/gim, '…');
 }
-function cleanText(str, max = 500) {
+export function cleanText(str, max = 500) {
   if (typeof str !== 'string') return '';
   return redactInternalText(str.replace(/[\x00-\x08\x0b-\x1f]/g, ''))
     .replace(/https?:\/\/[^\s]+/gi, '…').slice(0, max);
@@ -87,6 +87,10 @@ export function importReview(ctx, existing, format) {
   const items = validateNotes(doc, source);
   // 无渲染记录的外部成片不能仅凭批注文件自报的摘要认定为有效视频。
   if (!tracked) validateClip(ctx, file, '当前版');
+  return applyNotes(m,source,items,existing,format);
+}
+
+export function applyNotes(m, source, items, existing, format, profile) {
   const scenes = timeScenes(m);
   const log = [...existing];
   let changed = 0;
@@ -111,7 +115,7 @@ export function importReview(ctx, existing, format) {
       previewFps: m.fps, propsHash: m.propsHash, assetHash: m.assetHash, previewProps: m.effectiveProps,
       sec: Number(sec.toFixed(6)), sceneId: m.scenes[scene?.index]?.id ?? scene?.id ?? null,
       sceneIndex: scene?.index ?? -1, previewRange: start + '-' + end,
-      note, review: { ...review, source }, createdAtIso: old?.createdAtIso ?? time, updatedAtIso: time,
+      note, review: { ...review, source, ...(profile && {profile}) }, createdAtIso: old?.createdAtIso ?? time, updatedAtIso: time,
     };
     if (old) log[index] = entry;
     else log.push(entry);
@@ -153,7 +157,7 @@ function readChecks(ctx, source, captures) {
         measured.set(row.frame, row);
       }
       result.layout = {
-        count: doc.frames.length, checked: doc.measuredText, issues: doc.issues.map((row) => {
+        status: doc.status, count: doc.frames.length, checked: doc.measuredText, issues: doc.issues.map((row) => {
           const sample = measured.get(row.frame);
           if (!sample || !Array.isArray(sample.boxes) || !Number.isInteger(row.box) || !sample.boxes[row.box - 1] ||
               !/^layout-[a-zA-Z0-9_-]{6}\/f\d+\.png$/.test(sample.image) || path.basename(sample.image) !== 'f' + row.frame + '.png') {
@@ -193,7 +197,7 @@ function publishDir(projectDir, dir) {
 }
 
 function validateClip({ manifest: m, ffprobe, probeSegmentMedia, probeVideoVfrTimestamps }, file, label) {
-  if (!ffprobe) throw new Error('校验未登记的视频需要 ffprobe');
+  if (!ffprobe) throw new Error('校验审片视频需要 ffprobe');
   const { video, frames, decodeError } = probeSegmentMedia(ffprobe, file, true);
   if (!video || decodeError || frames !== m.durationInFrames || !Number.isFinite(video.fps) ||
       Math.abs(video.fps - m.fps) > 0.001 || video.width !== m.width || video.height !== m.height ||
@@ -207,6 +211,8 @@ function validateClip({ manifest: m, ffprobe, probeSegmentMedia, probeVideoVfrTi
     }
   }
 }
+
+export { master, readChecks, validateClip, publishDir, timeScenes, fromEntry, readJson, redactInternalText };
 
 export function publishReview(ctx, { ffmpeg, existing }) {
   if (!ffmpeg || !ctx.ffprobe) throw new Error('审片包需要 ffmpeg 和 ffprobe');
